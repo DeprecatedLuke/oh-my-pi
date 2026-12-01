@@ -1154,7 +1154,7 @@ describe("AgentSession prewalk", () => {
 		// agent inits its todo list and performs the first write, which arms the handoff.
 		async function runRefusedThenWrite(coverTarget: boolean) {
 			const replacement = modelOrThrow("claude-opus-4-6");
-			const created = createLifecycleSession([
+			const created = createSession([
 				refusal,
 				toolCall("todo", "todo"),
 				toolCall("write", "write"),
@@ -1166,13 +1166,9 @@ describe("AgentSession prewalk", () => {
 				[`*${created.primary.id}`]: replacementSelector,
 				...(coverTarget ? { [`*${created.target.id}`]: replacementSelector } : {}),
 			});
-			const notices: string[] = [];
-			created.session.subscribe(event => {
-				if (event.type === "notice" && event.source === "prewalk") notices.push(event.message);
-			});
 			await created.session.prompt("task the source refuses");
 			await created.session.waitForIdle();
-			return { ...created, replacement, notices };
+			return { ...created, replacement };
 		}
 
 		it("stays on the cyber replacement when the map covers the prewalk target", async () => {

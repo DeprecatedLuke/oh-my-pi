@@ -447,7 +447,7 @@ describe("auth-gateway scoped clients", () => {
 		it("serves the gateway token and unbound clients only from the remaining account, failing rather than borrowing the reserved one", async () => {
 			let accountAExhausted = false;
 			const granted = keyEchoModel(() => accountAExhausted);
-			boot([granted], [EXCLUSIVE_CI, OPS_CLIENT]);
+			await boot([granted], [EXCLUSIVE_CI, OPS_CLIENT]);
 
 			for (const [token, conversation] of [
 				[GATEWAY_TOKEN, "gateway-1"],
@@ -470,7 +470,7 @@ describe("auth-gateway scoped clients", () => {
 
 		it("leaves a non-exclusive client's bound account to the gateway token and unbound clients", async () => {
 			const granted = keyEchoModel(() => true);
-			boot([granted], [CI_CLIENT, OPS_CLIENT]);
+			await boot([granted], [CI_CLIENT, OPS_CLIENT]);
 
 			expect(await answer(await chat(GATEWAY_TOKEN, "mock/granted", "gateway-1"))).toBe("served:access-b");
 			expect(await answer(await chat(OPS_TOKEN, "mock/granted", "ops-1"))).toBe("served:access-b");
@@ -478,7 +478,7 @@ describe("auth-gateway scoped clients", () => {
 
 		it("stops reusing a pin to an account reserved after the pin was taken", async () => {
 			const granted = keyEchoModel(() => false);
-			const handle = boot([granted], []);
+			const { handle } = await boot([granted], []);
 			const accountB = storage.oauth.accounts("mock").find(account => account.accountId === "acc-b");
 			if (!accountB) throw new Error("account b is not stored");
 			expect(storage.sessions.pin("mock", "conversation-1", accountB.credentialId)).toBe(true);
@@ -507,7 +507,7 @@ describe("auth-gateway scoped clients", () => {
 						await proceed.promise;
 					},
 				);
-				const handle = boot([granted], [EXCLUSIVE_CI]);
+				const { handle } = await boot([granted], [EXCLUSIVE_CI]);
 
 				const inFlight = chat(CI_TOKEN, "mock/granted", "ci-1");
 				await entered.promise;
