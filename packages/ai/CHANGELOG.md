@@ -6,6 +6,7 @@
 
 - Fixed Codex models routed through the auth gateway showing no thinking levels and a 272K window when the client's catalog lacks them (e.g. `openai-codex/gpt-6.2-sol`): `/v1/models` now reports `context_window` and the reasoning levels for those models
 - Fixed Antigravity CLI sessions forgetting the task after compaction: when a replay exceeds agy's prompt limit, the compaction summary and original request are now kept and middle history is dropped instead
+- Fixed `agy` processes piling up after one-shot Antigravity CLI requests (background job captions and widgets): an idle host now stops after 5 minutes even when its last step ended at a tool call
 
 ## [18.22.1] - 2026-11-17
 ## [19.4.1] - 2026-12-01

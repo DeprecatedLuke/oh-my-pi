@@ -111,13 +111,12 @@ async function runStep(
 	}
 }
 
+// A request clears this timer, so it fires only after IDLE_MS without one. A parked or
+// detached tool turn still counts as idle: one-shot callers (forced tool calls) never
+// send its result, and a late caller is served from an earlier checkpoint or a replay.
 function retireWhenIdle(key: string, entry: RetainedHost): void {
 	entry.idle = setTimeout(() => {
 		if (implicitSessions.get(key) !== entry) return;
-		if (entry.host.hasPendingTurn) {
-			retireWhenIdle(key, entry);
-			return;
-		}
 		entry.host.close();
 		implicitSessions.delete(key);
 	}, IDLE_MS);
