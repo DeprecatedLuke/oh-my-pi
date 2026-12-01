@@ -16,6 +16,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import { buildSecretObfuscator } from "../secrets";
 import { cfgSecretsEnabled } from "../secrets/settings";
 import type { AgentSession } from "../session/agent-session";
+import type { AiuTotals } from "../session/aiu-billing";
 import type { AuthStorage } from "../session/auth-storage";
 import { SessionManager } from "../session/session-manager";
 import { createSecurityAuthResolver, selectSecurityAuth } from "./auth";
@@ -126,6 +127,7 @@ export interface SecurityScanSession {
 		};
 		cost: number;
 		premiumRequests: number;
+		aiu?: AiuTotals;
 	};
 	abort(options?: { reason?: string }): Promise<void>;
 	dispose(): Promise<void>;
@@ -681,6 +683,7 @@ export class SecurityCoordinator {
 									tokenUsage: { ...stats.tokens },
 									cost: stats.cost,
 									premiumRequests: stats.premiumRequests,
+									...(stats.aiu ? { aiuNano: stats.aiu.nano, aiuUnknownCalls: stats.aiu.unknownCalls } : {}),
 								}
 							: {}),
 					};

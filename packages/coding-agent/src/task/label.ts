@@ -8,19 +8,9 @@ import { resolveModelOverride } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import taskLabelSystemPrompt from "../prompts/system/task-label.md" with { type: "text" };
 import { generateSessionTitle, type TitleUsageReporter } from "../utils/title-generator";
+import { labelEchoesHandle } from "./task-details";
 
 const TASK_LABEL_SYSTEM_PROMPT = prompt.render(taskLabelSystemPrompt);
-
-/** True when a generated label is just the spawn handle, including `Name-2`. */
-export function labelEchoesHandle(handle: string | undefined, label: string): boolean {
-	if (!handle) return false;
-	if (label.localeCompare(handle, undefined, { sensitivity: "accent" }) === 0) return true;
-	const separator = handle.lastIndexOf("-");
-	if (separator <= 0) return false;
-	const prefix = handle.slice(0, separator);
-	const suffix = handle.slice(separator + 1);
-	return /^\d+$/.test(suffix) && prefix.localeCompare(label, undefined, { sensitivity: "accent" }) === 0;
-}
 
 /** Session accessors the label request needs; both redactors are absent when the session has no configured secrets. */
 export interface TaskLabelOptions {

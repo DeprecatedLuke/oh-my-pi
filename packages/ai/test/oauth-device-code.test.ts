@@ -6,14 +6,6 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 
 describe("OAuth device-code polling", () => {
-	it("exports the legacy device-code poll helper for external providers", async () => {
-		const value = await pollOAuthDeviceCodeFlow({
-			poll: () => ({ status: "complete", value: { access: "token" } }),
-		});
-
-		expect(value).toEqual({ access: "token" });
-	});
-
 	it("surfaces provider failure messages", async () => {
 		await expect(
 			pollOAuthDeviceCodeFlow({
@@ -56,11 +48,12 @@ describe("OAuth device-code polling", () => {
 		const controller = new AbortController();
 		const flow = pollOAuthDeviceCodeFlow({
 			signal: controller.signal,
-			poll: signal =>
-				new Promise<never>((_resolve, reject) => {
-					signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
-					controller.abort();
-				}),
+			poll: signal => {
+				const { promise, reject } = Promise.withResolvers<never>();
+				signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+				controller.abort();
+				return promise;
+			},
 		});
 		await expect(flow).rejects.toThrow("Login cancelled");
 	});

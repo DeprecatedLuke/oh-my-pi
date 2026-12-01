@@ -11,6 +11,7 @@ import type { HindsightConfig } from "./config";
 import {
 	composeRecallQuery,
 	formatMemories,
+	HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 	type HindsightMessage,
 	prepareRetentionTranscript,
 	sliceLastTurnsByUserBoundary,
@@ -577,7 +578,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const history = extractMessages(this.session.sessionManager.getEntries());
 		const queryMessages = [...history, { role: "user" as const, content: latestPrompt }];
 		const query = composeRecallQuery(latestPrompt, queryMessages, this.config.recallContextTurns);
-		const truncated = truncateRecallQuery(query, latestPrompt, this.config.recallMaxQueryChars);
+		const truncated = truncateRecallQuery(
+			query,
+			latestPrompt,
+			this.config.recallMaxQueryChars,
+			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
+		);
 		const { context, ok } = await this.recallForContext(truncated, signal);
 		if (!ok) return undefined;
 
@@ -617,7 +623,12 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 		const latest = this.obfuscateTextForService(lastUser.content);
 		const query = composeRecallQuery(latest, messages, this.config.recallContextTurns);
-		const truncated = truncateRecallQuery(query, latest, this.config.recallMaxQueryChars);
+		const truncated = truncateRecallQuery(
+			query,
+			latest,
+			this.config.recallMaxQueryChars,
+			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
+		);
 		const { context } = await this.recallForContext(truncated, signal);
 		return context ?? undefined;
 	}
@@ -640,7 +651,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 			// bank, but we do NOT POST to create new ones unless they explicitly
 			// asked. `/memory mm seed` remains the explicit-write entry point.
 			if (this.config.mentalModelAutoSeed) {
-				const seeds = resolveSeedsForScope(scope, this.config.scoping);
+				const seeds = resolveSeedsForScope(scope, this.config.scoping, this.config.mentalModelMaxTokens);
 				if (seeds.length > 0) {
 					await ensureMentalModels(this.client, this.bankId, seeds, this.config.debug);
 				}
