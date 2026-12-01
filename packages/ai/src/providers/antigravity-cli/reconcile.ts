@@ -95,8 +95,10 @@ export function transcriptDigest(messages: readonly Message[]): string {
 /**
  * Replay earlier turns as labelled text and image blocks, then send trailing input directly.
  * agy keeps only the first {@link AGY_PROMPT_BYTES} of a prompt and silently drops the rest,
- * so the trailing input and the optional first-message `reminder` are always kept whole and
- * history is dropped oldest first (oversized text parts are cut in the middle) to fit.
+ * so the trailing input and the optional first-message `reminder` are always kept whole.
+ * The leading input run (the original request, or a compaction summary that replaced it)
+ * is kept next, then the newest history; the messages between them are dropped to fit.
+ * Oversized text parts are cut in the middle.
  */
 export function replayPrompt(replay: readonly Message[], reminder?: string): ContentBlock[] {
 	let split = replay.length;
@@ -115,8 +117,16 @@ export function replayPrompt(replay: readonly Message[], reminder?: string): Con
 		blockBytes(input) -
 		blockBytes([open, close]) -
 		OMISSION_NOTE_BYTES;
+	const pinned: ContentBlock[][] = [];
+	for (let index = 0; index < split && isInputMessage(replay[index]!); index++) {
+		const blocks = historyBlocks(replay[index]!);
+		const size = blockBytes(blocks);
+		if (size > budget) break;
+		budget -= size;
+		pinned.push(blocks);
+	}
 	const kept: ContentBlock[][] = [];
-	for (let index = split - 1; index >= 0; index--) {
+	for (let index = split - 1; index >= pinned.length; index--) {
 		const blocks = historyBlocks(replay[index]!);
 		const size = blockBytes(blocks);
 		if (size > budget) break;
@@ -124,17 +134,17 @@ export function replayPrompt(replay: readonly Message[], reminder?: string): Con
 		kept.push(blocks);
 	}
 	kept.reverse();
-	const omitted = split - kept.length;
+	const omitted = split - pinned.length - kept.length;
 	const note: ContentBlock[] =
 		omitted > 0
 			? [
 					{
 						type: "text",
-						text: `<omitted messages="${omitted}">The ${omitted} oldest messages were dropped to fit the input limit.</omitted>`,
+						text: `<omitted messages="${omitted}">${omitted} earlier messages were dropped here to fit the input limit.</omitted>`,
 					},
 				]
 			: [];
-	return [...head, open, ...note, ...kept.flat(), close, ...input];
+	return [...head, open, ...pinned.flat(), ...note, ...kept.flat(), close, ...input];
 }
 
 /** agy truncates one prompt's text at this many UTF-8 bytes, keeping the start. */
