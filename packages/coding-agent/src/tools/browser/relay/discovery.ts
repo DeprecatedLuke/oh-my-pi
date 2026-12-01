@@ -125,7 +125,8 @@ export async function discoverRelayEndpoints(options?: DiscoverRelayEndpointsOpt
 			}
 			const stat = await fs.stat(path.join(dir, name));
 			if (!pidAlive) {
-				if (listeningPorts === undefined) listeningPorts = await readListeningLoopbackPorts(options?.procNetTcpPath);
+				if (listeningPorts === undefined)
+					listeningPorts = await readListeningLoopbackPorts(options?.procNetTcpPath);
 				if (!listeningPorts?.get(port)?.has(stat.uid)) continue;
 			}
 			live.push({ port, started: stat.mtimeMs, pidAlive });

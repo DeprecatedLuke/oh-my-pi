@@ -49,7 +49,7 @@ describe("discoverRelayEndpoints", () => {
 			].join("\n"),
 		);
 
-		expect(discoverRelayEndpoints({ dir: endpointsDir, procNetTcpPath: procNetTcp })).toEqual([
+		expect(await discoverRelayEndpoints({ dir: endpointsDir, procNetTcpPath: procNetTcp })).toEqual([
 			"http://127.0.0.1:28173",
 		]);
 	});
@@ -68,7 +68,7 @@ describe("discoverRelayEndpoints", () => {
 		const procNetTcp = tmp.join("proc-net-tcp");
 		await Bun.write(procNetTcp, procNetTcpRow(LOOPBACK_IPV4_HEX, 29101, "0A", ownerUid));
 
-		expect(discoverRelayEndpoints({ dir: endpointsDir, procNetTcpPath: procNetTcp })).toEqual([
+		expect(await discoverRelayEndpoints({ dir: endpointsDir, procNetTcpPath: procNetTcp })).toEqual([
 			"http://127.0.0.1:29100",
 			"http://127.0.0.1:29101",
 		]);
@@ -79,12 +79,12 @@ describe("discoverRelayEndpoints", () => {
 			const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
 			try {
 				await Bun.write(tmp.join("endpoints", `${FOREIGN_PID}-${server.port}`), "");
-				expect(discoverRelayEndpoints({ dir: endpointsDir })).toEqual([`http://127.0.0.1:${server.port}`]);
+				expect(await discoverRelayEndpoints({ dir: endpointsDir })).toEqual([`http://127.0.0.1:${server.port}`]);
 			} finally {
 				server.stop(true);
 			}
 			// Once the server stops listening, the stale file is no longer returned.
-			expect(discoverRelayEndpoints({ dir: endpointsDir })).toEqual([]);
+			expect(await discoverRelayEndpoints({ dir: endpointsDir })).toEqual([]);
 		});
 	}
 });

@@ -8,9 +8,9 @@ Infer what each regex masks, then make the name a GENERIC SEMANTIC ANALOG of it:
 - Letters, digits, and spaces only; keep it to a word or two.
 
 <patterns>
-{{#each patterns}}
-- /{{this.regex}}/{{this.flags}}
-{{/each}}
+{% for pattern in patterns %}
+- /{{ pattern.regex }}/{{ pattern.flags }}
+{% endfor %}
 </patterns>
 
 Call `submit_patterns` with `resolved: true` and the SAME patterns in the SAME order, each carrying its original `regex` and `flags` plus the new `friendlyName`. Do not modify any regex or flags.

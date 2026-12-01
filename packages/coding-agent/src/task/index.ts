@@ -435,7 +435,6 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		structured: options.structured,
 		steps: options.steps,
 		asyncEnabled: options.asyncEnabled,
-		MAX_CONCURRENCY: options.maxConcurrency,
 		hasBlockingAgents: renderedAgents.some(agent => agent.blocking),
 		hasStructuredAgents: renderedAgents.some(agent => agent.structured),
 		hasModelMentions: options.sessionAgents.length > 0,
