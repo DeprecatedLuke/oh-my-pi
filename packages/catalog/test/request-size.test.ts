@@ -81,6 +81,7 @@ describe("image-count-budget", () => {
 		["cursor", "cursor-agent", CURSOR_URL, "claude-opus-5-high", 20],
 		["cursor", "cursor-agent", CURSOR_URL, "claude-4.5-sonnet", 20],
 		["cursor", "cursor-agent", CURSOR_URL, "default", 20],
+		["antigravity-cli", "antigravity-acp", "https://antigravity.google", "gemini-4-neon", 200],
 		["ramp", "anthropic-messages", ANTHROPIC_API, "claude-opus-5-5", undefined],
 	] as const)("%s %s/%s carries %p images", (provider, api, baseUrl, id, images) => {
 		expect(budgets(provider, api, baseUrl, id).images).toBe(images);
