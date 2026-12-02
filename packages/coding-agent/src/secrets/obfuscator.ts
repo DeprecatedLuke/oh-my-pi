@@ -128,11 +128,14 @@ const MAX_PREFIX_REGEX_MEMO = 4096;
 const MAX_SHARED_EPOCHS = 64;
 
 /**
- * Batches a {@link TextScan} may sit unread before it is dropped. A request
- * runs a few batches over the same history, so history texts stay cached
- * while texts that left the context are released.
+ * How long a {@link TextScan} may sit unread before it is dropped. History is
+ * re-sent on every request, but advisors, subagents and side requests run their
+ * own batches on the same transformer in between, so retention counted in
+ * batches evicted the whole history and rescanned it every few requests.
  */
-const SCAN_RETENTION_BATCHES = 8;
+const SCAN_IDLE_MS = 15 * 60_000;
+/** Minimum time between sweeps of idle scans. */
+const SCAN_SWEEP_INTERVAL_MS = 60_000;
 
 /**
  * Per-string results reused across {@link SecretObfuscator.batch} calls. Each
@@ -140,8 +143,8 @@ const SCAN_RETENTION_BATCHES = 8;
  * it can change.
  */
 interface TextScan {
-	/** Batch that last read this entry; idle entries are swept. */
-	batch: number;
+	/** When a batch last read this entry; idle entries are swept. */
+	readAt: number;
 	/** Regex values in the raw text (a pure function of the text: regex entries never change). */
 	initialValues: readonly string[];
 	/** Literal-mapping version `literalFree` was computed under. */
@@ -316,8 +319,10 @@ export class SecretObfuscator {
 	readonly #scans = new Map<string, TextScan>();
 	/** Whether a {@link batch} is open. */
 	#inBatch = false;
-	/** Outermost batches started so far; stamps {@link TextScan.batch}. */
-	#batchCount = 0;
+	/** Start of the open batch; stamps {@link TextScan.readAt}. */
+	#batchStartedAt = 0;
+	/** When idle scans were last swept. */
+	#sweptAt = 0;
 	/** Shared-values {@link SecretValueSet.contentKey} → epoch, so equal sets from different batches share memoized outputs. */
 	readonly #epochByContent = new Map<string, number>();
 	/** Contents of each remembered shared-values epoch, for diffing against the set a result was computed with. */
@@ -725,7 +730,7 @@ export class SecretObfuscator {
 				(memo.outputRevision === revision && memo.outputEpoch === epoch) ||
 				this.#outputStillValid(text, memo, sharedSnapshot, epoch!, revision)
 			) {
-				memo.batch = this.#batchCount;
+				memo.readAt = this.#batchStartedAt;
 				return memo.output;
 			}
 		}
@@ -951,21 +956,23 @@ export class SecretObfuscator {
 	 * Run `run` as one outbound batch (collect, then redact, over one message
 	 * list) so each string is scanned once for both. Per-string scans and
 	 * outputs carry to later batches, so history re-sent every request is not
-	 * rescanned; strings no batch read for {@link SCAN_RETENTION_BATCHES}
-	 * batches are dropped. Nested calls join the outer batch.
+	 * rescanned; strings no batch read for {@link SCAN_IDLE_MS} are dropped.
+	 * Nested calls join the outer batch.
 	 */
 	batch<T>(run: () => T): T {
 		if (this.#inBatch) return run();
 		this.#inBatch = true;
-		this.#batchCount++;
+		const now = Date.now();
+		this.#batchStartedAt = now;
 		try {
 			return run();
 		} finally {
 			this.#inBatch = false;
-			if (this.#batchCount % SCAN_RETENTION_BATCHES === 0) {
-				const oldest = this.#batchCount - SCAN_RETENTION_BATCHES;
+			if (now - this.#sweptAt >= SCAN_SWEEP_INTERVAL_MS) {
+				this.#sweptAt = now;
+				const oldest = now - SCAN_IDLE_MS;
 				for (const [text, scan] of this.#scans) {
-					if (scan.batch <= oldest) this.#scans.delete(text);
+					if (scan.readAt < oldest) this.#scans.delete(text);
 				}
 			}
 		}
@@ -1037,6 +1044,8 @@ export class SecretObfuscator {
 		}
 
 		// 3. Process regex entries — discover new matches
+		// Text the last post-replace collection scanned: rescanning an identical string adds nothing.
+		let collected: string | undefined;
 		for (const entry of this.#regexEntries) {
 			if (!this.#entryMayMatch(entry, result)) continue;
 			entry.regex.lastIndex = 0;
@@ -1132,7 +1141,8 @@ export class SecretObfuscator {
 					origin = replaceRange(origin, match.start, match.end, "F".repeat(placeholder.length));
 				}
 			}
-			if (entry.mode === "replace") {
+			if (entry.mode === "replace" && result !== collected) {
+				collected = result;
 				for (const secretValue of this.#collectRegexSecretValues(result)) {
 					this.#currentRegexSecretValues.add(secretValue);
 				}
@@ -1593,7 +1603,7 @@ export class SecretObfuscator {
 		const literalVersion = this.#literalVersion;
 		const cached = this.#inBatch ? this.#scans.get(text) : undefined;
 		if (cached !== undefined) {
-			cached.batch = this.#batchCount;
+			cached.readAt = this.#batchStartedAt;
 			if (cached.literalVersion !== literalVersion) {
 				cached.literalVersion = literalVersion;
 				cached.literalFree = this.#isLiteralFree(text);
@@ -1604,7 +1614,7 @@ export class SecretObfuscator {
 		const mayNeedRedaction = this.#mayNeedRedaction(text);
 		const rawValues = this.#collectRegexSecretValues(text, mayNeedRedaction ? undefined : false);
 		const scan: TextScan = {
-			batch: this.#batchCount,
+			readAt: this.#batchStartedAt,
 			initialValues: rawValues.size === 0 ? NO_VALUES : [...rawValues],
 			literalVersion,
 			literalFree: !mayNeedRedaction || this.#isLiteralFree(text),
