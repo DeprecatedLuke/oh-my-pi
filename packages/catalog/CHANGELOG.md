@@ -9,6 +9,7 @@
 ### Fixed
 
 - Fixed ClinePass GLM-5.2 catalog metadata advertising the unsupported `max` reasoning effort instead of the gateway's `xhigh` top tier.
+- Fixed Antigravity CLI models dropping all but the 5 newest images from context, which made them re-read screenshots in a loop and restart agy's conversation on every image.
 
 ## [19.4.1] - 2026-12-01
 

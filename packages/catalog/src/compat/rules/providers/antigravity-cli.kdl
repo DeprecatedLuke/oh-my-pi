@@ -10,6 +10,11 @@ provider "antigravity-cli" {
 	preserves-max-output-tokens #false
 	// agy executes its control tools internally alongside the IDE MCP tools.
 	requires-native-tools #true
+	// agy forwards to Google's backend; take the google/google-vertex budget.
+	// The default floor of 5 evicted the oldest image on every new one: the
+	// model saw "[image omitted: provider image limit]" and re-read it, and the
+	// rewritten history forced a full agy replay each step.
+	image-count-budget 200
 	// Every row carries a zero rate card because plan quota covers the request,
 	// so an undeclared zero would render as `free` pricing. These models are
 	// included in the signed-in plan instead.
