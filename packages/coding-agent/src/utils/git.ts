@@ -3,13 +3,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $which, hasFsCode, isEacces, isEisdir, isEnoent, isEnotdir, Snowflake } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
-import {
-	parseDiffHunks as parseCommitDiffHunks,
-	parseFileDiffs,
-	parseFileHunks,
-	parseNumstat,
-} from "../commit/git/diff";
-import type { FileDiff, FileHunks, NumstatEntry } from "../commit/types";
+import { parseDiffHunks as parseCommitDiffHunks, parseFileDiffs, parseFileHunks } from "../commit/git/diff";
+import type { FileDiff, FileHunks } from "../commit/types";
 import { REJECT_PROMPT_COMMAND } from "../exec/non-interactive-env";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 
@@ -1421,10 +1416,6 @@ export const diff = Object.assign(
 			options: Pick<DiffOptions, "cached" | "files" | "signal"> = {},
 		): Promise<string[]> {
 			return splitLines(await diff(cwd, { ...options, nameOnly: true }));
-		},
-		/** Parsed per-file add/remove counts. */
-		async numstat(cwd: string, options: Pick<DiffOptions, "cached" | "signal"> = {}): Promise<NumstatEntry[]> {
-			return parseNumstat(await diff(cwd, { ...options, numstat: true }));
 		},
 		/** Parsed diff hunks for the given files. */
 		async hunks(

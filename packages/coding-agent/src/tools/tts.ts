@@ -16,7 +16,7 @@ import { settings, type Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import ttsDescription from "../prompts/tools/tts.md" with { type: "text" };
 import { buildSecretObfuscator } from "../secrets";
-import { cfgSecretsEnabled } from "../secrets/settings";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_VOICES } from "../tts/models";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
 import { ttsClient } from "../tts/tts-client";
@@ -161,8 +161,8 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 			const xai = model.api === "xai-tts";
 			// Spoken text leaves the machine only on cloud backends; local inference stays as-is.
 			// A heard placeholder is a smaller loss than shipping a configured secret to a provider.
-			const obfuscator = cfgSecretsEnabled.get(settingsInstance)
-				? await buildSecretObfuscator(cwd, settingsInstance.getAgentDir())
+			const obfuscator = isSecretsScannerEnabled(cfgSecretsEnabled.get(settingsInstance))
+				? await buildSecretObfuscator({ cwd, agentDir: settingsInstance.getAgentDir(), includeScanner: true })
 				: undefined;
 			const result = await synthesizeSpeech(
 				model,

@@ -82,7 +82,12 @@ it("redacts the spawning session's project secret from a subagent running in ano
 	await fs.mkdir(childCwd, { recursive: true });
 	await fs.mkdir(artifactsDir, { recursive: true });
 	await Bun.write(path.join(projectDir, ".omp", "secrets.yml"), `- { type: plain, content: "${SECRET}" }\n`);
-	const parentObfuscator = await buildSecretObfuscator(projectDir, agentDir, agentDir);
+	const parentObfuscator = await buildSecretObfuscator({
+		cwd: projectDir,
+		agentDir,
+		keyDir: agentDir,
+		includeScanner: true,
+	});
 	if (!parentObfuscator) throw new Error("Expected the project secrets file to produce an obfuscator");
 
 	const authStorage = createInMemoryAuthStorage();

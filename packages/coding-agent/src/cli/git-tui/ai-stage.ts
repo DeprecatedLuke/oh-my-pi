@@ -19,7 +19,7 @@ import { Settings } from "../../config/settings";
 import { openStandaloneJudge } from "../../judgment/standalone";
 import questionFile from "../../prompts/judge/git-stage.json" with { type: "json" };
 import { buildSecretObfuscator } from "../../secrets";
-import { cfgSecretsEnabled } from "../../secrets/settings";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../../secrets/settings";
 import { mapWithConcurrencyLimitAllSettled } from "../../task/parallel";
 import type { ChangedFile } from "./model/state";
 import type { AiStageOutcome } from "./model/git-tui";
@@ -101,8 +101,8 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 
 	onProgress?.("Resolving model…");
 	const settingsInstance = await Settings.init({ cwd });
-	const obfuscator = cfgSecretsEnabled.get(settingsInstance)
-		? await buildSecretObfuscator(cwd, settingsInstance.getAgentDir())
+	const obfuscator = isSecretsScannerEnabled(cfgSecretsEnabled.get(settingsInstance))
+		? await buildSecretObfuscator({ cwd, agentDir: settingsInstance.getAgentDir(), includeScanner: true })
 		: undefined;
 	// Instructions and hunk text are user content; a configured secret in either must not reach the judge.
 	const redact = obfuscator ? (text: string) => obfuscator.obfuscate(text) : undefined;

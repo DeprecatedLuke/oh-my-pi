@@ -1,5 +1,6 @@
 auth "opencode-go" {
 	name "OpenCode Go"
+	logo "opencode"
 	// OpenCode Console sign-in (RFC 8628). Self-serve Go API keys are gone;
 	// Console user tokens are bound to the workspace picked during approval
 	// (`supports_org_scope`) and authenticate only on the Console inference

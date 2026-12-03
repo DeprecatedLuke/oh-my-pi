@@ -3,7 +3,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../../../config/settings";
 import type { CustomCommandContext } from "../../../../extensibility/custom-commands/types";
 import { buildSecretObfuscator } from "../../../../secrets";
-import { cfgSecretsEnabled } from "../../../../secrets/settings";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../../../../secrets/settings";
 import { journalCompletion } from "../../../../session/model-usage-journal";
 import summaryPrompt from "./prompts/text-summary.md" with { type: "text" };
 import { normalizeTextReviewContextSummary } from "./text-review";
@@ -22,8 +22,8 @@ export async function generateTextReviewContextSummary(
 	// The reviewed text is arbitrary user content and can carry configured secrets;
 	// redact before the request and restore placeholders in the grounded summary.
 	const settings = await Settings.init({ cwd: ctx.cwd });
-	const obfuscator = cfgSecretsEnabled.get(settings)
-		? await buildSecretObfuscator(ctx.cwd, settings.getAgentDir())
+	const obfuscator = isSecretsScannerEnabled(cfgSecretsEnabled.get(settings))
+		? await buildSecretObfuscator({ cwd: ctx.cwd, agentDir: settings.getAgentDir(), includeScanner: true })
 		: undefined;
 	const timeout = AbortSignal.timeout(60_000);
 	const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;

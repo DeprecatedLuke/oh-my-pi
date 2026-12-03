@@ -68,7 +68,13 @@ describe("secrets.modelFiles", () => {
 	});
 
 	it("replaces the global secrets files for a matching model while project secrets apply to every model", async () => {
-		const group = await buildSecretObfuscator(cwd, agentDir, agentDir, { "*opus*": "opus.yml" });
+		const group = await buildSecretObfuscator({
+			cwd,
+			agentDir,
+			keyDir: agentDir,
+			includeScanner: true,
+			modelFiles: { "*opus*": "opus.yml" },
+		});
 		if (!group) throw new Error("expected a secrets transformer group");
 		const text = `g=${globalValue} o=${opusValue} p=${projectValue}`;
 
@@ -84,7 +90,13 @@ describe("secrets.modelFiles", () => {
 	});
 
 	it("restores placeholders minted by any member of the group", async () => {
-		const group = await buildSecretObfuscator(cwd, agentDir, agentDir, { "*opus*": "opus.yml" });
+		const group = await buildSecretObfuscator({
+			cwd,
+			agentDir,
+			keyDir: agentDir,
+			includeScanner: true,
+			modelFiles: { "*opus*": "opus.yml" },
+		});
 		if (!group) throw new Error("expected a secrets transformer group");
 		const opus = group.forModel(OPUS);
 		const sonnet = group.forModel(SONNET);
@@ -99,7 +111,13 @@ describe("secrets.modelFiles", () => {
 	});
 
 	it("drops the global files for a model mapped to an empty list but keeps built-in credential patterns", async () => {
-		const group = await buildSecretObfuscator(cwd, agentDir, agentDir, { "*opus*": [] });
+		const group = await buildSecretObfuscator({
+			cwd,
+			agentDir,
+			keyDir: agentDir,
+			includeScanner: true,
+			modelFiles: { "*opus*": [] },
+		});
 		if (!group) throw new Error("expected a secrets transformer group");
 		const githubToken = `ghp_${"aB3".repeat(12)}`;
 

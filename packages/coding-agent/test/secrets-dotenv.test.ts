@@ -78,7 +78,7 @@ describe("dotenv file secrets", () => {
 		const token = uniqueSecret("tok");
 		await fs.writeFile(path.join(cwd, ".env"), `API_TOKEN=${token}\nNODE_ENV=development-long\n`);
 
-		const obfuscator = await buildSecretObfuscator(cwd, agentDir, agentDir);
+		const obfuscator = await buildSecretObfuscator({ cwd, agentDir, keyDir: agentDir, includeScanner: true });
 		if (!obfuscator) throw new Error("expected an obfuscator for a cwd with dotenv secrets");
 		const masked = obfuscator.obfuscate(`auth header uses ${token} in development-long mode`);
 
@@ -175,7 +175,7 @@ describe("dotenv file secrets", () => {
 			`VPN_TOKEN=${visibleSecret}\nVPN_REGION=fixture-singapore-region\nVPN_PASSWORD=${hiddenSecret}\n`,
 		);
 		await fs.writeFile(path.join(cwd, "connection.txt"), `connect using ${hiddenSecret}\n`);
-		const obfuscator = await buildSecretObfuscator(cwd, agentDir, agentDir);
+		const obfuscator = await buildSecretObfuscator({ cwd, agentDir, keyDir: agentDir, includeScanner: true });
 		if (!obfuscator) throw new Error("expected the session obfuscator");
 		const tool = createReadTool(cwd, obfuscator);
 

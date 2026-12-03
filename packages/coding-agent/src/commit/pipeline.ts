@@ -5,7 +5,7 @@ import { Settings } from "../config/settings";
 import { cfgCommitChangelogMaxDiffChars } from "./settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { buildSecretObfuscator } from "../secrets";
-import { cfgSecretsEnabled } from "../secrets/settings";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { runAgenticCommit } from "./agentic";
 import { runChangelogFlow } from "./changelog";
 import { formatConventionalCommit } from "./conventional/normalization";
@@ -77,8 +77,8 @@ async function updateChangelog(cwd: string, args: CommitCommandArgs): Promise<vo
 		await registry.refresh();
 		await loadCliExtensionProviders(registry, settings, cwd);
 		const primary = await resolvePrimaryModel(args.model, settings, registry);
-		const obfuscator = cfgSecretsEnabled.get(settings)
-			? await buildSecretObfuscator(cwd, settings.getAgentDir())
+		const obfuscator = isSecretsScannerEnabled(cfgSecretsEnabled.get(settings))
+			? await buildSecretObfuscator({ cwd, agentDir: settings.getAgentDir(), includeScanner: true })
 			: undefined;
 		await runChangelogFlow({
 			cwd,

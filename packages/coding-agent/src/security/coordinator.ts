@@ -14,7 +14,7 @@ import securityRequestPrompt from "../prompts/security/scan-request.md" with { t
 import securityPublishDescription from "../prompts/tools/security-publish.md" with { type: "text" };
 import { AgentRegistry } from "../registry/agent-registry";
 import { buildSecretObfuscator } from "../secrets";
-import { cfgSecretsEnabled } from "../secrets/settings";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import type { AgentSession } from "../session/agent-session";
 import type { AiuTotals } from "../session/aiu-billing";
 import type { AuthStorage } from "../session/auth-storage";
@@ -262,8 +262,12 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 			: AgentRegistry.global().get(input.host.agentId)?.session?.obfuscator;
 	const obfuscator =
 		parentObfuscator ??
-		(cfgSecretsEnabled.get(input.host.settings)
-			? await buildSecretObfuscator(input.plan.repositoryRoot, input.host.settings.getAgentDir())
+		(isSecretsScannerEnabled(cfgSecretsEnabled.get(input.host.settings))
+			? await buildSecretObfuscator({
+					cwd: input.plan.repositoryRoot,
+					agentDir: input.host.settings.getAgentDir(),
+					includeScanner: true,
+				})
 			: undefined);
 	const { createAgentSession } = await import("../sdk");
 	const { session } = await createAgentSession({
@@ -754,8 +758,4 @@ export function getSecurityCoordinator(host: SecurityCoordinatorHost): SecurityC
 	const coordinator = new SecurityCoordinator(host);
 	COORDINATORS.set(key, coordinator);
 	return coordinator;
-}
-
-export function resetSecurityCoordinatorsForTests(): void {
-	COORDINATORS.clear();
 }
