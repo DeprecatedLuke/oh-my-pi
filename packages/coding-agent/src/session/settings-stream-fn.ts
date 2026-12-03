@@ -21,6 +21,7 @@ import { matchRetryCyberFallbackModels } from "./retry-fallback-chains";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
+	cfgModelLoopGuardToolCallReminder,
 	cfgModelLoopGuardEnabled,
 	cfgOmitThinking,
 	cfgProvidersAnthropicServerSideFallback,
@@ -189,6 +190,7 @@ export function createSettingsAwareStreamFn(
 			loopGuard: {
 				enabled: cfgModelLoopGuardEnabled.get(settings),
 				checkAssistantContent: cfgModelLoopGuardCheckAssistantContent.get(settings),
+				toolCallReminder: cfgModelLoopGuardToolCallReminder.get(settings),
 				...streamOptions?.loopGuard,
 			},
 			hideThinkingSummary: streamOptions?.hideThinkingSummary ?? cfgOmitThinking.get(settings),

@@ -8,7 +8,7 @@ import { Settings } from "../../config/settings";
 import { cfgCommit } from "../settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../../sdk";
 import { buildSecretObfuscator } from "../../secrets";
-import { cfgSecretsEnabled } from "../../secrets/settings";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../../secrets/settings";
 import type { ModelUsageLedger } from "../../session/model-usage-journal";
 import { resolvePrimaryModel, resolveSmolModel } from "../model-selection";
 import type { ConventionalCommit } from "../types";
@@ -105,8 +105,8 @@ async function createOmpInference(
 		const cache = config.cacheEnabled
 			? await CommitInferenceCache.open(getCommitCacheDbPath(), config.cacheTtlDays)
 			: null;
-		const obfuscator = cfgSecretsEnabled.get(settings)
-			? await buildSecretObfuscator(options.cwd, settings.getAgentDir())
+		const obfuscator = isSecretsScannerEnabled(cfgSecretsEnabled.get(settings))
+			? await buildSecretObfuscator({ cwd: options.cwd, agentDir: settings.getAgentDir(), includeScanner: true })
 			: undefined;
 		return new OmpCommitInference({
 			primary,

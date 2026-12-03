@@ -45,7 +45,12 @@ describe("child session secret inheritance", () => {
 		await Bun.write(path.join(projectDir, ".omp", "secrets.yml"), `- { type: plain, content: "${SECRET}" }\n`);
 
 		// The parent session's obfuscator, resolved from the parent's project.
-		const parentObfuscator = await buildSecretObfuscator(projectDir, agentDir, agentDir);
+		const parentObfuscator = await buildSecretObfuscator({
+			cwd: projectDir,
+			agentDir,
+			keyDir: agentDir,
+			includeScanner: true,
+		});
 		if (!parentObfuscator) throw new Error("Expected the project secrets file to produce an obfuscator");
 		const placeholder = parentObfuscator.obfuscate(SECRET);
 		expect(placeholder).not.toContain(SECRET);

@@ -10,9 +10,8 @@
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
-import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
-import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { MCPToolGrant } from "../mcp/manager";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AiuTotals } from "../session/aiu-billing";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "../task/task-details";
@@ -204,15 +203,6 @@ export interface AgentRegistryApi {
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void;
 	/** Subscribe to registry events; returns the unsubscribe function. */
 	onChange(listener: RegistryListener): () => void;
-	/**
-	 * Re-point a session's live descendants at a replaced secret obfuscator.
-	 * Absent on worker proxies: a worker holds no live child sessions of its own.
-	 */
-	propagateObfuscator?(
-		rootId: string,
-		previous: SecretObfuscator | undefined,
-		next: SecretObfuscator | undefined,
-	): number;
 }
 
 export class AgentRegistry implements AgentRegistryApi {
@@ -278,7 +268,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		this.#refs.set(ref.id, ref);
 		this.#snapshot = undefined;
 		// Name colours follow arrival order; a re-registered or restored ref keeps its original `createdAt`.
-		if (ref.kind === "sub") noteAgentArrival(ref.id, ref.createdAt);
+		if (ref.kind === "sub") noteAgentArrival(this);
 		this.#emit({ type: "registered", ref });
 		return ref;
 	}
@@ -516,40 +506,6 @@ export class AgentRegistry implements AgentRegistryApi {
 
 	get(id: string): AgentRef | undefined {
 		return this.#refs.get(id);
-	}
-
-	/**
-	 * Re-point a session's live descendants at a replaced secret obfuscator.
-	 * Children inherit their spawner's obfuscator by identity, so after
-	 * it is replaced (e.g. a live secrets switch-on) they would otherwise keep redacting with the stale
-	 * set. Returns how many live sessions were re-pointed.
-	 */
-	propagateObfuscator(
-		rootId: string,
-		previous: SecretObfuscator | undefined,
-		next: SecretObfuscator | undefined,
-	): number {
-		const subtree = new Set<string>([rootId]);
-		let frontier = [rootId];
-		while (frontier.length > 0) {
-			const added: string[] = [];
-			for (const ref of this.#refs.values()) {
-				if (ref.parentId === undefined || !frontier.includes(ref.parentId) || subtree.has(ref.id)) continue;
-				subtree.add(ref.id);
-				added.push(ref.id);
-			}
-			frontier = added;
-		}
-		let updated = 0;
-		for (const ref of this.#refs.values()) {
-			if (ref.id === rootId || !subtree.has(ref.id)) continue;
-			const live = ref.session;
-			// A session homed on another thread keeps its own obfuscator; only local ones share this process's.
-			if (!live || !isLocalAgentSession(live) || live.obfuscator !== previous) continue;
-			live.setObfuscator(next);
-			updated++;
-		}
-		return updated;
 	}
 
 	list(): readonly AgentRef[] {
