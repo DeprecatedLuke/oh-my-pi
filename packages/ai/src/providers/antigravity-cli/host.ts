@@ -70,6 +70,7 @@ const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
 // A trailing warning line, withheld until the turn either continues or ends on it.
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
 const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/;
+const AUTH_EXPIRED = /\boauth2: token expired\b|\bUNAUTHENTICATED\b|\bcode 401\b/;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
@@ -834,7 +835,10 @@ export class AgyHost implements ProviderSessionState {
 		}
 		const lineStart = text.lastIndexOf("\n") + 1;
 		const retryStart = mayBecomeRetryNotice(text.slice(lineStart)) ? lineStart : text.length;
-		const visible = text.slice(0, Math.min(retryStart, TRAILING_WARNING.exec(text)?.index ?? text.length));
+		let visible = text.slice(0, Math.min(retryStart, TRAILING_WARNING.exec(text)?.index ?? text.length));
+		// Whitespace before any output waits with what follows it, so a turn that only reports
+		// agy's failure emits nothing and omp can still retry the request.
+		if (!visible.trim() && !(writer && hasUsableOutput(writer))) visible = "";
 		if (visible.length < text.length) this.#held = { kind, text: text.slice(visible.length) };
 		if (visible) emit(writer, kind, visible);
 	}
@@ -873,12 +877,15 @@ export class AgyHost implements ProviderSessionState {
 			this.#fail(rateLimitError(exhausted));
 			return;
 		}
+		// agy ≥1.5.14 ends a failed request on one "⚠ <error>" line: a failure, not a reply.
+		const failure =
+			this.#held && !hasUsableOutput(writer) ? FINAL_NOTICE.exec(this.#held.text)?.[1]?.trim() : undefined;
+		if (failure) {
+			this.#fail(noticeError(failure));
+			return;
+		}
 		this.#releaseHeld(writer);
-		if (
-			!writer.output.content.some(
-				block => (block.type === "text" && block.text.trim().length > 0) || block.type === "toolCall",
-			)
-		) {
+		if (!hasUsableOutput(writer)) {
 			this.#fail(new Error("Antigravity CLI ended the request without a usable response"));
 			return;
 		}
@@ -1062,6 +1069,23 @@ function quotaNotice(notice: RegExp, text: string): string | undefined {
 /** The 429 that lets omp rotate credentials or fall back on an exhausted agy account. */
 function rateLimitError(detail: string): ProviderHttpError {
 	return new ProviderHttpError(`Antigravity CLI rate limited: ${detail}`, 429, { code: "RESOURCE_EXHAUSTED" });
+}
+
+/** Whether a step has produced visible text or a tool call. */
+function hasUsableOutput(writer: StepWriter): boolean {
+	return writer.output.content.some(
+		block => (block.type === "text" && block.text.trim().length > 0) || block.type === "toolCall",
+	);
+}
+
+/**
+ * The error for agy's lone failure line. An expired token is a 401 so omp mints a new one and
+ * retries: agy cannot renew a staged token that has no refresh token (an auth-broker grant).
+ */
+function noticeError(detail: string): Error {
+	return AUTH_EXPIRED.test(detail)
+		? new ProviderHttpError(`Antigravity CLI authentication failed: ${detail}`, 401)
+		: new Error(`Antigravity CLI request failed: ${detail}`);
 }
 
 /** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */

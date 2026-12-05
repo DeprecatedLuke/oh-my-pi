@@ -7,6 +7,9 @@
 - Fixed Codex models routed through the auth gateway showing no thinking levels and a 272K window when the client's catalog lacks them (e.g. `openai-codex/gpt-6.2-sol`): `/v1/models` now reports `context_window` and the reasoning levels for those models
 - Fixed Antigravity CLI sessions forgetting the task after compaction: when a replay exceeds agy's prompt limit, the compaction summary and original request are now kept and middle history is dropped instead
 - Fixed `agy` processes piling up after one-shot Antigravity CLI requests (background job captions and widgets): an idle host now stops after 5 minutes even when its last step ended at a tool call
+- Fixed Antigravity CLI replies reading "⚠ agent executor error: … oauth2: token expired and refresh token is not set" with auth-broker logins: tokens are now renewed 15 minutes before expiry, and an expired token fails the request so it retries with a new one
+- Fixed Antigravity CLI failures ("⚠ agent executor error: …") appearing as the model's reply instead of as an error
+- Changed Antigravity CLI token renewal to run through `agy` itself; omp no longer calls Google's OAuth token endpoint
 
 ## [18.22.1] - 2026-11-17
 ## [19.4.2] - 2026-12-03

@@ -7,6 +7,12 @@ auth "antigravity-cli" {
 	logo "google-antigravity"
 	login-warning "Google explicitly supports ACP-compatible editors, but its guidance on third-party coding agents is inconsistent. This provider uses the official agy CLI over ACP with your Antigravity login."
 	login "custom" hook="antigravity-cli"
-	refresh hook="antigravity-cli"
+	// The refresh hook has agy renew the grant; omp never calls Google's token endpoint.
+	// agy treats an access token as expired 5 minutes early and cannot renew one staged
+	// without a refresh token (an auth-broker grant), so renewing 15 minutes early keeps a
+	// staged token usable by agy for at least 10 minutes of a request.
+	refresh hook="antigravity-cli" {
+		window-ms 900000
+	}
 	api-key-format "structured"
 }
