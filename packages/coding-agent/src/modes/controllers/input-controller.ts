@@ -1375,12 +1375,12 @@ export class InputController {
 		const obfuscator = this.ctx.session.obfuscator;
 		if (obfuscator?.obfuscates()) {
 			richText = obfuscateRichText(richText ?? text, obfuscator);
-			text = richTextToLlmText(richText).trim();
+			text = richTextToLlmText(richText, { obfuscator }).trim();
 		}
 		const compacted = richText ? compactImageAtoms(richText, pendingImages.length) : null;
 		if (compacted) {
 			richText = compacted.richText;
-			text = richTextToLlmText(richText).trim();
+			text = richTextToLlmText(richText, { obfuscator }).trim();
 		}
 		const images = compacted ? compacted.keep.map(i => pendingImages[i]!) : [...pendingImages];
 		const imageLinks = compacted ? compacted.keep.map(i => pendingImageLinks[i]) : [...pendingImageLinks];
@@ -2454,7 +2454,7 @@ export class InputController {
 				const richText = compacted?.richText ?? rich;
 				const imageList = compacted?.keep.map(index => options.images![index]!) ?? options.images;
 				messages.push({
-					text: richTextToLlmText(richText),
+					text: richTextToLlmText(richText, { obfuscator: this.ctx.session.obfuscator }),
 					richText,
 					images: imageList?.length ? imageList : undefined,
 				});

@@ -657,8 +657,18 @@ export class SecretObfuscator {
 		return this.#namedSecrets.get(id)?.info;
 	}
 
-	/** Display metadata only: recognizing a token never exposes its underlying value. */
+	/** Display metadata only: recognizing a token never exposes its underlying value. Any group member's token counts. */
 	describePlaceholder(placeholder: string): SecretPlaceholderInfo | undefined {
+		const own = this.#describeOwnPlaceholder(placeholder);
+		if (own !== undefined) return own;
+		for (const peer of this.#recoveryPeers) {
+			const info = peer.#describeOwnPlaceholder(placeholder);
+			if (info !== undefined) return info;
+		}
+		return undefined;
+	}
+
+	#describeOwnPlaceholder(placeholder: string): SecretPlaceholderInfo | undefined {
 		const named = this.#placeholderToNamed.get(placeholder);
 		if (named !== undefined) return named;
 		if (this.#lookupLiveAlias(placeholder) === undefined) return undefined;

@@ -1173,7 +1173,9 @@ export class UiHelpers {
 		message: CompactionQueuedMessage,
 		onQueued: (queued: readonly AgentMessage[]) => void,
 	): Promise<void> {
-		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
+		const text = message.richText
+			? richTextToLlmText(message.richText, { obfuscator: this.ctx.session.obfuscator })
+			: message.text;
 		const builtin = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
 			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
