@@ -2168,6 +2168,7 @@ export class Agent {
 			intentTracing: this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneToolDescriptions: this.#pruneToolDescriptions,
+			getPruneToolDescriptions: () => this.#pruneToolDescriptions,
 			inheritedToolDescriptions: this.#inheritedToolDescriptions,
 			dialect: this.#dialect,
 			getDialect: this.#dialectResolver,

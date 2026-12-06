@@ -1,5 +1,6 @@
 auth "opencode-zen" {
-	name "OpenCode Zen"
+	// OpenCode renamed Zen to OpenCode Console (pay-as-you-go); the provider id stays `opencode-zen`.
+	name "OpenCode Console"
 	// OpenCode Console sign-in (RFC 8628); see opencode-go.kdl. Zen is now the
 	// Console's pay-as-you-go tier, served from the gateway root below.
 	// https://opencode.ai/docs/console/api#device-flow
