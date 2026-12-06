@@ -24,6 +24,7 @@
  *   tail still arrives within `stringDormantMs`.
  */
 import { type Clock, systemClock } from "./clock";
+import { isKittyFunctionalCodepoint } from "./keys";
 import { TSP_OPENERS } from "./tsp";
 import { isWin32RecordHead, readWin32PasteRecord } from "./win32";
 
@@ -689,7 +690,9 @@ export class InputTokenizer {
 		if (kitty) {
 			const cp = Number(kitty[3] === "2" && kitty[2] ? kitty[2] : kitty[1]);
 			this.#dedup =
-				cp >= 0x20 && cp < 0xe000 && cp !== 0x7f ? { ch: String.fromCodePoint(cp), at: this.#clock.now() } : null;
+				cp >= 0x20 && cp !== 0x7f && !isKittyFunctionalCodepoint(cp)
+					? { ch: String.fromCodePoint(cp), at: this.#clock.now() }
+					: null;
 		} else {
 			this.#dedup = null;
 		}
