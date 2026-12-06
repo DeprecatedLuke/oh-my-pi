@@ -1492,6 +1492,18 @@ export class SecretObfuscator {
 		}
 	}
 
+	/**
+	 * Original text for a screen that only this user sees: placeholders of anonymous masks (config
+	 * patterns, scanner hits) are restored; saved `@s:` secrets stay masked. One regex pass over `text`.
+	 */
+	revealForDisplay(text: string): string {
+		if (!text.includes("$$") || !this.hasSecrets()) return text;
+		return text.replace(PLACEHOLDER_RE, match => {
+			const info = this.describePlaceholder(match);
+			return info !== undefined && info.id === undefined ? this.deobfuscate(match) : match;
+		});
+	}
+
 	/** Deep-walk an object, deobfuscating string values for LIVE paths (keyed placeholders only). */
 	deobfuscateObject<T>(obj: T): T {
 		if (!this.hasSecrets()) return obj;

@@ -177,6 +177,29 @@ export function obfuscateRichText(rich: RichText, obfuscator?: SecretObfuscator)
 	return visit(rich);
 }
 
+/** Display-only: anonymous masked words (no saved-secret id) back to their original text; the same parts when none. */
+export function revealRichText(obfuscator: SecretObfuscator, rich: RichText): readonly RichTextPart[] {
+	const parts = flattenRichText(rich);
+	let changed = false;
+	const out = parts.map((part): RichTextPart => {
+		if (typeof part === "string") return part;
+		if (part.type === "paste") {
+			const inner = flattenRichText(part.content);
+			const content = revealRichText(obfuscator, inner);
+			if (content === inner) return part;
+			changed = true;
+			return { ...part, content };
+		}
+		if (part.type !== "secret" || part.id || !part.ref) return part;
+		const token = `$$${part.ref}$$`;
+		const shown = obfuscator.revealForDisplay(token);
+		if (shown === token) return part;
+		changed = true;
+		return shown;
+	});
+	return changed ? out : parts;
+}
+
 export function collectSecretIdsFromRichText(rich: RichText): Set<string> {
 	const ids = new Set<string>();
 	function collect(value: RichText) {
