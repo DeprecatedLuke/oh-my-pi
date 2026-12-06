@@ -2601,7 +2601,6 @@ export class TurnRecovery {
 		match: RetryCyberFallbackMatch,
 		options?: { preserveFailedTurn?: boolean },
 	): Promise<boolean> {
-		const ceiling = this.#host.thinkingLevelCeiling();
 		const cyberMap = cfgRetryCyberFallbackModels.get(this.#host.settings);
 		const skipped: Array<{ entry: string; reason: string }> = [];
 		const expandedKeys = new Set([match.key]);
@@ -2630,6 +2629,7 @@ export class TurnRecovery {
 			// entries (`@cyber`, `mistral/deepseek-v4-1-flash-1017`) can name one model.
 			const visitedKey = formatRetryFallbackBaseSelector(selector);
 			let reason: string | undefined;
+			const ceiling = this.#host.thinkingLevelCeiling(candidate);
 			if (this.#refusalWalkTried.has(visitedKey)) reason = "already refused this turn";
 			else if (this.isRetryFallbackSelectorSuppressed(selector)) reason = "cooling down";
 			else if (this.#isNoOpRetryFallback(candidate, selector)) reason = "same as current model";
