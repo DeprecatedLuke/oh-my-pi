@@ -429,9 +429,6 @@ function streamUnguarded<TApi extends Api>(
 			streamUnguarded(resolvedModel, context, options),
 		);
 	}
-	if (!model.requiresGlyphTokenization) {
-		return withProviderInFlightLimit(model, options, limited => streamDispatch(model, context, options, limited));
-	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options?.execHandlers;
 	const wireOptions: OptionsForApi<TApi> | undefined =
@@ -785,9 +782,6 @@ function streamSimpleAttempt<TApi extends Api>(
 	// Requests without an effort keep unknown thinking controls off the wire.
 	const effortRequested = options.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff;
 	if (!effortRequested) model = withoutUnverifiedThinking(model);
-	if (!model.requiresGlyphTokenization) {
-		return streamSimpleRequest(model, context, options);
-	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options.cursorExecHandlers ?? options.execHandlers;
 	const wrappedExecHandlers = execHandlers === undefined ? undefined : codec.wrapCursorExecHandlers(execHandlers);
