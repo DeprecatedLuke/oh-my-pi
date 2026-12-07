@@ -939,13 +939,13 @@ describe("runFindRefusal visibility + resilience", () => {
 });
 
 describe("resolveRefusalModelPattern", () => {
-	it("returns the configured cyber model role", () => {
+	it("returns the configured uncensored model role", () => {
 		const settings = Settings.isolated({});
-		settings.setModelRole("cyber", "anthropic/uncensored-model");
-		expect(resolveRefusalModelPattern(settings)).toBe("anthropic/uncensored-model");
+		settings.setModelRole("uncensored", "opencode-go/deepseek-v4.1-flash");
+		expect(resolveRefusalModelPattern(settings)).toBe("opencode-go/deepseek-v4.1-flash");
 	});
 
-	it("returns undefined when the cyber role is not configured", () => {
+	it("returns undefined when the uncensored role is not configured", () => {
 		const settings = Settings.isolated({});
 		expect(resolveRefusalModelPattern(settings)).toBeUndefined();
 	});

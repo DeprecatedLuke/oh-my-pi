@@ -899,6 +899,14 @@ export interface InteractiveModeContext {
 	isFindingRefusal?(): boolean;
 	/** Abort the in-flight /find-refusal run (Esc handler). */
 	abortFindRefusal?(): void;
+	/** Begin tracking an in-flight /rewrite run; returns its abort signal. */
+	beginRewrite?(): AbortSignal;
+	/** Clear in-flight /rewrite tracking after completion or cancellation. */
+	endRewrite?(): void;
+	/** True while a /rewrite run remains active and un-aborted. */
+	isRewriting?(): boolean;
+	/** Abort the in-flight /rewrite run (Esc handler). */
+	abortRewrite?(): void;
 	/** Interrupt key id for a maintenance working row's stop control; undefined while Esc would not cancel it. */
 	maintenanceInterruptKey(): KeyId | undefined;
 	/** A click on a working row's stop control: the interrupt key's handler. */

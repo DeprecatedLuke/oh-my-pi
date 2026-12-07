@@ -1,12 +1,8 @@
 import { type AgentMessage, instrumentedCompleteSimple } from "@oh-my-pi/pi-agent-core";
 import { jsx, signal } from "@oh-my-pi/pi-tui";
-import {
-	expandRoleAlias,
-	formatModelString,
-	getModelMatchPreferences,
-	resolveModelFromString,
-} from "../../config/model-resolver";
+import { formatModelString } from "../../config/model-resolver";
 import type { Settings } from "../../config/settings";
+import { resolveUncensoredModel, resolveUncensoredModelPattern } from "../../rewrite";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { InteractiveModeContext } from "../../modes/types";
 import { ansiTextRows } from "../../ui/transcript/ansi-text";
@@ -45,12 +41,12 @@ export interface FindRefusalDeps {
 }
 
 /**
- * The judge model pattern for /find-refusal: the configured `cyber` model
+ * The judge model pattern for /find-refusal: the configured `uncensored` model
  * role, or undefined when it is not set. /find-refusal takes no model
  * argument and has no dedicated setting — the role is the single source.
  */
 export function resolveRefusalModelPattern(settings: Settings): string | undefined {
-	return settings.getModelRole("cyber")?.trim() || undefined;
+	return resolveUncensoredModelPattern(settings);
 }
 
 /**
@@ -96,15 +92,13 @@ export async function executeFindRefusal(deps: FindRefusalDeps): Promise<void> {
 
 	const pattern = resolveRefusalModelPattern(settings);
 	if (!pattern) {
-		ui.step("No cyber model configured for /find-refusal. Set the `cyber` model role via the model-role selector.");
+		ui.step(
+			"No uncensored model configured for /find-refusal. Set the `uncensored` model role via the model-role selector.",
+		);
 		return;
 	}
 
-	const uncensoredModel = resolveModelFromString(
-		expandRoleAlias(pattern, settings),
-		available,
-		getModelMatchPreferences(settings),
-	);
+	const uncensoredModel = resolveUncensoredModel(settings, registry).model;
 	if (!uncensoredModel) {
 		ui.step(`Could not resolve refusal-finding model "${pattern}".`);
 		return;
@@ -193,7 +187,7 @@ export async function executeFindRefusal(deps: FindRefusalDeps): Promise<void> {
 	}
 	if (result.entries.length === 0) {
 		ui.step(
-			`${formatModelString(uncensoredModel)} judged the last response a normal answer, not a refusal — nothing to mask. If it was a refusal, set a different model for the \`cyber\` role and retry.`,
+			`${formatModelString(uncensoredModel)} judged the last response a normal answer, not a refusal — nothing to mask. If it was a refusal, set a different model for the \`uncensored\` role and retry.`,
 		);
 		await clearFindRefusalState(agentDir);
 		return;

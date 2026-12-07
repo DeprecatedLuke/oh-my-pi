@@ -1,5 +1,6 @@
+import * as path from "node:path";
 import { errorMessage } from "@oh-my-pi/pi-utils";
-import { clearSubmittedText, restoreDetachedDraft } from "./helpers/draft";
+import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { COLLAB_GUEST_ALLOWED_COMMANDS } from "../collab/guest";
 import { reportTextView } from "../modes/controllers/command-views";
@@ -26,6 +27,7 @@ import { BUILTIN_SESSION_SLASH_COMMANDS } from "./builtin-session";
 import { BUILTIN_SKILLS_SLASH_COMMANDS } from "./builtin-skills";
 import { createTuiFindRefusalUi, executeFindRefusal } from "./helpers/find-refusal";
 import { commandConsumed, parseSlashCommand, usage } from "./helpers/parse";
+import { createTuiRewriteUi, executeRewrite } from "./helpers/rewrite";
 import type {
 	BuiltinSlashCommand,
 	ParsedSlashCommand,
@@ -92,6 +94,71 @@ function findRefusalSlashCommand(name: string, description: string, stacking: bo
 	};
 }
 
+function rewriteSlashCommand(): SlashCommandSpec {
+	return {
+		name: "rewrite",
+		icon: "pencil",
+		description:
+			"Rewrite the current context with instructions using the uncensored model and start an updated session",
+		allowArgs: true,
+		inlineHint: '"<instructions>"',
+		handleTui: async (command, runtime) => {
+			if (refuseImages(command, runtime)) return commandConsumed();
+			const ctx = runtime.ctx;
+			clearSubmittedText(runtime);
+			const ui = createTuiRewriteUi(ctx);
+			const signal = ctx.beginRewrite?.();
+			try {
+				const outcome = await executeRewrite({
+					session: ctx.session,
+					settings: ctx.settings,
+					instructions: command.args,
+					signal,
+					ui,
+					beforeSwitch: () => ui.done(),
+					switchToSession: async sessionFile => {
+						await ctx.handleResumeSession(sessionFile);
+						const activeFile = ctx.sessionManager.getSessionFile();
+						return activeFile !== undefined && path.resolve(activeFile) === path.resolve(sessionFile);
+					},
+					onInMemoryReplaced: async () => {
+						ctx.clearTransientSessionUi();
+						ctx.updateEditorBorderColor();
+						await ctx.renderInitialMessages({ clearTerminalHistory: true });
+					},
+				});
+				if (outcome.switched) {
+					ctx.showStatus(outcome.status);
+				}
+			} catch (err) {
+				ui.step(`Failed: ${errorMessage(err)}`);
+			} finally {
+				ui.done();
+				ctx.endRewrite?.();
+			}
+			return commandConsumed();
+		},
+		handle: async (command, runtime) => {
+			try {
+				const outcome = await executeRewrite({
+					session: runtime.session,
+					settings: runtime.settings,
+					instructions: command.args,
+					signal: runtime.signal,
+					ui: { step: line => void runtime.output(line), working: () => {} },
+					switchToSession: sessionFile => runtime.session.switchSession(sessionFile),
+				});
+				if (outcome.switched) {
+					await runtime.output(outcome.status);
+				}
+				return commandConsumed();
+			} catch (err) {
+				return usage(`Failed: ${errorMessage(err)}`, runtime);
+			}
+		},
+	};
+}
+
 const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...BUILTIN_MODE_SLASH_COMMANDS,
 	...BUILTIN_COLLABORATION_SLASH_COMMANDS,
@@ -101,6 +168,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...BUILTIN_MARKETPLACE_SLASH_COMMANDS,
 	...BUILTIN_SKILLS_SLASH_COMMANDS,
 	...BUILTIN_CONTROL_SLASH_COMMANDS,
+	rewriteSlashCommand(),
 	findRefusalSlashCommand(
 		"find-refusal",
 		"Find whatever made the model refuse and list the minimal redaction patterns (list only)",

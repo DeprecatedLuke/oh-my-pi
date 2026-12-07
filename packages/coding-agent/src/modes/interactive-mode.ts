@@ -1288,6 +1288,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pendingSubmittedInput: (SubmittedUserInput & { submittedAt: number }) | undefined;
 	#pendingSubmissionDispose: (() => void) | undefined;
 	#findRefusalAbort?: AbortController;
+	#rewriteAbort?: AbortController;
 	#pendingSubmissionPreservesDraft = false;
 	#disposeImageBlobWriter: (() => void) | undefined;
 	#disposeInlineImageLimits: (() => void) | undefined;
@@ -7003,6 +7004,24 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	abortFindRefusal(): void {
 		this.#findRefusalAbort?.abort();
+	}
+
+	beginRewrite(): AbortSignal {
+		this.#rewriteAbort?.abort();
+		this.#rewriteAbort = new AbortController();
+		return this.#rewriteAbort.signal;
+	}
+
+	endRewrite(): void {
+		this.#rewriteAbort = undefined;
+	}
+
+	isRewriting(): boolean {
+		return !!this.#rewriteAbort && !this.#rewriteAbort.signal.aborted;
+	}
+
+	abortRewrite(): void {
+		this.#rewriteAbort?.abort();
 	}
 
 	showNewVersionNotification(newVersion: string): void {
