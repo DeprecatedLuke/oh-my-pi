@@ -24,6 +24,7 @@ import type {
 	Questions,
 	ScoreQuestion,
 } from "@oh-my-pi/pi-ai";
+import { idMap } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
 import type { LoadedImageInput } from "../utils/image-loading";
@@ -239,7 +240,7 @@ function parseQuestion(id: string, value: unknown): Question {
 /** Validate cell-supplied questions keyed by id; `bool` maps to the library's `noul`. `redact` masks instructions. */
 export function parseQuestions(value: unknown, redact?: (text: string) => string): Record<string, Question> {
 	if (!isRecord(value)) throw invalid("questions must be an object keyed by question id");
-	const questions: Record<string, Question> = {};
+	const questions: Record<string, Question> = idMap();
 	let count = 0;
 	for (const id in value) {
 		const question = parseQuestion(id, value[id]);
@@ -252,7 +253,7 @@ export function parseQuestions(value: unknown, redact?: (text: string) => string
 
 /** Shape a library judgment result into the cell-facing answers and backend label. */
 export function toEvalJudgmentResult(result: JudgmentResult<Questions>): EvalJudgmentResult {
-	const answers: Record<string, CellAnswer> = {};
+	const answers: Record<string, CellAnswer> = idMap();
 	for (const id in result.answers) {
 		const answer = result.answers[id];
 		answers[id] = answer.type === "noul" ? { type: "bool", bool: answer.noul } : answer;
