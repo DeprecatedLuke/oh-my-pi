@@ -1022,7 +1022,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	options.signal.throwIfAborted();
 	const nc = $which("nc");
 	if (!nc) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
-	const box = sandbox(options.cwd, options.geminiDir, [binary, await fs.realpath(nc)]);
+	const box = await sandbox(options.cwd, options.geminiDir, [binary, await fs.realpath(nc)]);
 	await removeLegacyAgents(options.geminiDir);
 	options.signal.throwIfAborted();
 	let closeProcess: (() => void) | undefined;
@@ -1109,17 +1109,26 @@ async function removeLegacyAgents(geminiDir: string): Promise<void> {
  * workspace replaced by empty directories, so agy's own file and command tools never reach
  * the project. agy keeps its private `geminiDir`, the `files` it needs, and the network.
  * Other platforms run agy directly.
+ *
+ * An unprivileged bwrap refuses to start while it holds capabilities, as it does when omp itself
+ * runs inside a user namespace (another sandbox or container); `setpriv` clears them first.
  */
-function sandbox(cwd: string, geminiDir: string, files: readonly string[]): string[] {
+async function sandbox(cwd: string, geminiDir: string, files: readonly string[]): Promise<string[]> {
 	if (process.platform !== "linux") return [];
 	const bwrap = $which("bwrap");
 	if (!bwrap) throw new Error("Antigravity CLI needs bwrap (bubblewrap) on PATH to keep agy out of the workspace");
 	const workspace = path.resolve(cwd);
 	if (workspace === path.parse(workspace).root)
 		throw new Error("Antigravity CLI cannot use the filesystem root as its workspace");
+	const status = await Bun.file("/proc/self/status").text();
+	const capable = /^Cap(?:Inh|Amb|Eff):\s*0*[1-9a-f]/im.test(status);
+	const setpriv = capable ? $which("setpriv") : undefined;
+	if (capable && !setpriv)
+		throw new Error("Antigravity CLI needs setpriv on PATH to start bwrap from a process with capabilities");
 	const home = os.homedir();
 	const masks = [home, "/tmp", ...(isWithin(workspace, home) || isWithin(workspace, "/tmp") ? [] : [workspace])];
 	return [
+		...(setpriv ? [setpriv, "--inh-caps=-all", "--ambient-caps=-all"] : []),
 		bwrap,
 		"--ro-bind",
 		"/",
