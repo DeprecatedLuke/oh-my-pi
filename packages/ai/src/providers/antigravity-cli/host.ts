@@ -4,8 +4,9 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { $which, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { $which, isEnoent, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
 	type ContentBlock,
 	ClientSideConnection,
@@ -22,12 +23,10 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
-	Tool,
 	ToolResultMessage,
 } from "../../types";
-import { normalizeSchemaForMCP, toolWireSchema } from "../../utils/schema";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
-import agentDefinition from "./agent.md" with { type: "text" };
+import agentTemplate from "./agent.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
 	conversationStorePath,
@@ -55,8 +54,12 @@ import {
 } from "./reconcile";
 import type { StepWriter } from "./step-writer";
 import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
+import { type BridgedTool, bridgeTools, toolAliases } from "./tools";
 
-const AGENT_NAME = "t3code";
+// Custom agent files this host writes; one per distinct instruction set.
+const AGENT_PREFIX = "coder-";
+// Agent files untouched this long belong to no running process and are removed.
+const AGENT_RETENTION_MS = 24 * 60 * 60_000;
 const STARTUP_TIMEOUT_MS = 60_000;
 const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
@@ -104,11 +107,18 @@ export interface AgyTransport {
 	close(): void;
 }
 
+/** A custom agent file: its frontmatter name and full text. */
+export interface AgentDefinition {
+	name: string;
+	text: string;
+}
+
 /** Arguments for the production transport or an isolated test transport. */
 export interface AgyTransportOptions {
 	geminiDir: string;
 	cwd: string;
 	tools: readonly McpToolDefinition[];
+	agent: AgentDefinition;
 	signal: AbortSignal;
 	onCall: McpCallHandler;
 	onUpdate(notification: SessionNotification): void;
@@ -136,7 +146,7 @@ interface AgyProcess extends AgyTransport {
 	token: object;
 	toolsKey: string;
 	credentialVersion?: string;
-	tools: ReadonlyMap<string, McpToolDefinition>;
+	tools: ReadonlyMap<string, BridgedTool>;
 	cwd: string;
 	onClosed(): void;
 }
@@ -170,6 +180,8 @@ interface ActiveStep {
 
 interface PendingCall {
 	id: string;
+	/** Tool name agy called. */
+	name: string;
 	state: "parked" | "cancelling" | "detached";
 	settle(output: McpToolOutput): void;
 	expiry: AgyTimer;
@@ -264,9 +276,9 @@ export class AgyHost implements ProviderSessionState {
 			if (this.#interruption) await this.#interruption;
 			step.controller.signal.throwIfAborted();
 			const cwd = options.cwd ?? process.cwd();
-			const tools = (context.tools ?? []).map(toMcpTool);
-			const toolsKey = stableStringifyJson(tools);
-			const system = (context.systemPrompt ?? []).join("\n\n");
+			const bridged = bridgeTools(context.tools ?? []);
+			const agent = agentDefinition((context.systemPrompt ?? []).join("\n\n"), bridged);
+			const toolsKey = stableStringifyJson({ tools: bridged.map(tool => tool.definition), agent: agent.name });
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
@@ -307,7 +319,7 @@ export class AgyHost implements ProviderSessionState {
 					this.#detach(pending);
 					if (pending.drain) await this.#setup(pending.drain);
 				}
-				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+				await this.#startProcess(bridged, agent, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
 			if (plan.kind === "resume") {
@@ -333,7 +345,7 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
-					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
+					await this.#startProcess(bridged, agent, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
@@ -357,11 +369,14 @@ export class AgyHost implements ProviderSessionState {
 				if (pending?.drain) await this.#setup(pending.drain);
 				if (plan.toolResult && pending?.state === "detached") {
 					this.#releasePending();
-					this.#prompt([...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
+					this.#prompt([
+						...lateToolResultPrompt(plan.toolResult, pending.name),
+						...plan.input.flatMap(inputBlocks),
+					]);
 				} else {
 					pending?.expiry.cancel();
 					const steer = [
-						...(plan.toolResult ? toolResultImagesPrompt(plan.toolResult) : []),
+						...(plan.toolResult && pending ? toolResultImagesPrompt(plan.toolResult, pending.name) : []),
 						...plan.input.flatMap(inputBlocks),
 					];
 					if (steer.length > 0) {
@@ -386,8 +401,8 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
-				// The host prompt opens a new conversation once; restored ones already carry it.
-				const blocks = replayPrompt(plan.replay, plan.kind === "fresh" ? system : undefined);
+				// The instructions live in the agent definition; a new conversation starts from the transcript.
+				const blocks = replayPrompt(plan.replay);
 				if (blocks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
 				this.#prompt(blocks);
 			}
@@ -438,7 +453,8 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	async #startProcess(
-		tools: McpToolDefinition[],
+		bridged: readonly BridgedTool[],
+		agent: AgentDefinition,
 		toolsKey: string,
 		cwd: string,
 		step: ActiveStep,
@@ -455,7 +471,8 @@ export class AgyHost implements ProviderSessionState {
 		const starting = this.#options.startTransport({
 			geminiDir: this.#geminiDir,
 			cwd,
-			tools,
+			tools: bridged.map(tool => tool.definition),
+			agent,
 			signal: step.controller.signal,
 			onCall: async (name, args, id) => {
 				try {
@@ -488,7 +505,7 @@ export class AgyHost implements ProviderSessionState {
 			token,
 			toolsKey,
 			credentialVersion,
-			tools: new Map(tools.map(tool => [tool.name, tool])),
+			tools: new Map(bridged.map(tool => [tool.definition.name, tool])),
 			cwd,
 			onClosed: () => {
 				if (this.#process === agy) this.#fail(new Error("Antigravity CLI ACP connection closed"));
@@ -511,7 +528,6 @@ export class AgyHost implements ProviderSessionState {
 			agy.connection.initialize({
 				protocolVersion: 1,
 				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-				clientInfo: { name: "t3code", title: "T3 Code", version: "1" },
 			}),
 		);
 	}
@@ -745,25 +761,32 @@ export class AgyHost implements ProviderSessionState {
 			if (this.#process === agy) this.#fail(new Error("Antigravity CLI requested a tool outside the active step"));
 			return errorOutput("Tool call rejected; no execution occurred.");
 		}
-		const validation = validateJsonSchemaValue(tool.inputSchema, args);
-		if (!validation.success) return errorOutput(describeToolArguments(tool, args, validation));
-		if (!isRecord(args)) return errorOutput(describeToolArguments(tool, args));
+		const validation = validateJsonSchemaValue(tool.definition.inputSchema, args);
+		if (!validation.success) return errorOutput(describeToolArguments(tool.definition, args, validation));
+		if (!isRecord(args)) return errorOutput(describeToolArguments(tool.definition, args));
 		const id = `agy_${crypto.randomUUID().replaceAll("-", "")}`;
 		const result = Promise.withResolvers<McpToolOutput>();
 		const pending: PendingCall = {
 			id,
+			name,
 			state: "parked",
 			settle: result.resolve,
 			expiry: this.#options.schedule(this.#options.holdLimitMs, () => this.#detach(pending)),
 		};
 		this.#pending = pending;
 		this.#releaseHeld(step.writer);
-		step.writer.toolCall({ type: "toolCall", id, name, arguments: args });
+		const translated = tool.translate(args);
+		step.writer.toolCall({ type: "toolCall", id, name: tool.target, arguments: translated });
 		step.writer.usage(this.#contextTokens);
 		const transcript = [...step.messages, step.writer.output];
 		const digest = transcriptDigest(transcript);
 		const entries = ledgerEntries(transcript);
-		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
+		step.writer.finish("toolUse", {
+			type: "antigravityCli",
+			conversationId,
+			digest,
+			...(translated === args ? {} : { call: { name, arguments: args } }),
+		});
 		this.#ledger = { entries, pendingToolCallId: id };
 		step.done.resolve();
 		return result.promise;
@@ -933,7 +956,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	const binary = await resolveAgyBinary();
 	options.signal.throwIfAborted();
 	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
-	await writeAgentDefinition(options.geminiDir);
+	await writeAgentDefinition(options.geminiDir, options.agent);
 	options.signal.throwIfAborted();
 	let closeProcess: (() => void) | undefined;
 	const bridge = new McpBridge(options.tools, options.onCall, () => closeProcess?.());
@@ -943,7 +966,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 				binary,
 				"acp",
 				"--agent",
-				AGENT_NAME,
+				options.agent.name,
 				"--gemini-dir",
 				options.geminiDir,
 				"--ide-mcp-port",
@@ -994,10 +1017,33 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	}
 }
 
-async function writeAgentDefinition(geminiDir: string): Promise<void> {
-	const file = Bun.file(path.join(geminiDir, "config", "agents", `${AGENT_NAME}.md`));
-	if ((await file.exists()) && (await file.text()) === agentDefinition) return;
-	await Bun.write(file, agentDefinition);
+/**
+ * The custom agent carrying the session's instructions. Its name follows the content, so
+ * processes with different instructions in one account never share a file.
+ */
+function agentDefinition(instructions: string, tools: readonly BridgedTool[]): AgentDefinition {
+	const context = { instructions, aliases: toolAliases(tools) };
+	const name = `${AGENT_PREFIX}${Bun.hash(stableStringifyJson(context)).toString(36)}`;
+	return { name, text: prompt.render(agentTemplate, { ...context, name }) };
+}
+
+/** Write `agent` and remove this host's definitions no process has used within the retention window. */
+async function writeAgentDefinition(geminiDir: string, agent: AgentDefinition): Promise<void> {
+	const directory = path.join(geminiDir, "config", "agents");
+	// Rewriting refreshes the mtime that keeps a definition in use from being pruned.
+	await Bun.write(path.join(directory, `${agent.name}.md`), agent.text);
+	const cutoff = Date.now() - AGENT_RETENTION_MS;
+	for (const entry of await fs.readdir(directory)) {
+		if (!entry.startsWith(AGENT_PREFIX) || !entry.endsWith(".md") || entry === `${agent.name}.md`) continue;
+		const file = path.join(directory, entry);
+		try {
+			if ((await fs.stat(file)).mtimeMs < cutoff) await fs.rm(file, { force: true });
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+	}
+	// The fixed-name definition earlier releases wrote.
+	await fs.rm(path.join(directory, "t3code.md"), { force: true });
 }
 
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
@@ -1025,26 +1071,12 @@ function agyModelValue(model: Model, effort: string | undefined, advertised: str
 	return model.id;
 }
 
-/** Project a tool onto MCP `tools/list`; the official CLI owns any provider-specific schema conversion. */
-function toMcpTool(tool: Tool): McpToolDefinition {
-	const schema: unknown = normalizeSchemaForMCP(toolWireSchema(tool));
-	if (!isRecord(schema)) throw new Error(`Invalid schema for Antigravity CLI tool ${tool.name}`);
-	return { name: tool.name, description: tool.description, inputSchema: schema };
-}
-
 function toMcpOutput(result: ToolResultMessage): McpToolOutput {
 	const content = result.content.flatMap(part =>
 		part.type === "text" ? [{ type: "text" as const, text: part.text }] : [],
 	);
 	if (result.content.some(part => part.type === "image")) {
-		content.push({
-			type: "text",
-			text: prompt.render(toolResultImageReferenceTemplate, {
-				toolCallId: result.toolCallId,
-				toolName: result.toolName,
-				isError: result.isError,
-			}),
-		});
+		content.push({ type: "text", text: prompt.render(toolResultImageReferenceTemplate) });
 	}
 	return {
 		content,

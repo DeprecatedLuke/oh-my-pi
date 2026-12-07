@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgEditFuzzyMatch, cfgEditMode, cfgEditModelVariants } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { type EditMode } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
@@ -17,12 +19,17 @@ afterEach(() => {
 	}
 });
 
-function resolve(activeModel: string, options: { modelVariant?: EditMode; settingsMode?: EditMode } = {}) {
+function resolve(active: string | Model, options: { modelVariant?: EditMode; settingsMode?: EditMode | "none" } = {}) {
 	// Persisted (global-layer) values: a runtime override would outrank `PI_EDIT_VARIANT`.
 	const settings = Settings.isolated();
 	cfgEditMode.set(settings, options.settingsMode ?? "hashline");
+	const activeModel = typeof active === "string" ? active : `${active.provider}/${active.id}`;
 	if (options.modelVariant) cfgEditModelVariants.set(settings, { [activeModel]: options.modelVariant });
-	return resolveEditMode({ getActiveModelString: () => activeModel, settings });
+	return resolveEditMode({
+		getActiveModelString: () => activeModel,
+		getActiveModel: typeof active === "string" ? undefined : () => active,
+		settings,
+	});
 }
 
 describe("resolveEditMode", () => {
@@ -80,6 +87,29 @@ describe("resolveEditMode", () => {
 			expect(resolve(model)).toBe("hashline");
 		},
 	);
+
+	describe("Antigravity CLI models", () => {
+		// agy's only edit tool (exact-text replace) can drive omp's edit tool in `replace` mode alone.
+		const agy = getBundledModel("antigravity-cli", "claude-opus-5-5")!;
+
+		test.each(["hashline", "apply_patch"] as const)("switch settings mode %s to replace", settingsMode => {
+			expect(resolve(agy, { settingsMode })).toBe("replace");
+			// The same model id through another API keeps the configured mode.
+			expect(resolve(getBundledModel("anthropic", "claude-opus-5-5")!, { settingsMode })).toBe(settingsMode);
+		});
+
+		test("switch to replace even under PI_STRICT_EDIT_MODE", () => {
+			Bun.env.PI_STRICT_EDIT_MODE = "1";
+			expect(resolve(agy)).toBe("replace");
+		});
+
+		test("honor explicit edit-mode choices", () => {
+			expect(resolve(agy, { settingsMode: "none" })).toBe("none");
+			expect(resolve(agy, { modelVariant: "hashline" })).toBe("hashline");
+			Bun.env.PI_EDIT_VARIANT = "apply_patch";
+			expect(resolve(agy)).toBe("apply_patch");
+		});
+	});
 });
 
 test("PI_EDIT_FUZZY forces fuzzy matching with 1/true and 0/false, deferring to edit.fuzzyMatch otherwise", () => {

@@ -1,9 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import { ledgerEntries, planTurn } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
-import type { Message, UserMessage } from "@oh-my-pi/pi-ai/types";
+import { ledgerEntries, planTurn, replayPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import type { AntigravityCliToolCall, AssistantMessage, Message, ToolCall, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
 
-function user(text: string): UserMessage {
+function user(text: UserMessage["content"]): UserMessage {
 	return { role: "user", content: text, timestamp: 0 };
 }
 
@@ -36,5 +37,57 @@ describe("antigravity-cli planTurn", () => {
 		const foreign = turn();
 		foreign[2] = toolResultMessage("agy_2", "[Uneventful result elided]", { prunedAt: 1 });
 		expect(planTurn([...foreign, user("next")], ledger).kind).toBe("fresh");
+	});
+});
+
+/** An agy step that ran `toolCall`, recording the call as agy made it when it differs. */
+function agyStep(toolCall: ToolCall, call?: AntigravityCliToolCall): AssistantMessage {
+	return assistantMessage([toolCall], {
+		api: "antigravity-acp",
+		provider: "antigravity-cli",
+		providerPayload: { type: "antigravityCli", conversationId: "conv", digest: "d", ...(call ? { call } : {}) },
+	});
+}
+
+/** Tool calls and results as replayed to agy: `[tag, id, name, arguments-or-undefined]`. */
+function replayedTools(blocks: readonly ContentBlock[]): unknown[][] {
+	return blocks.flatMap(block => {
+		const tag =
+			block.type === "text"
+				? /^<(tool_call|tool_result) id=("[^"]*") name=("[^"]*")[^>]*>(?:(.*)<\/tool_call>)?$/s.exec(block.text)
+				: null;
+		if (!tag) return [];
+		const [, kind, id, name, args] = tag;
+		return [[kind, JSON.parse(id!), JSON.parse(name!), args === undefined ? undefined : JSON.parse(args)]];
+	});
+}
+
+describe("antigravity-cli replayPrompt", () => {
+	it("shows agy the tool names and arguments it called, not the omp tools they ran as", () => {
+		const agyCall = { name: "read_file", arguments: { AbsolutePath: "/repo/foo.ts", StartLine: 1, EndLine: 5 } };
+		const blocks = replayPrompt([
+			user("check foo"),
+			agyStep({ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "/repo/foo.ts:1-5" } }, agyCall),
+			toolResultMessage("agy_1", "contents"),
+			// A passthrough tool records no agy form; its omp name and arguments are what agy saw.
+			agyStep({ type: "toolCall", id: "agy_2", name: "todo", arguments: { items: ["a"] } }),
+			toolResultMessage("agy_2", "ok", { toolName: "todo" }),
+			assistantMessage([{ type: "text", text: "done" }], { api: "antigravity-acp", stopReason: "stop" }),
+			user("commit"),
+			user([{ type: "text", text: "and push" }]),
+		]);
+
+		expect(replayedTools(blocks)).toEqual([
+			["tool_call", "agy_1", "read_file", agyCall.arguments],
+			["tool_result", "agy_1", "read_file", undefined],
+			["tool_call", "agy_2", "todo", { items: ["a"] }],
+			["tool_result", "agy_2", "todo", undefined],
+		]);
+		// The new request goes to agy as its own input, after the replayed history.
+		expect(blocks.slice(-2)).toEqual([
+			{ type: "text", text: "commit" },
+			{ type: "text", text: "and push" },
+		]);
+		expect(blocks.some(block => block.type === "text" && block.text.includes("<system-reminder>"))).toBe(false);
 	});
 });

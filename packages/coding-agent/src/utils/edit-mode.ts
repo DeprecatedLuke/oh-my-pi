@@ -1,3 +1,4 @@
+import type { Model } from "@oh-my-pi/pi-ai";
 import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { $flag } from "@oh-my-pi/pi-utils";
 
@@ -14,6 +15,7 @@ export function editVariantForModel(settings: Settings, model: string | undefine
 export interface EditModeSessionLike {
 	settings: Settings;
 	getActiveModelString?: () => string | undefined;
+	getActiveModel?: () => Model | undefined;
 }
 
 /**
@@ -29,6 +31,8 @@ export function resolveEditMode(session: EditModeSessionLike): EditModeSetting {
 	if (modelVariant) return modelVariant;
 	// `PI_EDIT_VARIANT` pins the mode exactly; only settings-derived hashline adapts to the model.
 	if (cfgEditMode.provenance(session.settings) === "env") return mode;
+	// The Antigravity CLI transport exposes agy's exact-text edit tool, which maps onto `replace` only.
+	if (session.getActiveModel?.()?.api === "antigravity-acp") return "replace";
 	if (mode === "hashline" && !$flag("PI_STRICT_EDIT_MODE") && activeModel) {
 		const identity = classifyModel("", activeModel, { lenient: true });
 		if (

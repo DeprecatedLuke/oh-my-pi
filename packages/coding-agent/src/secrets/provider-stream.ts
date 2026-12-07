@@ -565,6 +565,12 @@ export function maskAssistantMessage(
 			case "anthropicCompaction":
 				if (hasSecret(providerPayload.content)) providerPayload = undefined;
 				break;
+			case "antigravityCli":
+				// The agy-shaped copy of the step's tool call; replay falls back to the omp call.
+				if (providerPayload.call && hasSecret(providerPayload.call.arguments)) {
+					providerPayload = { ...providerPayload, call: undefined };
+				}
+				break;
 		}
 		if (fallbackCreditHandle?.refusedContent !== undefined) {
 			const refusedContent = maskAssistantMessage(

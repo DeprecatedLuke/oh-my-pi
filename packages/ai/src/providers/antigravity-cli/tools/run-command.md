@@ -1,0 +1,1 @@
+Run a command in a shell on the user's machine. The command runs in the workspace unless Cwd is set. Output and exit status are returned when the command finishes; a long-running command is moved to the background and its result is reported when it ends.

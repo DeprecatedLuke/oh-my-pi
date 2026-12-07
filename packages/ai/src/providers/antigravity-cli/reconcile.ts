@@ -4,6 +4,7 @@ import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import type {
 	AntigravityCliCheckpoint,
+	AntigravityCliToolCall,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -119,31 +120,30 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 /**
  * Replay earlier turns as labelled text and image blocks, then send trailing input directly.
  * agy keeps only the first {@link AGY_PROMPT_BYTES} of a prompt and silently drops the rest,
- * so the trailing input and the optional first-message `reminder` are always kept whole.
- * The leading input run (the original request, or a compaction summary that replaced it)
- * is kept next, then the newest history; the messages between them are dropped to fit.
- * Oversized text parts are cut in the middle.
+ * so the trailing input is always kept whole. The leading input run (the original request, or
+ * a compaction summary that replaced it) is kept next, then the newest history; the messages
+ * between them are dropped to fit. Oversized text parts are cut in the middle. Tool calls
+ * appear in the agy-facing form recorded on their step.
  */
-export function replayPrompt(replay: readonly Message[], reminder?: string): ContentBlock[] {
+export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const head: ContentBlock[] = reminder
-		? [{ type: "text", text: `<system-reminder>\n${reminder}\n</system-reminder>` }]
-		: [];
 	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
-	if (split === 0) return [...head, ...input];
-	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate, {}) };
-	const close: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
+	if (split === 0) return input;
+	const calls = new Map<string, AntigravityCliToolCall>();
+	for (const message of replay) {
+		if (message.role !== "assistant" || message.providerPayload?.type !== "antigravityCli") continue;
+		const call = message.providerPayload.call;
+		const id = message.content.find(part => part.type === "toolCall")?.id;
+		if (call && id) calls.set(id, call);
+	}
+	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate) };
+	const close: ContentBlock = { type: "text", text: "## End of earlier conversation" };
 	let budget =
-		AGY_PROMPT_BYTES -
-		PROMPT_RESERVE_BYTES -
-		blockBytes(head) -
-		blockBytes(input) -
-		blockBytes([open, close]) -
-		OMISSION_NOTE_BYTES;
+		AGY_PROMPT_BYTES - PROMPT_RESERVE_BYTES - blockBytes(input) - blockBytes([open, close]) - OMISSION_NOTE_BYTES;
 	const pinned: ContentBlock[][] = [];
 	for (let index = 0; index < split && isInputMessage(replay[index]!); index++) {
-		const blocks = historyBlocks(replay[index]!);
+		const blocks = historyBlocks(replay[index]!, calls);
 		const size = blockBytes(blocks);
 		if (size > budget) break;
 		budget -= size;
@@ -151,7 +151,7 @@ export function replayPrompt(replay: readonly Message[], reminder?: string): Con
 	}
 	const kept: ContentBlock[][] = [];
 	for (let index = split - 1; index >= pinned.length; index--) {
-		const blocks = historyBlocks(replay[index]!);
+		const blocks = historyBlocks(replay[index]!, calls);
 		const size = blockBytes(blocks);
 		if (size > budget) break;
 		budget -= size;
@@ -160,15 +160,8 @@ export function replayPrompt(replay: readonly Message[], reminder?: string): Con
 	kept.reverse();
 	const omitted = split - pinned.length - kept.length;
 	const note: ContentBlock[] =
-		omitted > 0
-			? [
-					{
-						type: "text",
-						text: `<omitted messages="${omitted}">${omitted} earlier messages were dropped here to fit the input limit.</omitted>`,
-					},
-				]
-			: [];
-	return [...head, open, ...pinned.flat(), ...note, ...kept.flat(), close, ...input];
+		omitted > 0 ? [{ type: "text", text: `[${omitted} earlier messages omitted to fit the input limit]` }] : [];
+	return [open, ...pinned.flat(), ...note, ...kept.flat(), close, ...input];
 }
 
 /** agy truncates one prompt's text at this many UTF-8 bytes, keeping the start. */
@@ -181,11 +174,12 @@ const MAX_REPLAYED_PART_BYTES = 16_384;
 // Images travel as separate parts; this approximates their effect on the text budget.
 const IMAGE_BLOCK_BYTES = 1_024;
 
-function historyBlocks(message: Message): ContentBlock[] {
+/** One message as labelled blocks; `calls` maps a tool call id to the form agy received it in. */
+function historyBlocks(message: Message, calls: ReadonlyMap<string, AntigravityCliToolCall>): ContentBlock[] {
 	const tag = message.role === "toolResult" ? "tool_result" : message.role;
 	const attrs =
 		message.role === "toolResult"
-			? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
+			? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(calls.get(message.toolCallId)?.name ?? message.toolName)} error=${message.isError}`
 			: "";
 	const blocks: ContentBlock[] = [{ type: "text", text: `<${tag}${attrs}>` }];
 	if (typeof message.content === "string") blocks.push({ type: "text", text: clip(message.content) });
@@ -201,12 +195,14 @@ function historyBlocks(message: Message): ContentBlock[] {
 				case "thinking":
 					blocks.push({ type: "text", text: `<thinking>${clip(part.thinking)}</thinking>` });
 					break;
-				case "toolCall":
+				case "toolCall": {
+					const call = calls.get(part.id) ?? part;
 					blocks.push({
 						type: "text",
-						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${clip(stableStringifyJson(part.arguments))}</tool_call>`,
+						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(call.name)}>${clip(stableStringifyJson(call.arguments))}</tool_call>`,
 					});
 					break;
+				}
 			}
 		}
 	blocks.push({ type: "text", text: `</${tag}>` });
@@ -235,35 +231,27 @@ function blockBytes(blocks: readonly ContentBlock[]): number {
 	return total;
 }
 
-/** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */
-export function lateToolResultPrompt(result: ToolResultMessage): ContentBlock[] {
+/**
+ * Supply the actual delayed result only after agy's old prompt has confirmed cancellation.
+ * `name` is the tool name agy called.
+ */
+export function lateToolResultPrompt(result: ToolResultMessage, name: string): ContentBlock[] {
 	return [
-		{
-			type: "text",
-			text: prompt.render(lateToolResultTemplate, {
-				toolName: result.toolName,
-				toolCallId: result.toolCallId,
-				isError: result.isError,
-			}),
-		},
+		{ type: "text", text: prompt.render(lateToolResultTemplate, { toolName: name, isError: result.isError }) },
 		...contentBlocks(result.content),
 		{ type: "text", text: "</tool_result>" },
 	];
 }
 
-/** Deliver MCP tool-result images as ACP prompt blocks because agy offloads MCP media to unexposed files. */
-export function toolResultImagesPrompt(result: ToolResultMessage): ContentBlock[] {
+/**
+ * Deliver MCP tool-result images as ACP prompt blocks because agy offloads MCP media to unexposed files.
+ * `name` is the tool name agy called.
+ */
+export function toolResultImagesPrompt(result: ToolResultMessage, name: string): ContentBlock[] {
 	const images = result.content.filter((part): part is ImageContent => part.type === "image");
 	if (images.length === 0) return [];
 	return [
-		{
-			type: "text",
-			text: prompt.render(toolResultImagesTemplate, {
-				toolCallId: result.toolCallId,
-				toolName: result.toolName,
-				isError: result.isError,
-			}),
-		},
+		{ type: "text", text: prompt.render(toolResultImagesTemplate, { toolName: name, isError: result.isError }) },
 		...contentBlocks(images),
 		{ type: "text", text: "</tool_result>" },
 	];

@@ -1350,6 +1350,12 @@ export interface AntigravityCliCheckpoint {
 	executions: number;
 }
 
+/** A tool call in the form agy made it: its MCP tool name and agy-shaped arguments. */
+export interface AntigravityCliToolCall {
+	name: string;
+	arguments: Record<string, unknown>;
+}
+
 /**
  * Where an Antigravity CLI (`agy`) step ran. Written and read by the
  * `antigravity-acp` transport: when the transcript diverges from agy's own
@@ -1364,6 +1370,8 @@ export interface AntigravityCliPayload {
 	digest: string;
 	/** Present on the step that ended agy's turn. */
 	checkpoint?: AntigravityCliCheckpoint;
+	/** The step's tool call as agy made it, when omp runs it under another tool or argument shape. */
+	call?: AntigravityCliToolCall;
 }
 
 export type ProviderPayload =

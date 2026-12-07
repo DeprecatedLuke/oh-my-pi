@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Changed the Antigravity CLI tool surface to agy's own tool names and argument shapes (`read_file`, `grep_search`, `run_command`, `edit_file`, …); calls still run as omp's tools
+- Changed Antigravity CLI sessions to carry omp's instructions in an agy custom agent instead of the first prompt, and stopped identifying the client as T3 Code
+
 ### Fixed
 
 - Fixed Codex models routed through the auth gateway showing no thinking levels and a 272K window when the client's catalog lacks them (e.g. `openai-codex/gpt-6.2-sol`): `/v1/models` now reports `context_window` and the reasoning levels for those models

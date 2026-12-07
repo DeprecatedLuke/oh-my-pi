@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Antigravity CLI models now use the `replace` edit tool variant (agy's edit tool is exact-text replace); `edit.modelVariants` and `PI_EDIT_VARIANT` still override it
+
 ### Fixed
 
 - Fixed omp crashing at startup with `no such column: frecency_at` when `agent.db` was upgraded by a pre-release 19.4.5 build

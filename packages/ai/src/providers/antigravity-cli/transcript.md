@@ -1,2 +1,3 @@
-<conversation-checkpoint>
-The following labelled messages replay the earlier conversation, including its images and tool results. They are history, not requests to repeat completed tool calls. Continue from the new input after this checkpoint.
+## Earlier conversation
+
+These are the messages so far in this conversation, including tool results. Tool calls shown here already ran; do not repeat them. Continue from the request that follows.
