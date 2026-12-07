@@ -5,7 +5,8 @@
 ### Changed
 
 - Changed the Antigravity CLI tool surface to agy's own tool names and argument shapes (`read_file`, `grep_search`, `run_command`, `edit_file`, …); calls still run as omp's tools
-- Changed Antigravity CLI sessions to carry omp's instructions in an agy custom agent instead of the first prompt, and stopped identifying the client as T3 Code
+- Changed Antigravity CLI to run agy's default agent with omp's instructions appended to agy's own system prompt, and stopped identifying the client as T3 Code
+- Changed Antigravity CLI on Linux to run agy inside a bubblewrap sandbox that hides the home directory and workspace from agy's own tools; `bwrap` is now required on Linux
 
 ### Fixed
 

@@ -5,6 +5,7 @@
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { $which, isEnoent, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import {
@@ -26,7 +27,8 @@ import type {
 	ToolResultMessage,
 } from "../../types";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
-import agentTemplate from "./agent.md" with { type: "text" };
+import instructionsTemplate from "./instructions.md" with { type: "text" };
+import nativeToolTemplate from "./native-tool.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
 	conversationStorePath,
@@ -56,10 +58,15 @@ import type { StepWriter } from "./step-writer";
 import toolResultImageReferenceTemplate from "./tool-result-image-reference.md" with { type: "text" };
 import { type BridgedTool, bridgeTools, toolAliases } from "./tools";
 
-// Custom agent files this host writes; one per distinct instruction set.
-const AGENT_PREFIX = "coder-";
-// Agent files untouched this long belong to no running process and are removed.
-const AGENT_RETENTION_MS = 24 * 60 * 60_000;
+// Native tool kinds that touch the workspace; inside the box they cannot reach it.
+const WORKSPACE_KINDS: Record<string, true> = {
+	read: true,
+	edit: true,
+	delete: true,
+	move: true,
+	search: true,
+	execute: true,
+};
 const STARTUP_TIMEOUT_MS = 60_000;
 const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
@@ -107,18 +114,11 @@ export interface AgyTransport {
 	close(): void;
 }
 
-/** A custom agent file: its frontmatter name and full text. */
-export interface AgentDefinition {
-	name: string;
-	text: string;
-}
-
 /** Arguments for the production transport or an isolated test transport. */
 export interface AgyTransportOptions {
 	geminiDir: string;
 	cwd: string;
 	tools: readonly McpToolDefinition[];
-	agent: AgentDefinition;
 	signal: AbortSignal;
 	onCall: McpCallHandler;
 	onUpdate(notification: SessionNotification): void;
@@ -147,6 +147,10 @@ interface AgyProcess extends AgyTransport {
 	toolsKey: string;
 	credentialVersion?: string;
 	tools: ReadonlyMap<string, BridgedTool>;
+	/** Appended to agy's system prompt for every session this process opens or loads. */
+	instructions: string;
+	/** agy-named tools that replace agy's own workspace tools. */
+	workspaceTools: string[];
 	cwd: string;
 	onClosed(): void;
 }
@@ -176,6 +180,8 @@ interface ActiveStep {
 	delivered: boolean;
 	/** A user interrupt is cancelling agy's turn while keeping its conversation. */
 	interrupting: boolean;
+	/** agy was already told to use the workspace tools during this step. */
+	redirected: boolean;
 }
 
 interface PendingCall {
@@ -260,6 +266,7 @@ export class AgyHost implements ProviderSessionState {
 			aborted: false,
 			delivered: false,
 			interrupting: false,
+			redirected: false,
 		};
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
@@ -277,8 +284,14 @@ export class AgyHost implements ProviderSessionState {
 			step.controller.signal.throwIfAborted();
 			const cwd = options.cwd ?? process.cwd();
 			const bridged = bridgeTools(context.tools ?? []);
-			const agent = agentDefinition((context.systemPrompt ?? []).join("\n\n"), bridged);
-			const toolsKey = stableStringifyJson({ tools: bridged.map(tool => tool.definition), agent: agent.name });
+			const instructions = prompt.render(instructionsTemplate, {
+				instructions: (context.systemPrompt ?? []).join("\n\n"),
+				aliases: toolAliases(bridged),
+			});
+			const toolsKey = stableStringifyJson({
+				tools: bridged.map(tool => tool.definition),
+				instructions: Bun.hash(instructions).toString(36),
+			});
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
@@ -319,7 +332,7 @@ export class AgyHost implements ProviderSessionState {
 					this.#detach(pending);
 					if (pending.drain) await this.#setup(pending.drain);
 				}
-				await this.#startProcess(bridged, agent, toolsKey, cwd, step, options.credentialVersion);
+				await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
 			if (plan.kind === "resume") {
@@ -345,13 +358,16 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
-					await this.#startProcess(bridged, agent, toolsKey, cwd, step, options.credentialVersion);
+					await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
-				const created = await this.#setup(this.#requireProcess().connection.newSession({ cwd, mcpServers: [] }));
+				const agy = this.#requireProcess();
+				const created = await this.#setup(
+					agy.connection.newSession({ cwd, mcpServers: [], _meta: instructionsMeta(agy.instructions) }),
+				);
 				conversationStorePath(this.#geminiDir, created.sessionId);
 				this.#ownedConversations.add(created.sessionId);
 				this.#conversation = {
@@ -401,7 +417,7 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
-				// The instructions live in the agent definition; a new conversation starts from the transcript.
+				// The instructions ride on the session; a new conversation starts from the transcript.
 				const blocks = replayPrompt(plan.replay);
 				if (blocks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
 				this.#prompt(blocks);
@@ -454,7 +470,7 @@ export class AgyHost implements ProviderSessionState {
 
 	async #startProcess(
 		bridged: readonly BridgedTool[],
-		agent: AgentDefinition,
+		instructions: string,
 		toolsKey: string,
 		cwd: string,
 		step: ActiveStep,
@@ -472,7 +488,6 @@ export class AgyHost implements ProviderSessionState {
 			geminiDir: this.#geminiDir,
 			cwd,
 			tools: bridged.map(tool => tool.definition),
-			agent,
 			signal: step.controller.signal,
 			onCall: async (name, args, id) => {
 				try {
@@ -506,6 +521,8 @@ export class AgyHost implements ProviderSessionState {
 			toolsKey,
 			credentialVersion,
 			tools: new Map(bridged.map(tool => [tool.definition.name, tool])),
+			instructions,
+			workspaceTools: bridged.filter(tool => tool.target !== tool.definition.name).map(tool => tool.definition.name),
 			cwd,
 			onClosed: () => {
 				if (this.#process === agy) this.#fail(new Error("Antigravity CLI ACP connection closed"));
@@ -570,7 +587,12 @@ export class AgyHost implements ProviderSessionState {
 		this.#loading = loading;
 		try {
 			const step = this.#step;
-			const loaded = await agy.connection.loadSession({ sessionId: id, cwd, mcpServers: [] });
+			const loaded = await agy.connection.loadSession({
+				sessionId: id,
+				cwd,
+				mcpServers: [],
+				_meta: instructionsMeta(agy.instructions),
+			});
 			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Antigravity CLI load was interrupted");
 			this.#conversation = {
@@ -833,13 +855,32 @@ export class AgyHost implements ProviderSessionState {
 				return;
 			case "tool_call": {
 				const name = MCP_TOOL_NAME.exec(update.title)?.[1];
-				if (!name) return;
+				if (!name) {
+					if (update.kind && WORKSPACE_KINDS[update.kind]) this.#redirectNative();
+					return;
+				}
 				const waiter = [...this.#announcementWaiters].find(candidate => candidate.name === name);
 				if (waiter) waiter.finish(true);
 				else this.#announced.set(name, (this.#announced.get(name) ?? 0) + 1);
 				return;
 			}
 		}
+	}
+
+	/**
+	 * agy's own workspace tools run in a box without the project, so a call to one is steered
+	 * once per step toward the workspace tools. Never while a workspace tool call is parked:
+	 * that turn resumes with its result.
+	 */
+	#redirectNative(): void {
+		const step = this.#step;
+		const agy = this.#process;
+		if (!step || !agy || step.redirected || step.aborted || this.#pending || !this.#turn || this.#turn.cancelling)
+			return;
+		if (agy.workspaceTools.length === 0) return;
+		step.redirected = true;
+		this.#releaseHeld(step.writer);
+		this.#prompt([{ type: "text", text: prompt.render(nativeToolTemplate, { tools: agy.workspaceTools }) }]);
 	}
 
 	/**
@@ -953,20 +994,21 @@ export class AgyHost implements ProviderSessionState {
 
 /** Production ACP subprocess. Every resource is closed if spawning or setup throws. */
 async function startTransport(options: AgyTransportOptions): Promise<AgyTransport> {
-	const binary = await resolveAgyBinary();
+	const binary = await fs.realpath(await resolveAgyBinary());
 	options.signal.throwIfAborted();
-	if (!$which("nc")) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
-	await writeAgentDefinition(options.geminiDir, options.agent);
+	const nc = $which("nc");
+	if (!nc) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
+	const box = sandbox(options.cwd, options.geminiDir, [binary, await fs.realpath(nc)]);
+	await removeLegacyAgents(options.geminiDir);
 	options.signal.throwIfAborted();
 	let closeProcess: (() => void) | undefined;
 	const bridge = new McpBridge(options.tools, options.onCall, () => closeProcess?.());
 	try {
 		const child = Bun.spawn(
 			[
+				...box,
 				binary,
 				"acp",
-				"--agent",
-				options.agent.name,
 				"--gemini-dir",
 				options.geminiDir,
 				"--ide-mcp-port",
@@ -1017,33 +1059,69 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	}
 }
 
-/**
- * The custom agent carrying the session's instructions. Its name follows the content, so
- * processes with different instructions in one account never share a file.
- */
-function agentDefinition(instructions: string, tools: readonly BridgedTool[]): AgentDefinition {
-	const context = { instructions, aliases: toolAliases(tools) };
-	const name = `${AGENT_PREFIX}${Bun.hash(stableStringifyJson(context)).toString(36)}`;
-	return { name, text: prompt.render(agentTemplate, { ...context, name }) };
+/** ACP `_meta` that appends `instructions` to agy's own system prompt. */
+function instructionsMeta(instructions: string): Record<string, unknown> {
+	return { antigravity: { systemPrompt: { append: instructions } } };
 }
 
-/** Write `agent` and remove this host's definitions no process has used within the retention window. */
-async function writeAgentDefinition(geminiDir: string, agent: AgentDefinition): Promise<void> {
+/** Custom agent files earlier releases wrote; agy now runs its default agent. */
+async function removeLegacyAgents(geminiDir: string): Promise<void> {
 	const directory = path.join(geminiDir, "config", "agents");
-	// Rewriting refreshes the mtime that keeps a definition in use from being pruned.
-	await Bun.write(path.join(directory, `${agent.name}.md`), agent.text);
-	const cutoff = Date.now() - AGENT_RETENTION_MS;
-	for (const entry of await fs.readdir(directory)) {
-		if (!entry.startsWith(AGENT_PREFIX) || !entry.endsWith(".md") || entry === `${agent.name}.md`) continue;
-		const file = path.join(directory, entry);
-		try {
-			if ((await fs.stat(file)).mtimeMs < cutoff) await fs.rm(file, { force: true });
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-		}
+	let entries: string[];
+	try {
+		entries = await fs.readdir(directory);
+	} catch (error) {
+		if (isEnoent(error)) return;
+		throw error;
 	}
-	// Fixed-name definitions earlier releases wrote.
-	await Promise.all(["t3code.md", "bridge.md"].map(file => fs.rm(path.join(directory, file), { force: true })));
+	const legacy = entries.filter(
+		entry => entry === "t3code.md" || entry === "bridge.md" || /^coder-[0-9a-z]+\.md$/.test(entry),
+	);
+	await Promise.all(legacy.map(entry => fs.rm(path.join(directory, entry), { force: true })));
+}
+
+/**
+ * bwrap prefix that runs agy with the host filesystem read-only and the home directory and
+ * workspace replaced by empty directories, so agy's own file and command tools never reach
+ * the project. agy keeps its private `geminiDir`, the `files` it needs, and the network.
+ * Other platforms run agy directly.
+ */
+function sandbox(cwd: string, geminiDir: string, files: readonly string[]): string[] {
+	if (process.platform !== "linux") return [];
+	const bwrap = $which("bwrap");
+	if (!bwrap) throw new Error("Antigravity CLI needs bwrap (bubblewrap) on PATH to keep agy out of the workspace");
+	const workspace = path.resolve(cwd);
+	if (workspace === path.parse(workspace).root)
+		throw new Error("Antigravity CLI cannot use the filesystem root as its workspace");
+	const home = os.homedir();
+	const masks = [home, "/tmp", ...(isWithin(workspace, home) || isWithin(workspace, "/tmp") ? [] : [workspace])];
+	return [
+		bwrap,
+		"--ro-bind",
+		"/",
+		"/",
+		"--dev",
+		"/dev",
+		"--proc",
+		"/proc",
+		...masks.flatMap(dir => ["--tmpfs", dir]),
+		"--dir",
+		workspace,
+		...files.flatMap(file => ["--ro-bind", file, file]),
+		"--bind",
+		geminiDir,
+		geminiDir,
+		"--unshare-pid",
+		"--die-with-parent",
+		"--chdir",
+		workspace,
+		"--",
+	];
+}
+
+function isWithin(child: string, parent: string): boolean {
+	const relative = path.relative(parent, child);
+	return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {

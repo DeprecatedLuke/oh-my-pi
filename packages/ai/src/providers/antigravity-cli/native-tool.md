@@ -1,0 +1,1 @@
+Built-in file and command tools run outside this project and cannot see its files or run its commands; their results do not reflect the workspace. Use the workspace tools instead: {% for name in tools sep ", " %}`mcp_ide-tools_{{ name }}`{% endfor %}.
