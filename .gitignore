@@ -53,6 +53,7 @@ packages/ai/test/.temp-images/
 !.omp/
 .omp/plugins/
 .omp/knowledge/
+.omp/issues/
 .pi_config/
 .opencode/
 .worktrees/
