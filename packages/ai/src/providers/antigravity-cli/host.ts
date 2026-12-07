@@ -1042,8 +1042,8 @@ async function writeAgentDefinition(geminiDir: string, agent: AgentDefinition): 
 			if (!isEnoent(error)) throw error;
 		}
 	}
-	// The fixed-name definition earlier releases wrote.
-	await fs.rm(path.join(directory, "t3code.md"), { force: true });
+	// Fixed-name definitions earlier releases wrote.
+	await Promise.all(["t3code.md", "bridge.md"].map(file => fs.rm(path.join(directory, file), { force: true })));
 }
 
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
