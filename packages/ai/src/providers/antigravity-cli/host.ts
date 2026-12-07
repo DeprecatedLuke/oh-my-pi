@@ -34,6 +34,7 @@ import {
 	conversationStorePath,
 	deleteConversation,
 	forkConversation,
+	inspectConversationCheckpoint,
 	readConversationCheckpoint,
 } from "./conversation-store";
 import { agyCredentialEnv } from "./credentials";
@@ -45,12 +46,14 @@ import {
 	TOOL_UNAVAILABLE,
 } from "./mcp-bridge";
 import {
+	chunkInputBlocks,
 	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
 	ledgerEntries,
+	maxReplayBytes,
 	planTurn,
-	replayPrompt,
+	replayPrompts,
 	toolResultImagesPrompt,
 	transcriptDigest,
 } from "./reconcile";
@@ -83,6 +86,7 @@ const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
 const QUOTA_EXHAUSTED = /\bRESOURCE_EXHAUSTED\b|\bcode 429\b|\b[Qq]uota reached\b/;
 const AUTH_EXPIRED = /\boauth2: token expired\b|\bUNAUTHENTICATED\b|\bcode 401\b/;
+const CONTEXT_OVERFLOW = /\bmaxMessageTokens must be positive\b/i;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
@@ -107,7 +111,8 @@ export type AgyConnection = Pick<
 	| "prompt"
 	| "cancel"
 	| "signal"
->;
+> &
+	Partial<Pick<ClientSideConnection, "unstable_forkSession">>;
 
 /** Owned process/connection resources. close must terminate the transport and is idempotent. */
 export interface AgyTransport {
@@ -144,6 +149,8 @@ export interface AgyHostOptions {
 	/** Stop an idle, turn-free ACP process after this long; disk history reloads on the next turn. */
 	idleStopMs?: number;
 	schedule?: AgyScheduler;
+	/** Per-prompt UTF-8 byte ceiling override for chunked replay tests. */
+	chunkBytes?: number;
 }
 
 interface AgyProcess extends AgyTransport {
@@ -155,6 +162,8 @@ interface AgyProcess extends AgyTransport {
 	instructions: string;
 	/** agy-named tools that replace agy's own workspace tools. */
 	workspaceTools: string[];
+	/** True when `initialize` advertised `sessionCapabilities.fork` and the connection supports it. */
+	supportsFork: boolean;
 	cwd: string;
 	onClosed(): void;
 }
@@ -170,6 +179,8 @@ interface Conversation {
 	agyModels?: string[];
 	effort?: string;
 	defaultEffort?: string;
+	/** Lowest advertised `thought_level` option, used for quiet history-seeding turns. */
+	lowestEffort?: string;
 	requestedEffort?: string;
 }
 
@@ -186,6 +197,8 @@ interface ActiveStep {
 	interrupting: boolean;
 	/** agy was already told to use the workspace tools during this step. */
 	redirected: boolean;
+	/** Leading chunks of an oversized replay or input are being acknowledged before the live turn. */
+	seeding: boolean;
 }
 
 interface PendingCall {
@@ -209,7 +222,7 @@ interface Turn {
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
 	readonly #geminiDir: string;
-	readonly #options: Required<AgyHostOptions>;
+	readonly #options: Required<Omit<AgyHostOptions, "chunkBytes">> & Pick<AgyHostOptions, "chunkBytes">;
 	readonly #ownedConversations = new Set<string>();
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
@@ -240,6 +253,7 @@ export class AgyHost implements ProviderSessionState {
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
 			schedule: options.schedule ?? scheduleTimer,
+			chunkBytes: options.chunkBytes,
 		};
 		if (
 			this.#options.holdLimitMs <= 0 ||
@@ -274,6 +288,7 @@ export class AgyHost implements ProviderSessionState {
 			delivered: false,
 			interrupting: false,
 			redirected: false,
+			seeding: false,
 		};
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
@@ -342,23 +357,50 @@ export class AgyHost implements ProviderSessionState {
 				await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
+			let nativeForkId: string | undefined;
 			if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded) loadId = conversation.id;
 			} else if (plan.kind === "restore") {
-				let forkId: string | undefined;
+				let checkpointState: "tip" | "rewind" | undefined;
 				try {
-					forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
+					checkpointState = inspectConversationCheckpoint(
+						this.#geminiDir,
+						plan.conversationId,
+						plan.checkpoint,
+						plan.digest,
+					);
 				} catch {
 					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
 				}
-				if (forkId) {
-					this.#ownedConversations.add(forkId);
-					loadId = forkId;
-				} else plan = { kind: "fresh", replay: [...context.messages] };
+				if (checkpointState === "tip" && this.#process?.supportsFork) {
+					nativeForkId = plan.conversationId;
+				} else if (checkpointState) {
+					let forkId: string | undefined;
+					try {
+						forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
+					} catch {
+						logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+					}
+					if (forkId) {
+						this.#ownedConversations.add(forkId);
+						loadId = forkId;
+					} else plan = { kind: "fresh", replay: [...context.messages] };
+				} else {
+					plan = { kind: "fresh", replay: [...context.messages] };
+				}
 			}
-			if (loadId) {
+			if (nativeForkId) {
+				try {
+					await this.#setup(this.#forkConversation(nativeForkId, cwd));
+				} catch (error) {
+					if (step.controller.signal.aborted) throw error;
+					this.#stopProcess();
+					await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options.credentialVersion);
+					plan = { kind: "fresh", replay: [...context.messages] };
+				}
+			} else if (loadId) {
 				try {
 					await this.#setup(this.#loadConversation(loadId, cwd));
 				} catch (error) {
@@ -369,7 +411,14 @@ export class AgyHost implements ProviderSessionState {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
+			const replayOptions = {
+				maxBytes: maxReplayBytes(model.contextWindow),
+				...(this.#options.chunkBytes !== undefined ? { chunkBytes: this.#options.chunkBytes } : {}),
+			};
+			let replayChunks: ContentBlock[][] | undefined;
 			if (plan.kind === "fresh") {
+				replayChunks = replayPrompts(plan.replay, replayOptions);
+				if (replayChunks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
 				await this.#setup(this.#unloadConversation());
 				const agy = this.#requireProcess();
 				const created = await this.#setup(
@@ -382,6 +431,7 @@ export class AgyHost implements ProviderSessionState {
 					loaded: true,
 					agyModels: modelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
+					lowestEffort: lowestThoughtLevel(created.configOptions),
 				};
 				this.#contextTokens = 0;
 			}
@@ -392,10 +442,11 @@ export class AgyHost implements ProviderSessionState {
 				if (pending?.drain) await this.#setup(pending.drain);
 				if (plan.toolResult && pending?.state === "detached") {
 					this.#releasePending();
-					this.#prompt([
-						...lateToolResultPrompt(plan.toolResult, pending.name),
-						...plan.input.flatMap(inputBlocks),
-					]);
+					const chunks = chunkInputBlocks(
+						[...lateToolResultPrompt(plan.toolResult, pending.name), ...plan.input.flatMap(inputBlocks)],
+						replayOptions,
+					);
+					await this.#deliverPrompts(chunks, model, options.reasoning, step);
 				} else {
 					pending?.expiry.cancel();
 					const steer = [
@@ -403,18 +454,23 @@ export class AgyHost implements ProviderSessionState {
 						...plan.input.flatMap(inputBlocks),
 					];
 					if (steer.length > 0) {
-						const previous = this.#turn;
-						this.#prompt(steer);
-						// The old prompt settling proves agy accepted the steer before the held tool resumes.
-						if (previous)
-							await this.#setup(
-								withTimeout(
-									previous.response.promise,
-									this.#options.cancelTimeoutMs,
-									"Antigravity CLI did not accept steering",
-									this.#options.schedule,
-								),
-							);
+						if (!pending && !this.#turn) {
+							const chunks = chunkInputBlocks(steer, replayOptions);
+							await this.#deliverPrompts(chunks, model, options.reasoning, step);
+						} else {
+							const previous = this.#turn;
+							this.#prompt(steer);
+							// The old prompt settling proves agy accepted the steer before the held tool resumes.
+							if (previous)
+								await this.#setup(
+									withTimeout(
+										previous.response.promise,
+										this.#options.cancelTimeoutMs,
+										"Antigravity CLI did not accept steering",
+										this.#options.schedule,
+									),
+								);
+						}
 					}
 					if (pending?.drain) await this.#setup(pending.drain);
 					if (plan.toolResult) {
@@ -424,10 +480,10 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
-				// The instructions ride on the session; a new conversation starts from the transcript.
-				const blocks = replayPrompt(plan.replay);
-				if (blocks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
-				this.#prompt(blocks);
+				// The instructions ride on the session; a new or restored conversation continues from the transcript.
+				const chunks = replayChunks ?? replayPrompts(plan.replay, replayOptions);
+				if (chunks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
+				await this.#deliverPrompts(chunks, model, options.reasoning, step);
 			}
 			step.delivered = true;
 			await step.done.promise;
@@ -547,6 +603,7 @@ export class AgyHost implements ProviderSessionState {
 			tools: new Map(bridged.map(tool => [tool.definition.name, tool])),
 			instructions,
 			workspaceTools: bridged.filter(tool => tool.target !== tool.definition.name).map(tool => tool.definition.name),
+			supportsFork: false,
 			cwd,
 			onClosed: () => {
 				if (this.#process === agy) this.#fail(new Error("Antigravity CLI ACP connection closed"));
@@ -565,12 +622,18 @@ export class AgyHost implements ProviderSessionState {
 		);
 		agy.connection.signal.addEventListener("abort", agy.onClosed, { once: true });
 		if (agy.connection.signal.aborted) agy.onClosed();
-		await this.#setup(
+		const initialized = await this.#setup(
 			agy.connection.initialize({
 				protocolVersion: 1,
 				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
 			}),
 		);
+		const sessionCapabilities = initialized?.agentCapabilities?.sessionCapabilities;
+		agy.supportsFork =
+			typeof agy.connection.unstable_forkSession === "function" &&
+			isRecord(sessionCapabilities) &&
+			sessionCapabilities.fork !== undefined &&
+			sessionCapabilities.fork !== null;
 	}
 
 	#stopProcess(): void {
@@ -603,6 +666,39 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
+	async #forkConversation(sourceId: string, cwd: string): Promise<void> {
+		conversationStorePath(this.#geminiDir, sourceId);
+		const agy = this.#requireProcess();
+		const forkSession = agy.connection.unstable_forkSession;
+		if (!forkSession) throw new Error("Antigravity CLI does not support session/fork");
+		await this.#unloadConversation();
+		const loading = {};
+		this.#loading = loading;
+		try {
+			const step = this.#step;
+			const forked = await forkSession.call(agy.connection, {
+				sessionId: sourceId,
+				cwd,
+				mcpServers: [],
+				_meta: instructionsMeta(agy.instructions),
+			});
+			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
+				throw new Error("Antigravity CLI fork was interrupted");
+			conversationStorePath(this.#geminiDir, forked.sessionId);
+			this.#ownedConversations.add(forked.sessionId);
+			this.#conversation = {
+				id: forked.sessionId,
+				loaded: true,
+				agyModels: modelValues(forked.configOptions),
+				defaultEffort: thoughtLevel(forked.configOptions),
+				lowestEffort: lowestThoughtLevel(forked.configOptions),
+			};
+			this.#contextTokens = 0;
+		} finally {
+			if (this.#loading === loading) this.#loading = undefined;
+		}
+	}
+
 	async #loadConversation(id: string, cwd: string): Promise<void> {
 		conversationStorePath(this.#geminiDir, id);
 		const agy = this.#requireProcess();
@@ -624,6 +720,7 @@ export class AgyHost implements ProviderSessionState {
 				loaded: true,
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
+				lowestEffort: lowestThoughtLevel(loaded.configOptions),
 			};
 			this.#contextTokens = 0;
 		} finally {
@@ -645,6 +742,7 @@ export class AgyHost implements ProviderSessionState {
 			conversation.agyModel = agyModel;
 			conversation.agyModels = modelValues(response.configOptions) ?? conversation.agyModels;
 			conversation.defaultEffort = thoughtLevel(response.configOptions) ?? conversation.defaultEffort;
+			conversation.lowestEffort = lowestThoughtLevel(response.configOptions) ?? conversation.lowestEffort;
 			conversation.effort = thoughtLevel(response.configOptions);
 		}
 		conversation.model = model.id;
@@ -659,6 +757,80 @@ export class AgyHost implements ProviderSessionState {
 			conversation.effort = desired;
 		}
 		conversation.requestedEffort = effort;
+	}
+
+	/**
+	 * Send one or more prompt chunks. Leading chunks run quietly as acknowledgement turns at
+	 * the lowest thought level so large transcripts or user pastes never hit agy's 192 KB
+	 * per-prompt truncation limit; the final chunk runs at the requested effort as the live turn.
+	 */
+	async #deliverPrompts(
+		prompts: readonly ContentBlock[][],
+		model: Model,
+		effort: string | undefined,
+		step: ActiveStep,
+	): Promise<void> {
+		if (prompts.length === 0) return;
+		if (prompts.length > 1) {
+			const seedEffort = this.#conversation?.lowestEffort;
+			if (seedEffort && seedEffort !== this.#conversation?.effort) {
+				await this.#setup(this.#configure(model, seedEffort));
+			}
+			step.seeding = true;
+			try {
+				for (let index = 0; index < prompts.length - 1; index++) {
+					await this.#runSeedTurn(prompts[index]!, step);
+				}
+			} finally {
+				step.seeding = false;
+			}
+			await this.#setup(this.#configure(model, effort));
+			step.controller.signal.throwIfAborted();
+		}
+		this.#prompt(prompts[prompts.length - 1]!);
+	}
+
+	/** Execute one quiet history-seeding turn without emitting output or recording a ledger step. */
+	async #runSeedTurn(blocks: ContentBlock[], step: ActiveStep): Promise<void> {
+		step.controller.signal.throwIfAborted();
+		const conversation = this.#conversation;
+		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
+		const turn: Turn = {
+			conversationId: conversation.id,
+			response: Promise.withResolvers<PromptResponse>(),
+			stopped: Promise.withResolvers<never>(),
+			cancelling: false,
+		};
+		turn.stopped.promise.catch(() => undefined);
+		this.#held = undefined;
+		this.#turn = turn;
+		this.#turns.add(turn);
+		try {
+			void this.#requireProcess()
+				.connection.prompt({ sessionId: conversation.id, prompt: blocks })
+				.then(turn.response.resolve, turn.response.reject);
+		} catch (error) {
+			turn.response.reject(error);
+		}
+		let response: PromptResponse;
+		try {
+			response = await Promise.race([turn.response.promise, turn.stopped.promise, step.interrupted.promise]);
+		} finally {
+			this.#turns.delete(turn);
+			if (this.#turn === turn) this.#turn = undefined;
+			this.#announced.clear();
+		}
+		const held = this.#takeHeld();
+		if (held?.kind === "text") {
+			const detail = FINAL_NOTICE.exec(held.text)?.[1]?.trim();
+			if (detail) {
+				const exhausted = quotaNotice(FINAL_NOTICE, held.text);
+				throw exhausted ? rateLimitError(exhausted) : noticeError(detail);
+			}
+		}
+		if (response.stopReason !== "end_turn") {
+			throw new Error(`Antigravity CLI history loading ended unexpectedly (${response.stopReason})`);
+		}
 	}
 
 	#prompt(blocks: ContentBlock[]): void {
@@ -787,6 +959,9 @@ export class AgyHost implements ProviderSessionState {
 		const agy = this.#process;
 		if (!agy || agy.token !== token) return errorOutput("Tool call belongs to a stopped process.");
 		if (this.#interruption) return errorOutput("Tool call cancelled: the user interrupted this turn.");
+		if (this.#step?.seeding) {
+			return errorOutput("Conversation history is still loading. Do not call tools yet; reply only with OK.");
+		}
 		const tool = agy.tools.get(name);
 		if (!tool) return errorOutput(TOOL_UNAVAILABLE);
 		const announced = await this.#awaitAnnouncement(name);
@@ -862,7 +1037,7 @@ export class AgyHost implements ProviderSessionState {
 		if (this.#loading || !this.#turn || notification.sessionId !== this.#conversation?.id || this.#turn.cancelling)
 			return;
 		const update = notification.update;
-		const writer = this.#step?.aborted ? undefined : this.#step?.writer;
+		const writer = this.#step?.aborted || this.#step?.seeding ? undefined : this.#step?.writer;
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 			case "agent_thought_chunk": {
@@ -878,6 +1053,7 @@ export class AgyHost implements ProviderSessionState {
 				this.#contextTokens = update.used;
 				return;
 			case "tool_call": {
+				if (this.#step?.seeding) return;
 				const name = MCP_TOOL_NAME.exec(update.title)?.[1];
 				if (!name) {
 					if (update.kind && WORKSPACE_KINDS[update.kind]) this.#redirectNative();
@@ -931,9 +1107,14 @@ export class AgyHost implements ProviderSessionState {
 		if (visible) emit(writer, kind, visible);
 	}
 
-	#releaseHeld(writer: StepWriter | undefined): void {
+	#takeHeld(): { kind: "text" | "thinking"; text: string } | undefined {
 		const held = this.#held;
 		this.#held = undefined;
+		return held;
+	}
+
+	#releaseHeld(writer: StepWriter | undefined): void {
+		const held = this.#takeHeld();
 		if (held) emit(writer, held.kind, held.text);
 	}
 
@@ -1162,6 +1343,11 @@ function thoughtLevel(options: SessionConfigOption[] | null | undefined): string
 	return option?.type === "select" ? option.currentValue : undefined;
 }
 
+function lowestThoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
+	const option = options?.find(candidate => candidate.id === "thought_level");
+	return option?.type === "select" ? option.options[0]?.value : undefined;
+}
+
 function modelValues(options: SessionConfigOption[] | null | undefined): string[] | undefined {
 	const option = options?.find(candidate => candidate.id === "model");
 	return option?.type === "select" ? option.options.map(choice => choice.value) : undefined;
@@ -1226,9 +1412,13 @@ function hasUsableOutput(writer: StepWriter): boolean {
  * retries: agy cannot renew a staged token that has no refresh token (an auth-broker grant).
  */
 function noticeError(detail: string): Error {
-	return AUTH_EXPIRED.test(detail)
-		? new ProviderHttpError(`Antigravity CLI authentication failed: ${detail}`, 401)
-		: new Error(`Antigravity CLI request failed: ${detail}`);
+	if (AUTH_EXPIRED.test(detail)) {
+		return new ProviderHttpError(`Antigravity CLI authentication failed: ${detail}`, 401);
+	}
+	if (CONTEXT_OVERFLOW.test(detail)) {
+		return new Error(`prompt is too long: Antigravity CLI ${detail}`);
+	}
+	return new Error(`Antigravity CLI request failed: ${detail}`);
 }
 
 /** True while an unterminated line is a prefix of, or an unfinished, agy retry notice. */
@@ -1292,6 +1482,9 @@ export function describeToolArguments(
 function mapAgyError(error: unknown): Error {
 	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
 		return new Error("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.");
+	}
+	if (error instanceof RequestError && CONTEXT_OVERFLOW.test(error.message)) {
+		return new Error(`prompt is too long: Antigravity CLI ${error.message}`);
 	}
 	return error instanceof Error ? error : new Error(String(error));
 }

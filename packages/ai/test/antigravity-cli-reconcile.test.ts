@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { ledgerEntries, planTurn, replayPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
+import {
+	blockBytes,
+	chunkInputBlocks,
+	ledgerEntries,
+	planTurn,
+	replayPrompts,
+} from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type {
 	AntigravityCliToolCall,
 	AssistantMessage,
@@ -149,10 +156,21 @@ function replayedTools(blocks: readonly ContentBlock[]): unknown[][] {
 	});
 }
 
-describe("antigravity-cli replayPrompt", () => {
+function expectContextOverflow(run: () => unknown): void {
+	let caught: unknown;
+	try {
+		run();
+	} catch (error) {
+		caught = error;
+	}
+	expect(caught).toBeInstanceOf(Error);
+	expect(isContextOverflow({ stopReason: "error", errorMessage: (caught as Error).message })).toBe(true);
+}
+
+describe("antigravity-cli replayPrompts", () => {
 	it("shows agy the tool names and arguments it called, not the omp tools they ran as", () => {
 		const agyCall = { name: "read_file", arguments: { AbsolutePath: "/repo/foo.ts", StartLine: 1, EndLine: 5 } };
-		const blocks = replayPrompt([
+		const prompts = replayPrompts([
 			user("check foo"),
 			agyStep({ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "/repo/foo.ts:1-5" } }, agyCall),
 			toolResultMessage("agy_1", "contents"),
@@ -164,6 +182,8 @@ describe("antigravity-cli replayPrompt", () => {
 			user([{ type: "text", text: "and push" }]),
 		]);
 
+		expect(prompts).toHaveLength(1);
+		const blocks = prompts[0]!;
 		expect(replayedTools(blocks)).toEqual([
 			["tool_call", "agy_1", "read_file", agyCall.arguments],
 			["tool_result", "agy_1", "read_file", undefined],
@@ -176,5 +196,148 @@ describe("antigravity-cli replayPrompt", () => {
 			{ type: "text", text: "and push" },
 		]);
 		expect(blocks.some(block => block.type === "text" && block.text.includes("<system-reminder>"))).toBe(false);
+	});
+
+	it("splits oversized transcripts losslessly across chunks while preserving UTF-8 boundaries and images", () => {
+		const chunkBytes = 1_600;
+		const largeToolOutput = Array.from(
+			{ length: 300 },
+			(_, i) => `row-${String(i).padStart(3, "0")}: ${"v".repeat(60)}`,
+		).join("\n");
+		// No newlines so the splitter must break strictly on UTF-8 code-point boundaries.
+		const multibyteText = "日本語🚀🎉αβγ".repeat(250);
+		const messages: Message[] = [
+			user([{ type: "text", text: "inspect" }, img("IMG_A")]),
+			agyStep({ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "big.txt" } }),
+			toolResultMessage("agy_1", largeToolOutput),
+			assistantMessage([{ type: "text", text: multibyteText }], { api: "antigravity-acp", stopReason: "stop" }),
+			user([{ type: "text", text: "follow up" }, img("IMG_B")]),
+		];
+
+		const prompts = replayPrompts(messages, { chunkBytes });
+		expect(prompts.length).toBeGreaterThan(2);
+
+		for (const chunk of prompts) {
+			expect(blockBytes(chunk)).toBeLessThanOrEqual(chunkBytes);
+			for (const block of chunk) {
+				if (block.type === "text") expect(block.text).not.toContain("\uFFFD");
+			}
+		}
+
+		for (const leading of prompts.slice(0, -1)) {
+			const header = leading[0];
+			expect(header?.type).toBe("text");
+			expect(header?.type === "text" ? header.text : "").toContain('Reply only with "OK"');
+		}
+
+		const finalChunk = prompts.at(-1)!;
+		const finalHeader = finalChunk[0];
+		expect(finalHeader?.type).toBe("text");
+		expect(finalHeader?.type === "text" ? finalHeader.text : "").not.toContain('Reply only with "OK"');
+		expect(finalChunk.some(block => block.type === "text" && block.text === "## End of earlier conversation")).toBe(
+			true,
+		);
+		expect(finalChunk.slice(-2)).toEqual([
+			{ type: "text", text: "follow up" },
+			{ type: "image", data: "IMG_B", mimeType: "image/png" },
+		]);
+
+		// Reassemble non-header text across chunks and verify exact verbatim preservation.
+		const bodyText = prompts
+			.flatMap(chunk => chunk.slice(1))
+			.filter((block): block is Extract<ContentBlock, { type: "text" }> => block.type === "text")
+			.map(block => block.text)
+			.join("");
+		expect(bodyText).toContain(largeToolOutput);
+		expect(bodyText).toContain(multibyteText);
+
+		const images = prompts
+			.flatMap(chunk => chunk)
+			.filter((block): block is Extract<ContentBlock, { type: "image" }> => block.type === "image");
+		expect(images).toEqual([
+			{ type: "image", data: "IMG_A", mimeType: "image/png" },
+			{ type: "image", data: "IMG_B", mimeType: "image/png" },
+		]);
+	});
+
+	it("uses live continuation framing on the final history chunk when trailing input is empty", () => {
+		const chunkBytes = 1_600;
+		const messages: Message[] = [
+			user("start"),
+			agyStep({ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "notes.txt" } }),
+			toolResultMessage("agy_1", "a".repeat(3_500)),
+			assistantMessage([{ type: "text", text: "finished" }], { api: "antigravity-acp", stopReason: "stop" }),
+		];
+
+		const prompts = replayPrompts(messages, { chunkBytes });
+		expect(prompts.length).toBeGreaterThan(1);
+		for (const chunk of prompts) {
+			expect(blockBytes(chunk)).toBeLessThanOrEqual(chunkBytes);
+		}
+		for (const leading of prompts.slice(0, -1)) {
+			const header = leading[0];
+			expect(header?.type === "text" ? header.text : "").toContain('Reply only with "OK"');
+		}
+		const finalChunk = prompts.at(-1)!;
+		const finalHeader = finalChunk[0];
+		expect(finalHeader?.type).toBe("text");
+		if (finalHeader?.type === "text") {
+			expect(finalHeader.text).not.toContain('Reply only with "OK"');
+			expect(finalHeader.text).toContain("Final part of the earlier conversation");
+		}
+		expect(finalChunk.at(-1)).toEqual({ type: "text", text: "## End of earlier conversation" });
+	});
+
+	it("splits standalone oversized user input via chunkInputBlocks with part headers and zero byte loss", () => {
+		const chunkBytes = 1_600;
+		const oversizedText = "αβγ🚀payload-".repeat(320);
+		const input: ContentBlock[] = [
+			{ type: "text", text: oversizedText },
+			{ type: "image", data: "IMG_C", mimeType: "image/png" },
+		];
+
+		const parts = chunkInputBlocks(input, { chunkBytes });
+		expect(parts.length).toBeGreaterThan(1);
+
+		for (let i = 0; i < parts.length; i++) {
+			const part = parts[i]!;
+			expect(blockBytes(part)).toBeLessThanOrEqual(chunkBytes);
+			const header = part[0];
+			expect(header?.type).toBe("text");
+			const headerText = header?.type === "text" ? header.text : "";
+			expect(headerText).toContain(`User request part ${i + 1} of ${parts.length}`);
+			if (i < parts.length - 1) {
+				expect(headerText).toContain('Reply only with "OK"');
+			} else {
+				expect(headerText).toContain("final part");
+				expect(headerText).not.toContain('Reply only with "OK"');
+			}
+		}
+
+		const reconstructedText = parts
+			.flatMap(part => part.slice(1))
+			.filter((block): block is Extract<ContentBlock, { type: "text" }> => block.type === "text")
+			.map(block => block.text)
+			.join("");
+		expect(reconstructedText).not.toContain("\uFFFD");
+		expect(reconstructedText).toBe(oversizedText);
+
+		const images = parts
+			.flatMap(part => part.slice(1))
+			.filter((block): block is Extract<ContentBlock, { type: "image" }> => block.type === "image");
+		expect(images).toEqual([{ type: "image", data: "IMG_C", mimeType: "image/png" }]);
+	});
+
+	it("throws a context-overflow error when replay or input exceeds maxBytes", () => {
+		const messages: Message[] = [
+			user("start"),
+			assistantMessage([{ type: "text", text: "x".repeat(3_000) }], { api: "antigravity-acp", stopReason: "stop" }),
+			user("next"),
+		];
+		expectContextOverflow(() => replayPrompts(messages, { chunkBytes: 1_600, maxBytes: 2_000 }));
+		expect(replayPrompts(messages, { chunkBytes: 1_600, maxBytes: 10_000 }).length).toBeGreaterThan(1);
+
+		const oversizedInput: ContentBlock[] = [{ type: "text", text: "y".repeat(3_000) }];
+		expectContextOverflow(() => chunkInputBlocks(oversizedInput, { chunkBytes: 1_600, maxBytes: 2_000 }));
 	});
 });

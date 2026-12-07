@@ -13,9 +13,13 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "../../types";
+import inputChunkTemplate from "./input-chunk.md" with { type: "text" };
+import inputFinalTemplate from "./input-final.md" with { type: "text" };
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
+import transcriptChunkTemplate from "./transcript-chunk.md" with { type: "text" };
+import transcriptFinalTemplate from "./transcript-final.md" with { type: "text" };
 
 type ClampedPart = { type: "text"; text: string } | { type: "image"; digest: string };
 
@@ -141,19 +145,83 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	return typeof prior.omittedImages === "number" && current.omittedImages === prior.omittedImages + dropped;
 }
 
+/** agy truncates one prompt's text at this many UTF-8 bytes, keeping the start. */
+export const AGY_PROMPT_BYTES = 192_000;
+// agy wraps the prompt in `<USER_REQUEST>` and appends request metadata inside the same limit.
+const PROMPT_RESERVE_BYTES = 4_096;
+/** Maximum safe payload bytes for one ACP `session/prompt` call. */
+export const SINGLE_PROMPT_BUDGET = AGY_PROMPT_BYTES - PROMPT_RESERVE_BYTES;
+// Headroom for chunk headers/footers rendered from the static prompt templates.
+const CHUNK_FRAMING_RESERVE = 512;
+const MIN_SPLIT_SLICE_BYTES = 4_096;
+// Images travel as separate media parts outside `<USER_REQUEST>` text; charge a small marker cost.
+const IMAGE_BLOCK_BYTES = 256;
+// Reserve 30% of the model context window for agy's system prompt, tools, output, and headroom.
+const REPLAY_CONTEXT_FRACTION = 0.7;
+const CONSERVATIVE_BYTES_PER_TOKEN = 3;
+
+export interface ReplayBudgetOptions {
+	/** Hard upper bound across all chunks; exceeding it throws a context-overflow error instead of truncating. */
+	maxBytes?: number;
+	/** Per-prompt UTF-8 byte ceiling (defaults to {@link SINGLE_PROMPT_BUDGET}). */
+	chunkBytes?: number;
+}
+
+/**
+ * Maximum total UTF-8 bytes to replay verbatim into a model with `contextWindow` tokens.
+ * Above this ceiling, replay fails with a context-overflow error so omp compacts instead
+ * of silently dropping history.
+ */
+export function maxReplayBytes(contextWindow: number | null | undefined): number | undefined {
+	if (!contextWindow || contextWindow <= 0) return undefined;
+	return Math.max(
+		SINGLE_PROMPT_BUDGET,
+		Math.floor(contextWindow * REPLAY_CONTEXT_FRACTION * CONSERVATIVE_BYTES_PER_TOKEN),
+	);
+}
+
+/**
+ * Split standalone prompt blocks (e.g. an oversized live user message or late tool result)
+ * into sequential ACP prompts that each stay under {@link AGY_PROMPT_BYTES}, losing zero bytes.
+ */
+export function chunkInputBlocks(blocks: readonly ContentBlock[], options?: ReplayBudgetOptions): ContentBlock[][] {
+	if (blocks.length === 0) return [];
+	const limit = options?.chunkBytes ?? SINGLE_PROMPT_BUDGET;
+	const totalBytes = blockBytes(blocks);
+	if (options?.maxBytes !== undefined && totalBytes > options.maxBytes) {
+		throw contextOverflowError("input", totalBytes, options.maxBytes);
+	}
+	if (totalBytes <= limit) return [[...blocks]];
+	const bodyLimit = Math.max(256, limit - CHUNK_FRAMING_RESERVE);
+	const parts = packBlocks(blocks, bodyLimit);
+	if (parts.length <= 1) return parts;
+	const total = parts.length;
+	return parts.map((partBlocks, index) => {
+		const header =
+			index < total - 1
+				? prompt.render(inputChunkTemplate, { part: index + 1, total })
+				: prompt.render(inputFinalTemplate, { part: total, total });
+		return [{ type: "text", text: header }, ...partBlocks];
+	});
+}
+
 /**
  * Replay earlier turns as labelled text and image blocks, then send trailing input directly.
- * agy keeps only the first {@link AGY_PROMPT_BYTES} of a prompt and silently drops the rest,
- * so the trailing input is always kept whole. The leading input run (the original request, or
- * a compaction summary that replaced it) is kept next, then the newest history; the messages
- * between them are dropped to fit. Oversized text parts are cut in the middle. Tool calls
- * appear in the agy-facing form recorded on their step.
+ * Everything is preserved verbatim without silent clipping or middle-dropping:
+ * - When the full transcript fits in one ACP prompt ({@link SINGLE_PROMPT_BUDGET}), returns
+ *   a single prompt with zero overhead.
+ * - When it exceeds one prompt but fits in the model's context budget (`options.maxBytes`),
+ *   splits losslessly across sequential prompts (`<= chunkBytes` each) so agy never silently
+ *   cuts the tail at {@link AGY_PROMPT_BYTES}.
+ * - When it exceeds `options.maxBytes`, throws a `prompt is too long` context-overflow error
+ *   so omp triggers compaction rather than silently discarding messages.
+ * Tool calls appear in the agy-facing form recorded on their step.
  */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+export function replayPrompts(replay: readonly Message[], options?: ReplayBudgetOptions): ContentBlock[][] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
-	if (split === 0) return input;
+	if (split === 0) return chunkInputBlocks(input, options);
 	const calls = new Map<string, AntigravityCliToolCall>();
 	for (const message of replay) {
 		if (message.role !== "assistant" || message.providerPayload?.type !== "antigravityCli") continue;
@@ -161,42 +229,66 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 		const id = message.content.find(part => part.type === "toolCall")?.id;
 		if (call && id) calls.set(id, call);
 	}
+	const history = replay.slice(0, split).flatMap(message => historyBlocks(message, calls));
 	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate) };
 	const close: ContentBlock = { type: "text", text: "## End of earlier conversation" };
-	let budget =
-		AGY_PROMPT_BYTES - PROMPT_RESERVE_BYTES - blockBytes(input) - blockBytes([open, close]) - OMISSION_NOTE_BYTES;
-	const pinned: ContentBlock[][] = [];
-	for (let index = 0; index < split && isInputMessage(replay[index]!); index++) {
-		const blocks = historyBlocks(replay[index]!, calls);
-		const size = blockBytes(blocks);
-		if (size > budget) break;
-		budget -= size;
-		pinned.push(blocks);
+	const limit = options?.chunkBytes ?? SINGLE_PROMPT_BUDGET;
+	const totalBytes = blockBytes([open, ...history, close, ...input]);
+	if (options?.maxBytes !== undefined && totalBytes > options.maxBytes) {
+		throw contextOverflowError("replayed transcript", totalBytes, options.maxBytes);
 	}
-	const kept: ContentBlock[][] = [];
-	for (let index = split - 1; index >= pinned.length; index--) {
-		const blocks = historyBlocks(replay[index]!, calls);
-		const size = blockBytes(blocks);
-		if (size > budget) break;
-		budget -= size;
-		kept.push(blocks);
+	if (totalBytes <= limit) return [[open, ...history, close, ...input]];
+
+	const bodyLimit = Math.max(256, limit - CHUNK_FRAMING_RESERVE);
+	const historyParts = packBlocks(history, bodyLimit);
+	const totalHistory = historyParts.length;
+	const lastHistory = historyParts[totalHistory - 1]!;
+	const finalHeader: ContentBlock =
+		totalHistory > 1
+			? {
+					type: "text",
+					text: prompt.render(transcriptFinalTemplate, { part: totalHistory, total: totalHistory }),
+				}
+			: open;
+	if (
+		input.length === 0 ||
+		(totalHistory > 1 && blockBytes([finalHeader, ...lastHistory, close, ...input]) <= limit)
+	) {
+		const prompts: ContentBlock[][] = [];
+		for (let index = 0; index < totalHistory - 1; index++) {
+			prompts.push([
+				{
+					type: "text",
+					text: prompt.render(transcriptChunkTemplate, { part: index + 1, total: totalHistory, multi: true }),
+				},
+				...historyParts[index]!,
+			]);
+		}
+		prompts.push([finalHeader, ...lastHistory, close, ...input]);
+		return prompts;
 	}
-	kept.reverse();
-	const omitted = split - pinned.length - kept.length;
-	const note: ContentBlock[] =
-		omitted > 0 ? [{ type: "text", text: `[${omitted} earlier messages omitted to fit the input limit]` }] : [];
-	return [open, ...pinned.flat(), ...note, ...kept.flat(), close, ...input];
+
+	const prompts: ContentBlock[][] = [];
+	for (let index = 0; index < totalHistory; index++) {
+		const header: ContentBlock = {
+			type: "text",
+			text: prompt.render(transcriptChunkTemplate, {
+				part: index + 1,
+				total: totalHistory,
+				multi: totalHistory > 1,
+			}),
+		};
+		const tail = index === totalHistory - 1 ? [close] : [];
+		prompts.push([header, ...historyParts[index]!, ...tail]);
+	}
+	return [...prompts, ...chunkInputBlocks(input, { chunkBytes: limit })];
 }
 
-/** agy truncates one prompt's text at this many UTF-8 bytes, keeping the start. */
-export const AGY_PROMPT_BYTES = 192_000;
-// agy wraps the prompt in `<USER_REQUEST>` and appends request metadata inside the same limit.
-const PROMPT_RESERVE_BYTES = 4_096;
-const OMISSION_NOTE_BYTES = 160;
-// One replayed text part (usually a tool result) may take at most this much of the budget.
-const MAX_REPLAYED_PART_BYTES = 16_384;
-// Images travel as separate parts; this approximates their effect on the text budget.
-const IMAGE_BLOCK_BYTES = 1_024;
+function contextOverflowError(kind: string, totalBytes: number, maxBytes: number): Error {
+	return new Error(
+		`prompt is too long: ${kind} (${totalBytes} bytes) exceeds Antigravity CLI context budget (${maxBytes} bytes)`,
+	);
+}
 
 /** One message as labelled blocks; `calls` maps a tool call id to the form agy received it in. */
 function historyBlocks(message: Message, calls: ReadonlyMap<string, AntigravityCliToolCall>): ContentBlock[] {
@@ -206,24 +298,24 @@ function historyBlocks(message: Message, calls: ReadonlyMap<string, AntigravityC
 			? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(calls.get(message.toolCallId)?.name ?? message.toolName)} error=${message.isError}`
 			: "";
 	const blocks: ContentBlock[] = [{ type: "text", text: `<${tag}${attrs}>` }];
-	if (typeof message.content === "string") blocks.push({ type: "text", text: clip(message.content) });
+	if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
 	else
 		for (const part of message.content) {
 			switch (part.type) {
 				case "text":
-					blocks.push({ type: "text", text: clip(part.text) });
+					blocks.push({ type: "text", text: part.text });
 					break;
 				case "image":
 					blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
 					break;
 				case "thinking":
-					blocks.push({ type: "text", text: `<thinking>${clip(part.thinking)}</thinking>` });
+					blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
 					break;
 				case "toolCall": {
 					const call = calls.get(part.id) ?? part;
 					blocks.push({
 						type: "text",
-						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(call.name)}>${clip(stableStringifyJson(call.arguments))}</tool_call>`,
+						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(call.name)}>${stableStringifyJson(call.arguments)}</tool_call>`,
 					});
 					break;
 				}
@@ -233,23 +325,77 @@ function historyBlocks(message: Message, calls: ReadonlyMap<string, AntigravityC
 	return blocks;
 }
 
-/** Keep the start and end of an oversized replayed text, marking the cut. */
-function clip(text: string): string {
-	const bytes = Buffer.from(text);
-	if (bytes.length <= MAX_REPLAYED_PART_BYTES) return text;
-	const keep = Math.floor((MAX_REPLAYED_PART_BYTES - 64) / 2);
-	const start = bytes
-		.subarray(0, keep)
-		.toString()
-		.replace(/\uFFFD+$/, "");
-	const end = bytes
-		.subarray(bytes.length - keep)
-		.toString()
-		.replace(/^\uFFFD+/, "");
-	return `${start}\n[... ${bytes.length - 2 * keep} bytes omitted ...]\n${end}`;
+/** Pack blocks sequentially into chunks `<= maxBytes`, splitting oversized text blocks on UTF-8 boundaries. */
+function packBlocks(blocks: readonly ContentBlock[], maxBytes: number): ContentBlock[][] {
+	const chunks: ContentBlock[][] = [];
+	let current: ContentBlock[] = [];
+	let currentBytes = 0;
+	const minSlice = Math.min(MIN_SPLIT_SLICE_BYTES, Math.max(4, Math.floor(maxBytes / 4)));
+	const flush = () => {
+		if (current.length === 0) return;
+		chunks.push(current);
+		current = [];
+		currentBytes = 0;
+	};
+	for (const block of blocks) {
+		if (block.type !== "text") {
+			if (current.length > 0 && currentBytes + IMAGE_BLOCK_BYTES > maxBytes) flush();
+			current.push(block);
+			currentBytes += IMAGE_BLOCK_BYTES;
+			continue;
+		}
+		const buf = Buffer.from(block.text, "utf8");
+		if (currentBytes + buf.length <= maxBytes) {
+			current.push(block);
+			currentBytes += buf.length;
+			continue;
+		}
+		if (buf.length <= maxBytes) {
+			flush();
+			current.push(block);
+			currentBytes = buf.length;
+			continue;
+		}
+		let offset = 0;
+		while (offset < buf.length) {
+			let room = maxBytes - currentBytes;
+			if (current.length > 0 && room < minSlice && buf.length - offset > room) {
+				flush();
+				room = maxBytes;
+			}
+			if (buf.length - offset <= room) {
+				current.push({ type: "text", text: buf.subarray(offset).toString("utf8") });
+				currentBytes += buf.length - offset;
+				break;
+			}
+			const end = splitUtf8Head(buf, offset, room);
+			current.push({ type: "text", text: buf.subarray(offset, end).toString("utf8") });
+			flush();
+			offset = end;
+		}
+	}
+	flush();
+	return chunks;
 }
 
-function blockBytes(blocks: readonly ContentBlock[]): number {
+/** Find a valid UTF-8 split point in `(offset, offset + maxBytes]`, preferring a trailing newline. */
+function splitUtf8Head(buf: Buffer, offset: number, maxBytes: number): number {
+	let end = Math.min(offset + maxBytes, buf.length);
+	if (end >= buf.length) return buf.length;
+	while (end > offset && (buf[end]! & 0xc0) === 0x80) end--;
+	if (end <= offset) {
+		end = offset + 1;
+		while (end < buf.length && (buf[end]! & 0xc0) === 0x80) end++;
+		return end;
+	}
+	const minNewline = offset + Math.floor((end - offset) * 0.75);
+	for (let index = end - 1; index >= minNewline; index--) {
+		if (buf[index] === 0x0a) return index + 1;
+	}
+	return end;
+}
+
+export function blockBytes(blocks: readonly ContentBlock[]): number {
 	let total = 0;
 	for (const block of blocks) total += block.type === "text" ? Buffer.byteLength(block.text) : IMAGE_BLOCK_BYTES;
 	return total;
