@@ -981,19 +981,37 @@ export class AgyHost implements ProviderSessionState {
 				"Tool call rejected; no execution occurred. Another tool call is in progress: call tools one at a time and retry this call after it returns.",
 			);
 		}
-		if (
-			!announced ||
-			this.#process !== agy ||
-			!step ||
-			step.writer.done ||
-			step.aborted ||
-			!conversationId ||
-			(callerId !== undefined && callerId !== conversationId) ||
-			this.#pending ||
-			!this.#turn ||
-			this.#turn.cancelling
-		) {
-			if (this.#process === agy) this.#fail(new Error("Antigravity CLI requested a tool outside the active step"));
+		const outside = !announced
+			? "agy never announced the call"
+			: this.#process !== agy
+				? "the process changed"
+				: !step
+					? "no step is active"
+					: step.writer.done
+						? "the step already finished"
+						: step.aborted
+							? "the step was aborted"
+							: !conversationId
+								? "no conversation is loaded"
+								: callerId !== undefined && callerId !== conversationId
+									? "the call came from another conversation"
+									: this.#pending
+										? "another call is parked"
+										: !this.#turn
+											? "no turn is running"
+											: this.#turn.cancelling
+												? "the turn is cancelling"
+												: undefined;
+		if (outside !== undefined || !step || !conversationId) {
+			logger.warn("Antigravity CLI tool call outside the active step", {
+				reason: outside,
+				tool: name,
+				pending: this.#pending?.state,
+				stepDone: step?.writer.done,
+				hasTurn: this.#turn !== undefined,
+			});
+			if (this.#process === agy)
+				this.#fail(new Error(`Antigravity CLI requested a tool outside the active step (${outside}, tool ${name})`));
 			return errorOutput("Tool call rejected; no execution occurred.");
 		}
 		const validation = validateJsonSchemaValue(tool.definition.inputSchema, args);
