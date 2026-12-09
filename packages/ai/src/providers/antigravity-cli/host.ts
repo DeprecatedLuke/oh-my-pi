@@ -967,10 +967,12 @@ export class AgyHost implements ProviderSessionState {
 		const announced = await this.#awaitAnnouncement(name);
 		const step = this.#step;
 		const conversationId = this.#conversation?.id;
+		// agy sometimes skips the tool_call announcement (seen for parallel calls to
+		// list_dir/run_command); the remaining checks still tie the call to this step.
+		if (!announced) logger.debug("Antigravity CLI tool call arrived unannounced", { tool: name });
 		// agy issues parallel calls; only one can be parked per step. Refuse the extra
 		// call to the model instead of killing the whole request.
 		if (
-			announced &&
 			this.#process === agy &&
 			this.#pending &&
 			this.#turn &&
@@ -981,9 +983,8 @@ export class AgyHost implements ProviderSessionState {
 				"Tool call rejected; no execution occurred. Another tool call is in progress: call tools one at a time and retry this call after it returns.",
 			);
 		}
-		const outside = !announced
-			? "agy never announced the call"
-			: this.#process !== agy
+		const outside =
+			this.#process !== agy
 				? "the process changed"
 				: !step
 					? "no step is active"
@@ -995,13 +996,11 @@ export class AgyHost implements ProviderSessionState {
 								? "no conversation is loaded"
 								: callerId !== undefined && callerId !== conversationId
 									? "the call came from another conversation"
-									: this.#pending
-										? "another call is parked"
-										: !this.#turn
-											? "no turn is running"
-											: this.#turn.cancelling
-												? "the turn is cancelling"
-												: undefined;
+									: !this.#turn
+										? "no turn is running"
+										: this.#turn.cancelling
+											? "the turn is cancelling"
+											: undefined;
 		if (outside !== undefined || !step || !conversationId) {
 			logger.warn("Antigravity CLI tool call outside the active step", {
 				reason: outside,
