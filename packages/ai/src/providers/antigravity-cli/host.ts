@@ -964,6 +964,14 @@ export class AgyHost implements ProviderSessionState {
 		}
 		const tool = agy.tools.get(name);
 		if (!tool) return errorOutput(TOOL_UNAVAILABLE);
+		// agy's own subagents run in child conversations whose calls carry their own id and
+		// are never announced on ours; refuse them to the subagent instead of failing the turn.
+		if (callerId !== undefined && this.#conversation && callerId !== this.#conversation.id) {
+			logger.debug("Antigravity CLI tool call from another conversation refused", { tool: name });
+			return errorOutput(
+				"Tool call rejected; no execution occurred. Workspace tools are only available in the main conversation: return to it and call the tool there.",
+			);
+		}
 		const announced = await this.#awaitAnnouncement(name);
 		const step = this.#step;
 		const conversationId = this.#conversation?.id;
