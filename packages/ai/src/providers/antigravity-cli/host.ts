@@ -967,6 +967,20 @@ export class AgyHost implements ProviderSessionState {
 		const announced = await this.#awaitAnnouncement(name);
 		const step = this.#step;
 		const conversationId = this.#conversation?.id;
+		// agy issues parallel calls; only one can be parked per step. Refuse the extra
+		// call to the model instead of killing the whole request.
+		if (
+			announced &&
+			this.#process === agy &&
+			this.#pending &&
+			this.#turn &&
+			!this.#turn.cancelling &&
+			(callerId === undefined || callerId === conversationId)
+		) {
+			return errorOutput(
+				"Tool call rejected; no execution occurred. Another tool call is in progress: call tools one at a time and retry this call after it returns.",
+			);
+		}
 		if (
 			!announced ||
 			this.#process !== agy ||
