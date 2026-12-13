@@ -1,10 +1,9 @@
 /** WAL-safe agy conversation checkpoints and copy-on-rewind forks synced with agy's Branch format. */
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, openSqliteReader } from "@oh-my-pi/pi-utils";
 import type { AntigravityCliCheckpoint } from "../../types";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -35,7 +34,7 @@ function checkpointRecordPath(geminiDir: string, id: string): string {
 export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
 	const store = conversationStorePath(geminiDir, id);
-	const db = new Database(store, { readonly: true, create: false });
+	const db = openSqliteReader(store);
 	let checkpoint: AntigravityCliCheckpoint;
 	let fingerprint: string;
 	try {
@@ -116,7 +115,8 @@ export function forkConversation(
 	const forkId = crypto.randomUUID();
 	const target = conversationStorePath(geminiDir, forkId);
 	try {
-		const source = new Database(store, { readonly: true, create: false });
+		// Not query-only: SQLite refuses `VACUUM INTO` on a query-only connection.
+		const source = openSqliteReader(store, { queryOnly: false });
 		try {
 			assertIdentity(source, sourceId);
 			source.run("VACUUM INTO ?", [target]);
@@ -293,7 +293,7 @@ function recordedFingerprint(
 }
 
 function prefixFingerprint(db: Database, checkpoint: AntigravityCliCheckpoint): string {
-	const hash = createHash("sha256");
+	const hash = new Bun.SHA256();
 	const tables = [
 		["steps", checkpoint.steps],
 		["parent_references", Number.MAX_SAFE_INTEGER],

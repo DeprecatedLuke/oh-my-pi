@@ -22,7 +22,7 @@ afterEach(() => {
 function resolve(active: string | Model, options: { modelVariant?: EditMode; settingsMode?: EditMode | "none" } = {}) {
 	// Persisted (global-layer) values: a runtime override would outrank `PI_EDIT_VARIANT`.
 	const settings = Settings.isolated();
-	cfgEditMode.set(settings, options.settingsMode ?? "hashline");
+	if (options.settingsMode) cfgEditMode.set(settings, options.settingsMode);
 	const activeModel = typeof active === "string" ? active : `${active.provider}/${active.id}`;
 	if (options.modelVariant) cfgEditModelVariants.set(settings, { [activeModel]: options.modelVariant });
 	return resolveEditMode({
@@ -33,6 +33,11 @@ function resolve(active: string | Model, options: { modelVariant?: EditMode; set
 }
 
 describe("resolveEditMode", () => {
+	test.each(["openai-codex/gpt-6.2-sol", "anthropic/claude-sonnet-5-5", "fal-deepseek/deepseek-v4.1-flash"])(
+		"uses sloppy for %s without an edit override",
+		model => expect(resolve(model)).toBe("sloppy"),
+	);
+
 	test.each([
 		"openrouter/moonshotai/Kimi-K2-Instruct",
 		"k3",
@@ -55,7 +60,7 @@ describe("resolveEditMode", () => {
 		"omlx/Qwen3.8-Flash-Next-oQ6e-mtp",
 		"lm-studio/qwen3.8-27b",
 	])("falls back from hashline to replace for %s", model => {
-		expect(resolve(model)).toBe("replace");
+		expect(resolve(model, { settingsMode: "hashline" })).toBe("replace");
 	});
 
 	test.each([
@@ -71,7 +76,7 @@ describe("resolveEditMode", () => {
 		"openrouter/qwen/qwen3.5-35b-a3b",
 		"moonshot/moonshot-v1-128k",
 	])("keeps hashline for near-miss or unrelated model %s", model => {
-		expect(resolve(model)).toBe("hashline");
+		expect(resolve(model, { settingsMode: "hashline" })).toBe("hashline");
 	});
 
 	test.each(["openrouter/moonshotai/Kimi-K2-Instruct", "kimi-coding/K3-256K"])(
@@ -84,7 +89,7 @@ describe("resolveEditMode", () => {
 			expect(resolve(model)).toBe("hashline");
 			delete Bun.env.PI_EDIT_VARIANT;
 			Bun.env.PI_STRICT_EDIT_MODE = "1";
-			expect(resolve(model)).toBe("hashline");
+			expect(resolve(model, { settingsMode: "hashline" })).toBe("hashline");
 		},
 	);
 

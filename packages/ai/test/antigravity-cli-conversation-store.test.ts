@@ -1,5 +1,5 @@
+import { constants, Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -550,6 +550,68 @@ describe("antigravity-cli conversation-store forkConversation", () => {
 			expect(Buffer.from(secondForkFields.get(6)!.bytes!).toString("utf8")).toBe(forkId);
 		} finally {
 			fork2Db.close();
+		}
+	});
+});
+
+/** An open agy-shaped WAL store, as while agy runs. */
+function liveStore(): { dir: string; id: string; file: string; db: Database } {
+	const dir = makeGeminiDir();
+	const id = crypto.randomUUID();
+	const file = conversationStorePath(dir, id);
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	const db = new Database(file);
+	db.run("PRAGMA journal_mode = wal");
+	db.run("CREATE TABLE trajectory_meta (cascade_id TEXT, trajectory_id TEXT, trajectory_type INTEGER)");
+	db.run("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, data TEXT)");
+	db.run("INSERT INTO steps VALUES (0, 10, 'steps 0'), (1, 20, 'steps 1')");
+	db.run("CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB)");
+	for (const table of ["gen_metadata", "executor_metadata"]) {
+		db.run(`CREATE TABLE ${table} (idx INTEGER PRIMARY KEY, data TEXT)`);
+		db.run(`INSERT INTO ${table} VALUES (0, '${table} 0'), (1, '${table} 1')`);
+	}
+	db.run("INSERT INTO trajectory_meta VALUES (?, ?, 7)", [id, crypto.randomUUID()]);
+	return { dir, id, file, db };
+}
+
+/** Close the store as agy does on exit: SQLite checkpoints and unlinks `-wal`/`-shm`. */
+function exitAgy(state: { file: string; db: Database }): void {
+	// Apple's system SQLite keeps the sidecars by default; agy's does not.
+	state.db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 0);
+	state.db.close();
+	expect(fs.existsSync(`${state.file}-wal`)).toBe(false);
+	expect(fs.existsSync(`${state.file}-shm`)).toBe(false);
+}
+
+describe("agy conversation store after agy exits", () => {
+	it("records a checkpoint without the WAL sidecars", () => {
+		const state = liveStore();
+		exitAgy(state);
+
+		expect(readConversationCheckpoint(state.dir, state.id, digestFor("live"))).toEqual({
+			steps: 2,
+			generations: 2,
+			executions: 2,
+		});
+	});
+
+	it("forks a checkpoint recorded while agy ran, without the WAL sidecars", () => {
+		const state = liveStore();
+		const digest = digestFor("live");
+		const checkpoint = readConversationCheckpoint(state.dir, state.id, digest);
+		exitAgy(state);
+
+		const forkId = forkConversation(state.dir, state.id, checkpoint, digest);
+
+		const fork = new Database(conversationStorePath(state.dir, forkId), { readonly: true });
+		try {
+			expect(fork.query("SELECT data FROM steps ORDER BY idx").all()).toEqual([
+				{ data: "steps 0" },
+				{ data: "steps 1" },
+			]);
+			expect(fork.query("SELECT cascade_id FROM trajectory_meta").get()).toEqual({ cascade_id: forkId });
+		} finally {
+			fork.close();
 		}
 	});
 });

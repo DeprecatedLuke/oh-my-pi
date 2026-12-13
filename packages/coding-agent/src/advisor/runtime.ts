@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
@@ -13,12 +13,13 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { SecretValueSet } from "../secrets/placeholder";
+import { secretToolIOTransform } from "../secrets/tool-io-transform";
 import {
 	formatExecutionSourcePreview,
 	formatSessionHistoryMarkdown,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
-import { ADVISOR_RENDER_OPTIONS, advisorToolIOTransform, renderAdvisorDeltaChunks } from "./delta-split";
+import { ADVISOR_RENDER_OPTIONS, renderAdvisorDeltaChunks } from "./delta-split";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /** Upper bound for one advisor retry sleep, including a provider `Retry-After` hint. */
@@ -105,7 +106,7 @@ export interface AdvisorRuntimeHost {
 	 * A mapped `cyber_policy` denial takes the refusal cascade instead of the
 	 * host's credential rotation.
 	 */
-	isCyberRefusalMapped?(modelIdentity: string): boolean;
+	isClassifierRefusalMapped?(modelIdentity: string): boolean;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
 	onTurnAbandoned?(): void;
 	/** Surface a non-recovering advisor failure to the host UI without adding model-visible context. */
@@ -670,20 +671,7 @@ export class AdvisorRuntime {
 		options?: { waitThroughRecovery?: boolean },
 	): Promise<boolean> {
 		const waitThroughRecovery = options?.waitThroughRecovery === true;
-		if (
-			this.disposed ||
-			signal?.aborted ||
-			this.#backlog < threshold ||
-			this.#quotaExhausted ||
-			this.#halted ||
-			// A paused runtime cannot drain until the transition resumes; release
-			// every waiter, as `pauseForSessionTransition` does for existing ones.
-			this.#sessionTransitionPaused ||
-			// An advisor mid-failure/retry must NEVER gate the primary agent:
-			// its backlog cannot drain until the retry cycle resolves, and the
-			// primary would otherwise park for the full catch-up budget.
-			(this.#failing && !waitThroughRecovery)
-		)
+		if (!this.#parksCatchup(threshold, signal, waitThroughRecovery))
 			return Promise.resolve(this.#backlog < threshold);
 		const { promise, resolve } = Promise.withResolvers<boolean>();
 		const finish = (caughtUp: boolean): void => {
@@ -705,6 +693,28 @@ export class AdvisorRuntime {
 			abort();
 		}
 		return promise;
+	}
+
+	/** Whether {@link waitForCatchup} with these arguments would park its caller instead of returning at once. */
+	parksCatchup(threshold: number, signal?: AbortSignal): boolean {
+		return this.#parksCatchup(threshold, signal, false);
+	}
+
+	#parksCatchup(threshold: number, signal: AbortSignal | undefined, waitThroughRecovery: boolean): boolean {
+		return !(
+			this.disposed ||
+			signal?.aborted ||
+			this.#backlog < threshold ||
+			this.#quotaExhausted ||
+			this.#halted ||
+			// A paused runtime cannot drain until the transition resumes; release
+			// every waiter, as `pauseForSessionTransition` does for existing ones.
+			this.#sessionTransitionPaused ||
+			// An advisor mid-failure/retry must NEVER gate the primary agent:
+			// its backlog cannot drain until the retry cycle resolves, and the
+			// primary would otherwise park for the full catch-up budget.
+			(this.#failing && !waitThroughRecovery)
+		);
 	}
 
 	dispose(): void {
@@ -1130,7 +1140,7 @@ export class AdvisorRuntime {
 			md = formatSessionHistoryMarkdown(this.#obfuscatePrimaryContextMessages(obfuscator, delta), {
 				...ADVISOR_RENDER_OPTIONS,
 				includeThinking,
-				transformExpandedToolIO: advisorToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
+				transformExpandedToolIO: secretToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
 			});
 			md = obfuscator.obfuscate(md, this.#advisorRegexSecretValues);
 		}
@@ -1202,7 +1212,7 @@ export class AdvisorRuntime {
 					const newMsg: Record<string, unknown> = current as unknown as Record<string, unknown>;
 					const differingFields: string[] = [];
 					for (const key of new Set([...Object.keys(oldMsg), ...Object.keys(newMsg)])) {
-						if (JSON.stringify(oldMsg[key]) !== JSON.stringify(newMsg[key])) differingFields.push(key);
+						if (!Bun.deepEquals(oldMsg[key], newMsg[key])) differingFields.push(key);
 					}
 					logger.debug("advisor delivered prefix changed", {
 						index: i,
@@ -1714,12 +1724,16 @@ export class AdvisorRuntime {
 						AIError.is(rawErrorId, AIError.Flag.AccountPolicy) ||
 						(terminalFailureId !== undefined && AIError.is(terminalFailureId, AIError.Flag.AccountPolicy));
 					const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
-					const cyberRefusalByIdentity = terminalFailure !== undefined && AIError.isCyberRefusal(terminalFailure);
+					const classifierRefusalByIdentity =
+						terminalFailure !== undefined && AIError.isClassifierRefusal(terminalFailure);
 					const mappedCyberPolicy =
-						accountScoped && cyberRefusalByIdentity && this.host.isCyberRefusalMapped?.(refusalModel) === true;
-					const cyberRefusal =
+						accountScoped &&
+						classifierRefusalByIdentity &&
+						this.host.isClassifierRefusalMapped?.(refusalModel) === true;
+					const classifierRefusal =
 						mappedCyberPolicy ||
-						(!accountScoped && (cyberRefusalByIdentity || AIError.is(rawErrorId, AIError.Flag.ContentBlocked)));
+						(!accountScoped &&
+							(classifierRefusalByIdentity || AIError.is(rawErrorId, AIError.Flag.ContentBlocked)));
 					const contextOverflow =
 						(terminalFailureId !== undefined && AIError.is(terminalFailureId, AIError.Flag.ContextOverflow)) ||
 						AIError.is(rawErrorId, AIError.Flag.ContextOverflow);
@@ -1733,7 +1747,7 @@ export class AdvisorRuntime {
 						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
 					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
-					if (cyberRefusal) {
+					if (classifierRefusal) {
 						// Stripping only recovers when it changes what was sent: a batch
 						// without primary reasoning would be resent byte-for-byte and
 						// refused again, so it goes straight to the model fallback.
@@ -2012,7 +2026,7 @@ function getAdvisorTurnError(messages: readonly AgentMessage[]): Error | undefin
 	return new Error("Advisor turn ended without an assistant response");
 }
 
-type TextualContent = string | readonly (TextContent | ImageContent)[];
+type TextualContent = string | readonly UserContentBlock[];
 
 function obfuscateTextualContent(
 	obfuscator: SecretObfuscator,
@@ -2128,7 +2142,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { command: string };
 			const command = formatExecutionSourcePreview(
 				msg.command,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return command === msg.command ? message : ({ ...(message as object), command } as AgentMessage);
 		}
@@ -2136,7 +2150,7 @@ function obfuscateAdvisorMessage(
 			const msg = message as AgentMessage & { code: string };
 			const code = formatExecutionSourcePreview(
 				msg.code,
-				advisorToolIOTransform(obfuscator, sharedRegexSecretValues),
+				secretToolIOTransform(obfuscator, sharedRegexSecretValues),
 			);
 			return code === msg.code ? message : ({ ...(message as object), code } as AgentMessage);
 		}

@@ -1,3 +1,4 @@
+import { buildLiteralDetector, compileLiteralTest } from "@oh-my-pi/pi-utils/regex/literal-test";
 import { SECRET_ID_RE } from "./id";
 import { isReservedWireReferenceBase } from "../atoms/wire-reference";
 import {
@@ -173,14 +174,21 @@ function tokenBoundary(text: string, end: number, floor: number): number {
 	return floor;
 }
 
-/** Start of the longest proper prefix of `literal` that ends `text` (one still arriving), else `text.length`. */
-function arrivingStart(text: string, literal: string, ignoreCase: boolean): number {
-	const needle = ignoreCase ? literal.toLowerCase() : literal;
-	for (let at = Math.max(0, text.length - literal.length + 1); at < text.length; at++) {
-		const tail = ignoreCase ? text.slice(at).toLowerCase() : text.slice(at);
-		if (needle.startsWith(tail)) return at;
+/** Lower `cut` to the earliest still-arriving prefix of `literal`, never before the settled `from`. */
+function arrivingStart(text: string, literal: string, ignoreCase: boolean, from: number, cut: number): number {
+	const first = Math.max(0, text.length - literal.length + 1);
+	if (ignoreCase) {
+		const needle = literal.toLowerCase();
+		for (let at = first; at < cut; at++)
+			if (needle.startsWith(text.slice(at).toLowerCase())) return Math.max(at, from);
+	} else {
+		for (let at = first; at < cut; at++) {
+			let n = 0;
+			while (at + n < text.length && text.charCodeAt(at + n) === literal.charCodeAt(n)) n++;
+			if (at + n === text.length) return Math.max(at, from);
+		}
 	}
-	return text.length;
+	return cut;
 }
 
 /** Lowest start among matches one list has and the other lacks. */
@@ -248,6 +256,15 @@ interface TextScan {
 	sanitizedOutput: string | undefined;
 }
 
+/** History and short-lived tool/stream batches age their scans independently. */
+interface BatchScans {
+	entries: Map<string, TextScan>;
+	/** Start of the open batch of this kind; stamps {@link TextScan.readAt}. */
+	startedAt: number;
+	/** When this kind's idle scans were last swept. */
+	sweptAt: number;
+}
+
 interface RegexScanMemo {
 	text: string;
 	revision: number;
@@ -257,38 +274,6 @@ interface RegexScanMemo {
 	sharedSize: number;
 	ranges: Array<{ start: number; end: number }>;
 	scan: ReplaceRegexScan;
-}
-
-/**
- * One non-global regex matching any of `literals` anywhere: `test()` is true
- * exactly when some literal occurs, in a single scan instead of one
- * `includes` per literal. Undefined when there is nothing to detect.
- */
-function buildLiteralDetector(literals: readonly string[], flags?: string): RegExp | undefined {
-	if (literals.length === 0) return undefined;
-	return new RegExp(literalTrie(literals.map(literal => [...literal])), flags);
-}
-
-/**
- * Alternation of code-point sequences with shared prefixes factored out, so
- * the engine compares a common prefix (`SECRET_1`, `SECRET_2`, …) once per
- * position instead of once per literal. A sequence that ends where others
- * continue makes them redundant for an existence test, so they are dropped.
- */
-function literalTrie(words: readonly string[][]): string {
-	const branches = new Map<string, string[][]>();
-	for (const word of words) {
-		if (word.length === 0) return "";
-		const rest = branches.get(word[0]!);
-		if (rest === undefined) branches.set(word[0]!, [word.slice(1)]);
-		else rest.push(word.slice(1));
-	}
-	const alternatives: string[] = [];
-	for (const [head, rests] of branches) {
-		const tail = rests.length === 1 ? RegExp.escape(rests[0]!.join("")) : literalTrie(rests);
-		alternatives.push(RegExp.escape(head) + (tail === "" || rests.length === 1 ? tail : `(?:${tail})`));
-	}
-	return alternatives.join("|");
 }
 
 function isUnicode(regex: RegExp): boolean {
@@ -374,8 +359,9 @@ export class SecretObfuscator {
 	#sortedReplaceEntries: [string, string][] | undefined;
 	#sortedPlainEntries: [string, string][] | undefined;
 	#literalDetector: RegExp | undefined;
-	/** Literals, `$$` and case-sensitive probes in one regex; see {@link #mayNeedRedaction}. */
-	#cleanDetector: RegExp | undefined;
+	/** Only whitespace-bearing literals can cross a streamed token boundary. */
+	#streamLiterals: readonly string[] | undefined;
+	#cleanDetector: ((text: string) => boolean) | undefined;
 	/** Configured literals only (no `$$`); `null` when there are none. See {@link #isRedactionIdentity}. */
 	#configuredLiteralDetector: RegExp | null | undefined;
 	#literalCachePlainVersion = -1;
@@ -383,18 +369,18 @@ export class SecretObfuscator {
 
 	/** Probes of case-sensitive probed regex entries. */
 	readonly #rawProbes: readonly string[];
+	readonly #caselessProbes: readonly string[];
+	readonly #caselessMode: "i" | "iu";
+	readonly #unprobedRegexEntries: readonly CompiledRegexEntry[];
 	/** Matches any probe of a case-sensitive / case-insensitive probed regex entry; undefined when there are none. */
 	readonly #rawProbeDetector: RegExp | undefined;
 	readonly #caselessProbeDetector: RegExp | undefined;
 
-	/** Per-string results kept across batches; only read and written while a {@link batch} is open. */
-	readonly #scans = new Map<string, TextScan>();
-	/** Whether a {@link batch} is open. */
-	#inBatch = false;
-	/** Start of the open batch; stamps {@link TextScan.readAt}. */
-	#batchStartedAt = 0;
-	/** When idle scans were last swept. */
-	#sweptAt = 0;
+	/** Per-string results kept across batches, per batch kind; only read and written while a {@link batch} is open. */
+	readonly #historyScans: BatchScans = { entries: new Map(), startedAt: 0, sweptAt: 0 };
+	readonly #transientScans: BatchScans = { entries: new Map(), startedAt: 0, sweptAt: 0 };
+	/** Scans of the open {@link batch}; undefined outside one. */
+	#batchScans: BatchScans | undefined;
 	/** Shared-values {@link SecretValueSet.contentKey} → epoch, so equal sets from different batches share memoized outputs. */
 	readonly #epochByContent = new Map<string, number>();
 	/** Contents of each remembered shared-values epoch, for diffing against the set a result was computed with. */
@@ -484,14 +470,15 @@ export class SecretObfuscator {
 				const derived = declared === null ? requiredLiteral(regex) : undefined;
 				const scanProbes = derived === undefined ? declared : gateableProbes(regex, [derived]);
 				const spansWhitespace = regexMayMatchWhitespace(regex);
+				const probe = declared && probeDetector(regex, declared);
 				regexEntries.push({
 					regex,
 					mode,
 					replacement: entry.replacement,
 					friendlyName: entry.friendlyName,
-					probe: declared && probeDetector(regex, declared),
+					probe,
 					scanProbes,
-					scanProbe: scanProbes && probeDetector(regex, scanProbes),
+					scanProbe: scanProbes === declared ? probe : scanProbes && probeDetector(regex, scanProbes),
 					ignoreCase: regex.ignoreCase,
 					spansWhitespace,
 					streamProbe:
@@ -508,10 +495,10 @@ export class SecretObfuscator {
 		this.#rawProbeDetector = buildLiteralDetector(this.#rawProbes);
 		const caseless = regexEntries.filter(entry => entry.ignoreCase && entry.scanProbes !== null);
 		// `iu` folding matches a superset of what `i` does on ASCII probes, so one detector covers both kinds.
-		this.#caselessProbeDetector = buildLiteralDetector(
-			caseless.flatMap(entry => entry.scanProbes!),
-			caseless.some(entry => isUnicode(entry.regex)) ? "iu" : "i",
-		);
+		this.#caselessProbes = caseless.flatMap(entry => entry.scanProbes!);
+		this.#caselessMode = caseless.some(entry => isUnicode(entry.regex)) ? "iu" : "i";
+		this.#caselessProbeDetector = buildLiteralDetector(this.#caselessProbes, this.#caselessMode);
+		this.#unprobedRegexEntries = regexEntries.filter(entry => entry.scanProbe === null);
 		this.#hasConfiguredSecrets = regexEntries.length > 0;
 		this.#addPlainSecretEntries(entries, false);
 	}
@@ -745,6 +732,7 @@ export class SecretObfuscator {
 		this.#sortedPlainEntries = undefined;
 		this.#literalDetector = undefined;
 		this.#cleanDetector = undefined;
+		this.#streamLiterals = undefined;
 		this.#configuredLiteralDetector = undefined;
 		this.#literalCachePlainVersion = plainVersion;
 		this.#literalCacheReplaceVersion = replaceVersion;
@@ -784,15 +772,17 @@ export class SecretObfuscator {
 	}
 
 	/**
-	 * One pass ruling out, at once, every configured literal, `$$`, and every
-	 * case-sensitive regex probe. `false` means the text is literal-free and no
-	 * case-sensitive probed entry can match; only on a hit do the separate
-	 * detectors say which.
+	 * Rule out literals, placeholders and every probed regex together. Regexes
+	 * without a required literal still run on a miss.
 	 */
 	#mayNeedRedaction(text: string): boolean {
 		this.#syncLiteralCaches();
-		this.#cleanDetector ??= buildLiteralDetector(["$$", ...this.#configuredLiterals, ...this.#rawProbes])!;
-		return this.#cleanDetector.test(text);
+		this.#cleanDetector ??= compileLiteralTest(
+			["$$", ...this.#configuredLiterals, ...this.#rawProbes],
+			this.#caselessProbes,
+			this.#caselessMode,
+		);
+		return this.#cleanDetector(text);
 	}
 
 	/** Whether this pass will mint a keyed placeholder from a regex match. */
@@ -938,11 +928,12 @@ export class SecretObfuscator {
 		if (end === from) return from;
 		const spans: [number, number][] = [];
 		this.#syncLiteralCaches();
-		for (const literal of this.#configuredLiterals) {
+		this.#streamLiterals ??= this.#configuredLiterals.filter(literal => WHITESPACE_RE.test(literal));
+		for (const literal of this.#streamLiterals) {
 			for (let at = text.indexOf(literal, from); at !== -1; at = text.indexOf(literal, at + 1)) {
 				spans.push([at, at + literal.length]);
 			}
-			end = Math.min(end, arrivingStart(text, literal, false));
+			end = arrivingStart(text, literal, false, from, end);
 		}
 		const matches = this.#regexMatches(text, from);
 		for (const match of matches) {
@@ -951,7 +942,7 @@ export class SecretObfuscator {
 			if (match.end === text.length) end = Math.min(end, match.start);
 		}
 		for (const [index, entry] of this.#regexEntries.entries()) {
-			if (entry.spansWhitespace) end = Math.min(end, this.#spanHold(index, entry, text, from, matches));
+			if (entry.spansWhitespace) end = this.#spanHold(index, entry, text, from, end, matches);
 		}
 		for (;;) {
 			end = tokenBoundary(text, Math.max(end, from), from);
@@ -978,12 +969,13 @@ export class SecretObfuscator {
 		entry: CompiledRegexEntry,
 		text: string,
 		from: number,
+		cut: number,
 		matches: readonly RegexMatchSpan[],
 	): number {
 		const probe = entry.streamProbe;
-		if (probe === null) return text.length - STREAM_SPAN_WINDOW;
-		let hold = text.length;
-		for (const literal of entry.scanProbes!) hold = Math.min(hold, arrivingStart(text, literal, entry.ignoreCase));
+		if (probe === null) return Math.min(cut, text.length - STREAM_SPAN_WINDOW);
+		let hold = cut;
+		for (const literal of entry.scanProbes!) hold = arrivingStart(text, literal, entry.ignoreCase, from, hold);
 		probe.lastIndex = from;
 		for (let found = probe.exec(text); found !== null && found.index < hold; found = probe.exec(text)) {
 			const at = found.index;
@@ -996,7 +988,10 @@ export class SecretObfuscator {
 	/** Every non-empty regex-entry match in `text` starting at or after `from`, in entry order. */
 	#regexMatches(text: string, from = 0): RegexMatchSpan[] {
 		const matches: RegexMatchSpan[] = [];
-		for (const [entry, { regex }] of this.#regexEntries.entries()) {
+		for (const [entry, { regex, scanProbe }] of this.#regexEntries.entries()) {
+			// A lookbehind probe can precede `from`. Only gate fresh scans; resuming
+			// should neither miss its context nor repeatedly search the settled prefix.
+			if (from === 0 && scanProbe && !scanProbe.test(text)) continue;
 			regex.lastIndex = from;
 			for (;;) {
 				const match = regex.exec(text);
@@ -1020,10 +1015,11 @@ export class SecretObfuscator {
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string {
 		if (!this.obfuscates()) return text;
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
-		if (!this.#inBatch) return this.#obfuscateNow(text, sharedValues);
+		const batch = this.#batchScans;
+		if (!batch) return this.#obfuscateNow(text, sharedValues);
 		const epoch = this.#sharedEpoch(sharedValues);
 		const revision = this.#revision.value;
-		const memo = this.#scans.get(text);
+		const memo = batch.entries.get(text);
 		// The set may grow after this call; revalidation compares the contents the epoch names.
 		const sharedSnapshot = epoch === undefined ? undefined : this.#sharedSnapshot(epoch, sharedValues);
 		if (memo !== undefined && sharedSnapshot !== undefined && memo.output !== undefined) {
@@ -1031,14 +1027,14 @@ export class SecretObfuscator {
 				(memo.outputRevision === revision && memo.outputEpoch === epoch) ||
 				this.#outputStillValid(text, memo, sharedSnapshot, epoch!, revision)
 			) {
-				memo.readAt = this.#batchStartedAt;
+				memo.readAt = batch.startedAt;
 				return memo.output;
 			}
 		}
 		const result = this.#obfuscateNow(text, sharedValues);
 		// Recorded at the revision seen before the call: if it minted, the mint is a write after
 		// that revision, and its strings occur in this text or result, so the next call recomputes.
-		const scan = this.#scans.get(text);
+		const scan = batch.entries.get(text);
 		if (scan !== undefined && epoch !== undefined) {
 			scan.output = result;
 			scan.outputRevision = revision;
@@ -1257,23 +1253,27 @@ export class SecretObfuscator {
 	 * Run `run` as one outbound batch (collect, then redact, over one message
 	 * list) so each string is scanned once for both. Per-string scans and
 	 * outputs carry to later batches, so history re-sent every request is not
-	 * rescanned; strings no batch read for {@link SCAN_IDLE_MS} are dropped.
-	 * Nested calls join the outer batch.
+	 * rescanned; strings no batch of their own kind read for {@link SCAN_IDLE_MS}
+	 * are dropped. Time-based, because advisors, subagents and side requests run
+	 * their own batches in between; and per kind, so tool and stream batches
+	 * between provider requests cannot evict the history. Nested calls join the
+	 * outer batch (including a single settled assistant stream turn).
 	 */
-	batch<T>(run: () => T): T {
-		if (this.#inBatch) return run();
-		this.#inBatch = true;
+	batch<T>(run: () => T, kind: "history" | "transient" = "transient"): T {
+		if (this.#batchScans) return run();
+		const batch = kind === "history" ? this.#historyScans : this.#transientScans;
+		this.#batchScans = batch;
 		const now = Date.now();
-		this.#batchStartedAt = now;
+		batch.startedAt = now;
 		try {
 			return run();
 		} finally {
-			this.#inBatch = false;
-			if (now - this.#sweptAt >= SCAN_SWEEP_INTERVAL_MS) {
-				this.#sweptAt = now;
+			this.#batchScans = undefined;
+			if (now - batch.sweptAt >= SCAN_SWEEP_INTERVAL_MS) {
+				batch.sweptAt = now;
 				const oldest = now - SCAN_IDLE_MS;
-				for (const [text, scan] of this.#scans) {
-					if (scan.readAt < oldest) this.#scans.delete(text);
+				for (const [text, scan] of batch.entries) {
+					if (scan.readAt < oldest) batch.entries.delete(text);
 				}
 			}
 		}
@@ -1866,14 +1866,14 @@ export class SecretObfuscator {
 	// `"TOKABC123"` could never match against that same case-sensitive
 	// pattern). Any of these means the text is meant to be redacted, not
 	// stamped unredacted onto every use of this secret.
-	/** `rawProbeHit`, when the caller already knows no case-sensitive probe occurs, skips that detector. */
-	#collectRegexSecretValues(text: string, rawProbeHit?: boolean): Set<string> {
-		const values = new Set<string>();
-		// One combined scan per case mode rules out every probed entry at once;
-		// only when some probe occurs do entries check their own probes.
-		const rawHit = rawProbeHit ?? this.#rawProbeDetector?.test(text) ?? false;
-		const caselessHit = this.#caselessProbeDetector?.test(text) ?? false;
-		for (const entry of this.#regexEntries) {
+	/** On a combined detector miss, only regexes without a required literal can match. */
+	#collectRegexSecretValues(text: string, probesPossible = true): ReadonlySet<string> {
+		const entries = probesPossible ? this.#regexEntries : this.#unprobedRegexEntries;
+		if (!entries.length) return EMPTY_SECRET_VALUES;
+		let values: Set<string> | undefined;
+		const rawHit = probesPossible && this.#rawProbeDetector?.test(text);
+		const caselessHit = probesPossible && this.#caselessProbeDetector?.test(text);
+		for (const entry of entries) {
 			if (entry.scanProbe !== null && !((entry.ignoreCase ? caselessHit : rawHit) && entry.scanProbe.test(text))) {
 				continue;
 			}
@@ -1885,15 +1885,22 @@ export class SecretObfuscator {
 					advanceRegexAfterEmptyMatch(entry.regex, text);
 					continue;
 				}
-				values.add(match[0]);
+				(values ??= new Set()).add(match[0]);
 			}
 			entry.regex.lastIndex = 0;
 		}
-		return values;
+		return values ?? EMPTY_SECRET_VALUES;
 	}
 
 	collectRegexSecretValuesForObfuscation(text: string): ReadonlySet<string> {
 		return this.#collectStandalone(text).values;
+	}
+
+	/** Collect shared values and report whether this text could change at the current revision. */
+	collectTextForObfuscation(text: string, shared: SecretValueSet): boolean {
+		const { values, literalFree } = this.#collectStandalone(text);
+		for (const value of values) shared.add(value);
+		return values.size !== 0 || !literalFree;
 	}
 
 	/**
@@ -1902,9 +1909,10 @@ export class SecretObfuscator {
 	 */
 	#scanText(text: string): TextScan {
 		const literalVersion = this.#literalVersion;
-		const cached = this.#inBatch ? this.#scans.get(text) : undefined;
-		if (cached !== undefined) {
-			cached.readAt = this.#batchStartedAt;
+		const batch = this.#batchScans;
+		const cached = batch?.entries.get(text);
+		if (batch && cached !== undefined) {
+			cached.readAt = batch.startedAt;
 			if (cached.literalVersion !== literalVersion) {
 				cached.literalVersion = literalVersion;
 				cached.literalFree = this.#isLiteralFree(text);
@@ -1913,9 +1921,9 @@ export class SecretObfuscator {
 		}
 		// Clean text (the common case) is ruled out in one combined pass.
 		const mayNeedRedaction = this.#mayNeedRedaction(text);
-		const rawValues = this.#collectRegexSecretValues(text, mayNeedRedaction ? undefined : false);
+		const rawValues = this.#collectRegexSecretValues(text, mayNeedRedaction);
 		const scan: TextScan = {
-			readAt: this.#batchStartedAt,
+			readAt: batch?.startedAt ?? 0,
 			initialValues: rawValues.size === 0 ? NO_VALUES : [...rawValues],
 			literalVersion,
 			literalFree: !mayNeedRedaction || this.#isLiteralFree(text),
@@ -1930,7 +1938,7 @@ export class SecretObfuscator {
 			lowerOutput: undefined,
 			sanitizedOutput: undefined,
 		};
-		if (this.#inBatch) this.#scans.set(text, scan);
+		batch?.entries.set(text, scan);
 		return scan;
 	}
 
@@ -1944,9 +1952,10 @@ export class SecretObfuscator {
 		const scan = this.#scanText(text);
 		if (scan.initialValues.length === 0 && scan.literalFree)
 			return { values: EMPTY_SECRET_VALUES, literalFree: true };
-		const values = new Set(scan.initialValues);
 		const reusable =
-			this.#inBatch && this.#currentRegexSecretValues.size === 0 && this.#sharedRegexSecretValues.size === 0;
+			this.#batchScans !== undefined &&
+			this.#currentRegexSecretValues.size === 0 &&
+			this.#sharedRegexSecretValues.size === 0;
 		const revision = this.#revision.value;
 		if (
 			reusable &&
@@ -1955,6 +1964,7 @@ export class SecretObfuscator {
 		) {
 			return { values: new Set(scan.collectedValues), literalFree: scan.literalFree };
 		}
+		const values = new Set(scan.initialValues);
 		// Add regex values that only appear once replace-mode literals and regexes are applied.
 		this.#applyReplaceLiteralsCollectingRegexValues(text, values);
 		if (reusable && this.#revision.value === revision) {
@@ -1974,8 +1984,9 @@ export class SecretObfuscator {
 		for (const [secret, replacement] of this.#replaceEntries) {
 			({ text: result, origin } = this.#replaceOutsidePlaceholdersTracked(result, origin, secret, replacement, "I"));
 		}
-		for (const secretValue of this.#collectRegexSecretValues(result)) {
-			values.add(secretValue);
+		// Both callers seed `values` from the input scan. Only replacement output can add a new value.
+		if (result !== text) {
+			for (const secretValue of this.#collectRegexSecretValues(result)) values.add(secretValue);
 		}
 		for (const secretValue of this.#collectRegexSecretValuesAfterRegexReplacements(result, origin)) {
 			values.add(secretValue);

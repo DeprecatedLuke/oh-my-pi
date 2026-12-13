@@ -1,7 +1,14 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	ImageContent,
+	TextContent,
+	ToolResultMessage,
+	UserContentBlock,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type BashExecutionMessage,
@@ -236,7 +243,7 @@ export async function stageTranscriptWorkspace(
 		messageIndex: number,
 		roleLabel: string,
 		prefix: string,
-		content: string | readonly (TextContent | ImageContent)[],
+		content: string | readonly UserContentBlock[],
 	): { stringContent: boolean; blocks: StagedBlockRef[] } => {
 		if (typeof content === "string") {
 			const file = addFile(messageIndex, roleLabel, `${prefix}.md`, content);

@@ -110,7 +110,7 @@ import {
 } from "../thinking/levels";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
-import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";
+import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
 import {
 	type CustomMessage,
 	type CustomMessagePayload,
@@ -476,8 +476,7 @@ export interface AdvisorToolSlate {
 	createGrepTool?: (options: { context?: number; totalMatchLimit?: number }) => AgentTool | undefined;
 	/**
 	 * Build the `replace`-mode `edit` a Cursor `pi_edit` frame needs. The
-	 * advisor's own instance follows the configured `edit.mode` (`hashline` by
-	 * default), whose schema the frame's `old_string`/`new_string` args do not
+	 * advisor's own instance follows the configured `edit.mode`, whose schema the frame's `old_string`/`new_string` args do not
 	 * match, so without this every native advisor edit fails validation.
 	 */
 	createEditTool?: () => AgentTool | undefined;
@@ -691,6 +690,8 @@ export class SessionAdvisors {
 	 * completed work.
 	 */
 	#advisorTerminalBoundaryOpen = false;
+	/** Named advisors the primary is parked on at a turn boundary; undefined when it is not parked. */
+	#catchupAdvisors: readonly string[] | undefined;
 	/**
 	 * Notes routed while {@link #advisorTerminalBoundaryOpen} is set. Everything
 	 * raised during a terminal-boundary window — deferred flush plus reviews
@@ -808,16 +809,30 @@ export class SessionAdvisors {
 			// turn reviewer never parks the primary.
 			const globalSyncBacklog = cfgAdvisorSyncBacklog.get(this.#host.settings);
 			const waits: Promise<boolean>[] = [];
+			const waitedOn: string[] = [];
 			for (const scheduled of scheduledAdvisors) {
 				const syncBacklog = scheduled.syncBacklog ?? globalSyncBacklog;
 				if (syncBacklog === "off") continue;
 				const strict = syncBacklog === "strict";
 				const threshold = strict ? 1 : Number.parseInt(syncBacklog, 10);
+				if (!scheduled.runtime.parksCatchup(threshold, signal)) continue;
+				// The roster-less default advisor has no name of its own to show.
+				if (scheduled.slug) waitedOn.push(scheduled.name);
 				waits.push(scheduled.runtime.waitForCatchup(strict ? undefined : 30_000, threshold, signal));
 			}
+			if (waits.length === 0) return;
+			// The primary is parked on its reviewers: surfaces name that wait instead of the last work.
+			this.#catchupAdvisors = waitedOn;
+			await this.#host.emitSessionEvent({ type: "advisor_catchup_start", advisors: waitedOn });
 			await Promise.all(waits);
 		} finally {
 			this.#advisorTerminalBoundaryOpen = false;
+			if (this.#catchupAdvisors) {
+				this.#catchupAdvisors = undefined;
+				await this.#host
+					.emitSessionEvent({ type: "advisor_catchup_end" })
+					.catch(err => logger.debug("advisor catch-up end notification failed", { err: String(err) }));
+			}
 			// Window closed: deliver everything buffered during flush + catch-up
 			// wait as one merged message (one steer at most, else one card).
 			this.#flushAdvisorBoundaryNotes();
@@ -1036,6 +1051,11 @@ export class SessionAdvisors {
 	/** Latest aggregate recorder-close barrier. */
 	recorderClosed(): Promise<void> {
 		return this.#advisorRecorderClosed;
+	}
+
+	/** Named advisors the primary is parked on, between `advisor_catchup_start` and its end; else undefined. */
+	get catchupAdvisors(): readonly string[] | undefined {
+		return this.#catchupAdvisors;
 	}
 
 	/** Whether a user interrupt currently suppresses advisor-driven auto-resume. */
@@ -1504,7 +1524,7 @@ export class SessionAdvisors {
 			const advisorCanMutateFiles = advisorToolMap.has("write") || advisorToolMap.has("edit");
 			// `pi_edit` speaks `replace`'s `old_string`/`new_string` schema, which the
 			// advisor's ordinary `EditTool` (built at the session's configured
-			// `edit.mode`, `hashline` by default) does not accept. The bridge map
+			// `edit.mode`) may not accept. The bridge map
 			// swaps in a `replace` instance for the exec channel only — the
 			// advisor's own loop keeps the tool it was given — and only when
 			// `edit` was actually granted.
@@ -1653,6 +1673,14 @@ export class SessionAdvisors {
 				if (signal?.aborted) return;
 				advisorLoopGuard.recordTurn(messages, context);
 				if (!signal || !context?.willContinue || advisorReviewStopped) return;
+				// A long review reaches no new review, where the advisor's primary is otherwise restored
+				// once its cooldown ends, so check where a tool batch leads into a new turn, before the
+				// history is fitted below. Not when the next request continues this turn (after a
+				// `pause_turn` reply, a cut-off reply), and a review still recovering on the fallback
+				// finishes there, as the session skips an open retry.
+				if (!context.continuesTurn && !advisorRef.retryFallbackPendingSuccess) {
+					await this.#maybeRestoreAdvisorRetryFallbackPrimary(advisorRef, signal);
+				}
 				// Drain-time maintenance cannot bound one long review: its reads keep
 				// growing the context, so check again before every continuing call.
 				// One compaction attempt per review: afterwards only earlier reviews'
@@ -1787,9 +1815,9 @@ export class SessionAdvisors {
 						advisorRef.pendingCoveredTurn,
 					);
 				},
-				isCyberRefusalMapped: identity => {
+				isClassifierRefusalMapped: identity => {
 					const parsed = parseRetryFallbackSelector(identity, this.#host.modelRegistry);
-					return parsed ? this.#isCyberRefusalMapped(parsed) : false;
+					return parsed ? this.#isClassifierRefusalMapped(parsed) : false;
 				},
 				onTurnError: async (error, failedMessages, signal) => {
 					try {
@@ -2326,11 +2354,12 @@ export class SessionAdvisors {
 		}
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
-		const cyberRefusal = assistantFailure !== undefined && AIError.isCyberRefusal(assistantFailure);
+		const classifierRefusal = assistantFailure !== undefined && AIError.isClassifierRefusal(assistantFailure);
 		// A `cyber_policy` denial the map covers is a content refusal the map owns:
 		// no sibling account is spent on it, and the runtime's refusal cascade
 		// already applied its same-model retries before calling this hook.
-		const mappedCyberPolicy = accountPolicyDenial && cyberRefusal && this.#isCyberRefusalMapped(currentModel);
+		const mappedCyberPolicy =
+			accountPolicyDenial && classifierRefusal && this.#isClassifierRefusalMapped(currentModel);
 		if (accountPolicyDenial && !mappedCyberPolicy) {
 			const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
 				currentModel.provider,
@@ -2411,7 +2440,7 @@ export class SessionAdvisors {
 		// skip its cooldown and pin the switch. A refusing fallback gets the usual cooldown.
 		const primaryRefused =
 			assistantFailure !== undefined &&
-			AIError.isCyberRefusal(assistantFailure) &&
+			AIError.isClassifierRefusal(assistantFailure) &&
 			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
 		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
 
@@ -2420,7 +2449,7 @@ export class SessionAdvisors {
 		// already refused in this run are skipped; an exhausted map falls through to
 		// the chain walk below.
 		if (
-			cyberRefusal &&
+			classifierRefusal &&
 			(await this.#tryAdvisorCyberFallback(advisor, currentSelector, currentModel, primaryRefused, message, signal))
 		) {
 			return true;
@@ -2601,7 +2630,7 @@ export class SessionAdvisors {
 	}
 
 	/** Whether `retry.cyberFallbackModels` maps `model` to a replacement. */
-	#isCyberRefusalMapped(model: { provider: string; id: string }): boolean {
+	#isClassifierRefusalMapped(model: { provider: string; id: string }): boolean {
 		return matchRetryCyberFallbackModels(cfgRetryCyberFallbackModels.get(this.#host.settings), model) !== undefined;
 	}
 
@@ -3623,7 +3652,7 @@ export class SessionAdvisors {
 		if (this.#advisors.length === 0) return null;
 		const dump = (a: ActiveAdvisor): string =>
 			options?.compact
-				? formatSessionHistoryMarkdown(a.agent.state.messages)
+				? formatSessionHistoryMarkdown(a.agent.state.messages, { audience: "human" })
 				: formatSessionDumpText({
 						messages: a.agent.state.messages,
 						systemPrompt: a.agent.state.systemPrompt,
