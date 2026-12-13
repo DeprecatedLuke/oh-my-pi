@@ -352,4 +352,46 @@ describe("completion probe cost persistence", () => {
 			await original.close();
 		}
 	});
+
+	it("skips probing on antigravity-acp sessions that cannot share live prompt cache mid-turn", async () => {
+		const agyModel = modelRegistry
+			.getAll()
+			.find(
+				candidate => candidate.api === "antigravity-acp" && candidate.contextWindow && candidate.contextWindow > 0,
+			);
+		if (!agyModel) throw new Error("Expected a bundled antigravity-acp model");
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "Inspect diff", timestamp: 1 });
+		const agent = new Agent({
+			initialState: {
+				model: agyModel,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: sessionManager.buildSessionContext().messages,
+			},
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager,
+			modelRegistry,
+			settings: Settings.isolated({ "compaction.enabled": false }),
+		});
+		agent.state.isStreaming = true;
+		const controller = new AbortController();
+		const probeRequest = vi.spyOn(session, "runEphemeralTurn");
+		const onEstimate = vi.fn();
+		vi.useFakeTimers();
+		try {
+			await startProbe(session, controller.signal, onEstimate);
+			expect(probeRequest).not.toHaveBeenCalled();
+			expect(onEstimate).not.toHaveBeenCalled();
+		} finally {
+			controller.abort();
+			vi.useRealTimers();
+			vi.restoreAllMocks();
+			agent.state.isStreaming = false;
+			await session.dispose();
+			await sessionManager.close();
+		}
+	});
 });

@@ -148,6 +148,10 @@ export interface AgyHostOptions {
 	schedule?: AgyScheduler;
 	/** Per-prompt UTF-8 byte ceiling override for chunked replay tests. */
 	chunkBytes?: number;
+	/** Routing session id owned by this host; matched by {@link AgyHost.releaseSession}. */
+	sessionId?: string;
+	/** Called when {@link AgyHost.releaseSession} releases this host so callers can evict it. */
+	onRelease?: () => void;
 }
 
 interface AgyProcess extends AgyTransport {
@@ -176,8 +180,6 @@ interface Conversation {
 	agyModels?: string[];
 	effort?: string;
 	defaultEffort?: string;
-	/** Lowest advertised `thought_level` option, used for quiet history-seeding turns. */
-	lowestEffort?: string;
 	requestedEffort?: string;
 }
 
@@ -228,7 +230,8 @@ interface Turn {
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
 	readonly #geminiDir: string;
-	readonly #options: Required<Omit<AgyHostOptions, "chunkBytes">> & Pick<AgyHostOptions, "chunkBytes">;
+	readonly #options: Required<Omit<AgyHostOptions, "chunkBytes" | "sessionId" | "onRelease">> &
+		Pick<AgyHostOptions, "chunkBytes" | "sessionId" | "onRelease">;
 	readonly #ownedConversations = new Set<string>();
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
@@ -269,6 +272,8 @@ export class AgyHost implements ProviderSessionState {
 			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
 			schedule: options.schedule ?? scheduleTimer,
 			chunkBytes: options.chunkBytes,
+			sessionId: options.sessionId,
+			onRelease: options.onRelease,
 		};
 		if (
 			this.#options.holdLimitMs <= 0 ||
@@ -454,7 +459,6 @@ export class AgyHost implements ProviderSessionState {
 					loaded: true,
 					agyModels: modelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
-					lowestEffort: lowestThoughtLevel(created.configOptions),
 				};
 				this.#contextTokens = 0;
 				this.#unreportedUsage = undefined;
@@ -470,7 +474,7 @@ export class AgyHost implements ProviderSessionState {
 						[...lateToolResultPrompt(plan.toolResult, pending.name), ...plan.input.flatMap(inputBlocks)],
 						replayOptions,
 					);
-					await this.#deliverPrompts(chunks, model, options.reasoning, step);
+					await this.#deliverPrompts(chunks, model.id, step);
 				} else {
 					pending?.expiry.cancel();
 					const delivery =
@@ -479,7 +483,7 @@ export class AgyHost implements ProviderSessionState {
 					if (steer.length > 0) {
 						if (!pending && !this.#turn) {
 							const chunks = chunkInputBlocks(steer, replayOptions);
-							await this.#deliverPrompts(chunks, model, options.reasoning, step);
+							await this.#deliverPrompts(chunks, model.id, step);
 						} else {
 							const previous = this.#turn;
 							this.#prompt(model.id, steer);
@@ -509,7 +513,7 @@ export class AgyHost implements ProviderSessionState {
 				// The instructions ride on the session; a new or restored conversation continues from the transcript.
 				const chunks = replayChunks ?? replayPrompts(plan.replay, replayOptions);
 				if (chunks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
-				await this.#deliverPrompts(chunks, model, options.reasoning, step);
+				await this.#deliverPrompts(chunks, model.id, step);
 			}
 			step.delivered = true;
 			await step.done.promise;
@@ -529,6 +533,17 @@ export class AgyHost implements ProviderSessionState {
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
 		this.#unreportedUsage = undefined;
+	}
+
+	/** Release a finished one-shot side session: evict from provider state, stop ACP, and delete owned conversations. */
+	releaseSession(sessionId: string): Promise<void> | undefined {
+		if (!this.#options.sessionId || this.#options.sessionId !== sessionId) return undefined;
+		this.#options.onRelease?.();
+		return this.dispose().catch(error => {
+			logger.debug("Antigravity CLI side session cleanup failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		});
 	}
 
 	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
@@ -720,7 +735,6 @@ export class AgyHost implements ProviderSessionState {
 				loaded: true,
 				agyModels: modelValues(forked.configOptions),
 				defaultEffort: thoughtLevel(forked.configOptions),
-				lowestEffort: lowestThoughtLevel(forked.configOptions),
 			};
 			this.#contextTokens = 0;
 		} finally {
@@ -749,7 +763,6 @@ export class AgyHost implements ProviderSessionState {
 				loaded: true,
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
-				lowestEffort: lowestThoughtLevel(loaded.configOptions),
 			};
 			this.#contextTokens = 0;
 		} finally {
@@ -771,7 +784,6 @@ export class AgyHost implements ProviderSessionState {
 			conversation.agyModel = agyModel;
 			conversation.agyModels = modelValues(response.configOptions) ?? conversation.agyModels;
 			conversation.defaultEffort = thoughtLevel(response.configOptions) ?? conversation.defaultEffort;
-			conversation.lowestEffort = lowestThoughtLevel(response.configOptions) ?? conversation.lowestEffort;
 			conversation.effort = thoughtLevel(response.configOptions);
 		}
 		conversation.model = model.id;
@@ -789,34 +801,26 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/**
-	 * Send one or more prompt chunks. Leading chunks run quietly as acknowledgement turns at
-	 * the lowest thought level so large transcripts or user pastes never hit agy's per-prompt
-	 * truncation limit; the final chunk runs at the requested effort as the live turn.
+	 * Send one or more prompt chunks. Leading chunks run quietly as acknowledgement turns so
+	 * large transcripts or user pastes never hit agy's per-prompt truncation limit. Keep the
+	 * already-configured effort across every chunk: agy maps effort levels to distinct backend
+	 * model enums, so switching effort between seed and final chunks invalidates 100% of the
+	 * warmed prefix cache.
 	 */
-	async #deliverPrompts(
-		prompts: readonly ContentBlock[][],
-		model: Model,
-		effort: string | undefined,
-		step: ActiveStep,
-	): Promise<void> {
+	async #deliverPrompts(prompts: readonly ContentBlock[][], modelId: string, step: ActiveStep): Promise<void> {
 		if (prompts.length === 0) return;
 		if (prompts.length > 1) {
-			const seedEffort = this.#conversation?.lowestEffort;
-			if (seedEffort && seedEffort !== this.#conversation?.effort) {
-				await this.#setup(this.#configure(model, seedEffort));
-			}
 			step.seeding = true;
 			try {
 				for (let index = 0; index < prompts.length - 1; index++) {
-					await this.#runSeedTurn(prompts[index]!, step, model.id);
+					await this.#runSeedTurn(prompts[index]!, step, modelId);
 				}
 			} finally {
 				step.seeding = false;
 			}
-			await this.#setup(this.#configure(model, effort));
 			step.controller.signal.throwIfAborted();
 		}
-		this.#prompt(model.id, prompts[prompts.length - 1]!);
+		this.#prompt(modelId, prompts[prompts.length - 1]!);
 	}
 
 	/** Execute one quiet history-seeding turn without emitting output or recording a ledger step. */
@@ -1460,11 +1464,6 @@ function isWithin(child: string, parent: string): boolean {
 function thoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
 	const option = options?.find(candidate => candidate.id === "thought_level");
 	return option?.type === "select" ? option.currentValue : undefined;
-}
-
-function lowestThoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
-	const option = options?.find(candidate => candidate.id === "thought_level");
-	return option?.type === "select" ? option.options[0]?.value : undefined;
 }
 
 function modelValues(options: SessionConfigOption[] | null | undefined): string[] | undefined {

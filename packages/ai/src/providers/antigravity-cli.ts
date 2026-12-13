@@ -93,7 +93,15 @@ async function runStep(
 	const key = `antigravity-acp:${account}:${sessionId}`;
 	if (sessions) {
 		const existing = sessions.get(key);
-		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
+		const host =
+			existing instanceof AgyHost
+				? existing
+				: new AgyHost(directory, {
+						sessionId,
+						onRelease: () => {
+							if (sessions.get(key) === host) sessions.delete(key);
+						},
+					});
 		if (host !== existing) sessions.set(key, host);
 		// Account rotation or a helper stream must not leave the previous account's
 		// ACP process resident for this session; close() kills the process but keeps

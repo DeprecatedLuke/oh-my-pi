@@ -267,7 +267,7 @@ async function expectAsyncContextOverflow(promise: Promise<unknown>): Promise<Er
 }
 
 describe("AgyHost chunked replay and context overflow", () => {
-	it("seeds multi-chunk fresh replay at lowest thought_level, hides seed output, rejects seed tool calls, and emits only the final turn", async () => {
+	it("keeps the requested thought_level across multi-chunk fresh replay, hides seed output, rejects seed tool calls, and emits only the final turn", async () => {
 		const harness = new Harness();
 		const chunkBytes = 1_600;
 		let activeThoughtLevel = "medium";
@@ -359,11 +359,10 @@ describe("AgyHost chunked replay and context overflow", () => {
 		const writer = await harness.step(messages, host, [readTool], { reasoning: "high" });
 
 		expect(promptRecords.length).toBeGreaterThan(2);
-		for (const seed of promptRecords.slice(0, -1)) {
-			expect(seed.thoughtLevel).toBe("minimal");
+		for (const record of promptRecords) {
+			expect(record.thoughtLevel).toBe("high");
 		}
-		expect(promptRecords.at(-1)!.thoughtLevel).toBe("high");
-		expect(thoughtLevelChanges.slice(-2)).toEqual(["minimal", "high"]);
+		expect(thoughtLevelChanges).toEqual(["high"]);
 
 		expect(seedToolOutputs.length).toBe(promptRecords.length - 1);
 		for (const rejected of seedToolOutputs) {
@@ -1060,6 +1059,77 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 				totalTokens: 19_422 + 36_310,
 				reasoningTokens: 170,
 			});
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("AgyHost releaseSession", () => {
+	it("evicts, closes, and removes owned conversations only for the matching session id", async () => {
+		const harness = new Harness();
+		let released = 0;
+		const host = new AgyHost(harness.geminiDir, {
+			sessionId: "main:side:1",
+			onRelease: () => {
+				released++;
+			},
+			schedule: harness.schedule,
+			startTransport: options => {
+				const controller = new AbortController();
+				const connection = {
+					signal: controller.signal,
+					initialize: async () => ({}),
+					newSession: async () => {
+						const sessionId = crypto.randomUUID();
+						harness.sessions.push(sessionId);
+						return { sessionId, configOptions: [] };
+					},
+					loadSession: async () => ({ configOptions: [] }),
+					closeSession: async () => ({}),
+					setSessionConfigOption: async () => ({ configOptions: [] }),
+					prompt: async (params: { sessionId: string }) => {
+						const storePath = conversationStorePath(harness.geminiDir, params.sessionId);
+						fs.mkdirSync(path.dirname(storePath), { recursive: true });
+						fs.writeFileSync(storePath, "dummy");
+						harness.emitText(options, params.sessionId, "ok");
+						return { stopReason: "end_turn" };
+					},
+					cancel: async () => ({}),
+				} as unknown as AgyConnection;
+				const exited = Promise.withResolvers<number>();
+				const transport: AgyTransport & { closed: boolean } = {
+					connection,
+					exited: exited.promise,
+					closed: false,
+					close() {
+						this.closed = true;
+						exited.resolve(0);
+					},
+				};
+				harness.transports.push(transport as FakeTransport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			await harness.step([user("side question")], host);
+			const conversationId = harness.sessions[0]!;
+			const storePath = conversationStorePath(harness.geminiDir, conversationId);
+			expect(fs.existsSync(storePath)).toBe(true);
+			expect(harness.transports[0]!.closed).toBe(false);
+
+			const unmatched = host.releaseSession("main:side:other");
+			expect(unmatched).toBeUndefined();
+			expect(released).toBe(0);
+			expect(harness.transports[0]!.closed).toBe(false);
+			expect(fs.existsSync(storePath)).toBe(true);
+
+			const cleanup = host.releaseSession("main:side:1");
+			expect(released).toBe(1);
+			expect(harness.transports[0]!.closed).toBe(true);
+			await cleanup;
+			expect(fs.existsSync(storePath)).toBe(false);
 		} finally {
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
