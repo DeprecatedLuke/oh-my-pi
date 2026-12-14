@@ -19,6 +19,7 @@ import * as os from "node:os";
 import { getAppName, getInstallId, readSseJson } from "@oh-my-pi/pi-utils";
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import * as AIError from "../error";
+import { summarizeHtmlErrorBody } from "../error/html-body";
 import type {
 	Api,
 	AssistantMessageEvent,
@@ -36,6 +37,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { appendRetryAfterHint } from "../utils/retry-after";
 import { createInitialAssistantMessage } from "./assistant-stream";
 
 const PI_NATIVE_STREAM_IDLE_TIMEOUT_ERROR = "pi-native stream stalled while waiting for the next event";
@@ -63,30 +65,37 @@ function buildWireOptions(options: SimpleStreamOptions | undefined): Record<stri
 	return wire;
 }
 
+/**
+ * The gateway's `{ error: { type, message } }` body, or — for a failure of the gateway itself or of
+ * the proxy in front of it — `auth-gateway <status>: <body>`. The body is read once: an ingress's
+ * plain-text or HTML 503 page is not JSON. Retry-After rides along as the `retry-after-ms=` hint,
+ * since only the message reaches the session's retry policy.
+ */
 async function decodeGatewayError(response: Response): Promise<AIError.AuthGatewayError> {
 	const status = response.status;
+	const text = await response.text().catch(() => "");
 	let body: unknown;
 	try {
-		body = await response.json();
+		body = JSON.parse(text);
 	} catch {
-		body = await response.text().catch(() => "");
+		body = undefined;
 	}
-	if (typeof body === "object" && body !== null && "error" in body) {
-		const err = (body as { error: unknown }).error;
-		if (typeof err === "object" && err !== null) {
-			const message = (err as { message?: unknown }).message;
-			const type = (err as { type?: unknown }).type;
-			return new AIError.AuthGatewayError(
-				typeof message === "string" ? message : `auth-gateway ${status}`,
-				status,
-				response.headers,
-				typeof type === "string" ? type : undefined,
-			);
-		}
+	const err = typeof body === "object" && body !== null && "error" in body ? body.error : undefined;
+	if (typeof err === "object" && err !== null) {
+		const message = "message" in err && typeof err.message === "string" ? err.message : `auth-gateway ${status}`;
+		const type = "type" in err && typeof err.type === "string" ? err.type : undefined;
+		return new AIError.AuthGatewayError(
+			appendRetryAfterHint(message, response.headers),
+			status,
+			response.headers,
+			type,
+		);
 	}
-	const text = typeof body === "string" ? body : JSON.stringify(body);
+	const detail =
+		summarizeHtmlErrorBody(text, status, response.headers.get("content-type")) ??
+		(text.trim() || response.statusText);
 	return new AIError.AuthGatewayError(
-		`auth-gateway ${status}: ${text || response.statusText}`,
+		appendRetryAfterHint(`auth-gateway ${status}: ${detail}`, response.headers),
 		status,
 		response.headers,
 	);

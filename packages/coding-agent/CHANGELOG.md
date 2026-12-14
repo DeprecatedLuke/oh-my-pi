@@ -2,9 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `providers.antigravity-cli.sandbox` (default on) to run agy without bubblewrap; when bwrap is missing or cannot start, agy now runs unsandboxed with a logged warning instead of failing
+
 ### Changed
 
 - Antigravity CLI models now use the `replace` edit tool variant (agy's edit tool is exact-text replace); `edit.modelVariants` and `PI_EDIT_VARIANT` still override it
+
+### Fixed
+
+- `omp auth-gateway serve` now lists and routes Codex models released after the pinned Codex client version (e.g. `openai-codex/gpt-6.3-astra`): each catalog rebuild moves the gateway onto the latest Codex release before rediscovering, instead of keeping the version it booted with
+- An auth-gateway outage (`auth-gateway 503`, e.g. while the gateway restarts) no longer fails the turn after a few sub-second retries: it now backs off up to 30s, honours the gateway's `Retry-After`, and keeps retrying for up to 5 minutes regardless of `retry.maxRetries`
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

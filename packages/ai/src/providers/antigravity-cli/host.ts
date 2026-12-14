@@ -11,6 +11,7 @@ import { $which, isEnoent, isRecord, logger, prompt, stableStringifyJson } from 
 import {
 	type ContentBlock,
 	type ClientSideConnection,
+	type InitializeResponse,
 	type PromptResponse,
 	RequestError,
 	type SessionConfigOption,
@@ -95,6 +96,11 @@ export interface AgyStepOptions {
 	signal?: AbortSignal;
 	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
 	credentialVersion?: string;
+	/**
+	 * Run agy inside bwrap so its own tools cannot reach the workspace (Linux only; default on).
+	 * When bwrap is missing or cannot start here, agy runs unsandboxed with a logged warning.
+	 */
+	sandbox?: boolean;
 }
 
 /** ACP operations required by the host; injectable without module or environment mutation. */
@@ -116,12 +122,15 @@ export interface AgyTransport {
 	connection: AgyConnection;
 	exited: Promise<number>;
 	close(): void;
+	/** Tail of the process's stderr for error messages; absent on test transports. */
+	stderr?(): string;
 }
 
 /** Arguments for the production transport or an isolated test transport. */
 export interface AgyTransportOptions {
 	geminiDir: string;
 	cwd: string;
+	sandbox: boolean;
 	tools: readonly McpToolDefinition[];
 	signal: AbortSignal;
 	onCall: McpCallHandler;
@@ -377,7 +386,7 @@ export class AgyHost implements ProviderSessionState {
 					this.#detach(pending);
 					if (pending.drain) await this.#setup(pending.drain);
 				}
-				await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options.credentialVersion);
+				await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options);
 			}
 			let loadId: string | undefined;
 			let nativeForkId: string | undefined;
@@ -420,7 +429,7 @@ export class AgyHost implements ProviderSessionState {
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					this.#stopProcess();
-					await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options.credentialVersion);
+					await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			} else if (loadId) {
@@ -430,7 +439,7 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
-					await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options.credentialVersion);
+					await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
@@ -581,7 +590,7 @@ export class AgyHost implements ProviderSessionState {
 		toolsKey: string,
 		cwd: string,
 		step: ActiveStep,
-		credentialVersion: string | undefined,
+		options: AgyStepOptions,
 	): Promise<void> {
 		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
 		const ledger = this.#ledger;
@@ -594,6 +603,7 @@ export class AgyHost implements ProviderSessionState {
 		const starting = this.#options.startTransport({
 			geminiDir: this.#geminiDir,
 			cwd,
+			sandbox: options.sandbox ?? true,
 			tools: bridged.map(tool => tool.definition),
 			signal: step.controller.signal,
 			onCall: async (name, args, id) => {
@@ -626,14 +636,14 @@ export class AgyHost implements ProviderSessionState {
 			close: () => transport.close(),
 			token,
 			toolsKey,
-			credentialVersion,
+			credentialVersion: options.credentialVersion,
 			tools: new Map(bridged.map(tool => [tool.definition.name, tool])),
 			instructions,
 			workspaceTools: bridged.filter(tool => tool.target !== tool.definition.name).map(tool => tool.definition.name),
 			supportsFork: false,
 			cwd,
 			onClosed: () => {
-				if (this.#process === agy) this.#fail(new Error("Antigravity CLI ACP connection closed"));
+				if (this.#process === agy) this.#fail(withStderr("Antigravity CLI ACP connection closed", transport));
 			},
 		};
 		this.#process = agy;
@@ -641,7 +651,7 @@ export class AgyHost implements ProviderSessionState {
 		void transport.exited.then(
 			code => {
 				this.#exits.delete(transport.exited);
-				if (this.#process === agy) this.#fail(new Error(`Antigravity CLI exited with code ${code}`));
+				if (this.#process === agy) this.#fail(withStderr(`Antigravity CLI exited with code ${code}`, transport));
 			},
 			() => {
 				if (this.#process === agy) this.#fail(new Error("Antigravity CLI process exit failed"));
@@ -649,12 +659,18 @@ export class AgyHost implements ProviderSessionState {
 		);
 		agy.connection.signal.addEventListener("abort", agy.onClosed, { once: true });
 		if (agy.connection.signal.aborted) agy.onClosed();
-		const initialized = await this.#setup(
-			agy.connection.initialize({
-				protocolVersion: 1,
-				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-			}),
-		);
+		let initialized: InitializeResponse;
+		try {
+			initialized = await this.#setup(
+				agy.connection.initialize({
+					protocolVersion: 1,
+					clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+				}),
+			);
+		} catch (error) {
+			if (step.controller.signal.aborted || !(error instanceof Error)) throw error;
+			throw withStderr(error.message, transport);
+		}
 		const sessionCapabilities = initialized?.agentCapabilities?.sessionCapabilities;
 		agy.supportsFork =
 			typeof agy.connection.unstable_forkSession === "function" &&
@@ -1353,7 +1369,7 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	options.signal.throwIfAborted();
 	const nc = $which("nc");
 	if (!nc) throw new Error("Antigravity CLI needs nc (netcat) on PATH for its tool bridge");
-	const box = await sandbox(options.cwd, options.geminiDir, [binary, await fs.realpath(nc)]);
+	const box = options.sandbox ? await sandbox(options.cwd, options.geminiDir, [binary, await fs.realpath(nc)]) : [];
 	await removeLegacyAgents(options.geminiDir);
 	options.signal.throwIfAborted();
 	let agy: AgyAcpProcess | undefined;
@@ -1376,11 +1392,18 @@ async function startTransport(options: AgyTransportOptions): Promise<AgyTranspor
 	return {
 		connection: child.connection,
 		exited: child.exited,
+		stderr: () => child.stderr(),
 		close: () => {
 			bridge.close();
 			child.close();
 		},
 	};
+}
+
+/** `message` plus agy's stderr tail, so a crash or refused start says why. */
+function withStderr(message: string, transport: AgyTransport): Error {
+	const stderr = transport.stderr?.();
+	return new Error(stderr ? `${message}: ${stderr}` : message);
 }
 
 /** ACP `_meta` that appends `instructions` to agy's own system prompt. */
@@ -1412,24 +1435,21 @@ async function removeLegacyAgents(geminiDir: string): Promise<void> {
  *
  * An unprivileged bwrap refuses to start while it holds capabilities, as it does when omp itself
  * runs inside a user namespace (another sandbox or container); `setpriv` clears them first.
+ *
+ * Missing bwrap/setpriv, or a bwrap that cannot create its namespaces here (user namespaces
+ * disabled), returns no prefix with a warning instead of letting agy die at startup.
  */
 async function sandbox(cwd: string, geminiDir: string, files: readonly string[]): Promise<string[]> {
 	if (process.platform !== "linux") return [];
-	const bwrap = $which("bwrap");
-	if (!bwrap) throw new Error("Antigravity CLI needs bwrap (bubblewrap) on PATH to keep agy out of the workspace");
 	const workspace = path.resolve(cwd);
 	if (workspace === path.parse(workspace).root)
 		throw new Error("Antigravity CLI cannot use the filesystem root as its workspace");
-	const status = await Bun.file("/proc/self/status").text();
-	const capable = /^Cap(?:Inh|Amb|Eff):\s*0*[1-9a-f]/im.test(status);
-	const setpriv = capable ? $which("setpriv") : undefined;
-	if (capable && !setpriv)
-		throw new Error("Antigravity CLI needs setpriv on PATH to start bwrap from a process with capabilities");
+	const launcher = await sandboxLauncher();
+	if (!launcher) return [];
 	const home = os.homedir();
 	const masks = [home, "/tmp", ...(isWithin(workspace, home) || isWithin(workspace, "/tmp") ? [] : [workspace])];
 	return [
-		...(setpriv ? [setpriv, "--inh-caps=-all", "--ambient-caps=-all"] : []),
-		bwrap,
+		...launcher,
 		"--ro-bind",
 		"/",
 		"/",
@@ -1450,6 +1470,45 @@ async function sandbox(cwd: string, geminiDir: string, files: readonly string[])
 		workspace,
 		"--",
 	];
+}
+
+let launcherProbe: Promise<string[] | undefined> | undefined;
+
+/** `[setpriv…, bwrap]` when bwrap works in this process, else undefined; probed once per process. */
+function sandboxLauncher(): Promise<string[] | undefined> {
+	launcherProbe ??= probeSandboxLauncher();
+	return launcherProbe;
+}
+
+async function probeSandboxLauncher(): Promise<string[] | undefined> {
+	const bwrap = $which("bwrap");
+	if (!bwrap) {
+		logger.warn("Antigravity CLI sandbox disabled: bwrap (bubblewrap) is not on PATH; agy runs unsandboxed");
+		return undefined;
+	}
+	const status = await Bun.file("/proc/self/status").text();
+	const capable = /^Cap(?:Inh|Amb|Eff):\s*0*[1-9a-f]/im.test(status);
+	const setpriv = capable ? $which("setpriv") : undefined;
+	if (capable && !setpriv) {
+		logger.warn(
+			"Antigravity CLI sandbox disabled: setpriv is needed to start bwrap with capabilities; agy runs unsandboxed",
+		);
+		return undefined;
+	}
+	const launcher = [...(setpriv ? [setpriv, "--inh-caps=-all", "--ambient-caps=-all"] : []), bwrap];
+	const probe = Bun.spawn([...launcher, "--ro-bind", "/", "/", "--unshare-pid", "--", "true"], {
+		stdout: "ignore",
+		stderr: "pipe",
+	});
+	const [code, stderr] = await Promise.all([probe.exited, new Response(probe.stderr).text()]);
+	if (code !== 0) {
+		logger.warn("Antigravity CLI sandbox disabled: bwrap cannot start here; agy runs unsandboxed", {
+			exitCode: code,
+			stderr: stderr.trim(),
+		});
+		return undefined;
+	}
+	return launcher;
 }
 
 function isWithin(child: string, parent: string): boolean {

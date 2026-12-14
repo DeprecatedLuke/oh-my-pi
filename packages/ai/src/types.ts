@@ -725,6 +725,11 @@ export interface StreamOptions {
 	 */
 	storeResponses?: boolean;
 	/**
+	 * Antigravity CLI: run agy inside bwrap (Linux). Unset means on; when bwrap cannot run,
+	 * agy runs unsandboxed with a logged warning. Ignored by other providers.
+	 */
+	agySandbox?: boolean;
+	/**
 	 * Request the Daybreak Blue cyber access program on Codex when the account
 	 * is eligible (see `openai-codex/access-programs.ts`). `false` omits
 	 * `access_programs`. Unset falls back to the host's

@@ -305,6 +305,17 @@ describe("streamPiNative event flow", () => {
 		await expect(native(async () => new Response(body, { status })).result()).rejects.toThrow(message);
 	});
 
+	it("names an ingress 503 page as a gateway outage and carries its Retry-After", async () => {
+		const page = "<html><head><title>503 Service Temporarily Unavailable</title></head><body>nginx</body></html>";
+		const response = new Response(page, {
+			status: 503,
+			headers: { "content-type": "text/html", "retry-after": "7" },
+		});
+		const message = "auth-gateway 503: 503 Service Temporarily Unavailable retry-after-ms=7000";
+		await expect(native(async () => response).result()).rejects.toThrow(message);
+		expect(AIError.isAuthGatewayOutage(message)).toBe(true);
+	});
+
 	it("rejects when SSE headers arrive without a first event", async () => {
 		await expect(native(silent, watchdog).result()).rejects.toThrow(/first event/);
 	});

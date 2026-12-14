@@ -31,6 +31,7 @@ import {
 	cfgProvidersAnthropicSlowMode,
 	cfgProvidersCacheRetention,
 	cfgProvidersMaxInFlightRequests,
+	cfgProvidersAntigravityCliSandbox,
 	cfgProvidersMuseCodeStoreResponses,
 	cfgProvidersOpenaiCodexDaybreak,
 	cfgProvidersOpenaiLiveSteering,
@@ -211,6 +212,9 @@ export function createSettingsAwareStreamFn(
 				? { fallbacks: undefined, disableServerSideFallback: true }
 				: {}),
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),
+			...(model.api === "antigravity-acp"
+				? { agySandbox: streamOptions?.agySandbox ?? cfgProvidersAntigravityCliSandbox.get(settings) }
+				: {}),
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
 		};
 		return base(model, context, merged);

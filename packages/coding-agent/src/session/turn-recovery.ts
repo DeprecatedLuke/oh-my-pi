@@ -34,7 +34,14 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	minimumSupportedEffort,
 } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import {
+	formatDuration,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	prompt,
+	sleepLong,
+	sleepUntil,
+} from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
@@ -146,6 +153,13 @@ const EMPTY_STOP_MAX_RETRIES = 3;
 const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
+/**
+ * An auth-gateway outage (its pod restarting, an ingress with no upstream) fails every
+ * model alike and clears on its own: it is retried on a time window, not `retry.maxRetries`,
+ * with backoff growing to {@link GATEWAY_OUTAGE_MAX_BACKOFF_MS}.
+ */
+const GATEWAY_OUTAGE_WINDOW_MS = 5 * 60_000;
+const GATEWAY_OUTAGE_MAX_BACKOFF_MS = 30_000;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
@@ -492,6 +506,8 @@ export class TurnRecovery {
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
+	/** The current saga's auth-gateway outage: when it began and how many of its attempts it caused. */
+	#gatewayOutage: { startedAtMs: number; attempts: number } | undefined;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
 	 * bound below. Cleared in `resolveRetry()`, which every end of a saga goes through (an answer,
@@ -1114,6 +1130,7 @@ export class TurnRecovery {
 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
+		this.#gatewayOutage = undefined;
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
 		if (this.#retryResolve) {
@@ -3366,6 +3383,7 @@ export class TurnRecovery {
 		if (this.#retryAttempt === 0) {
 			this.#genericAbortStreak = 0;
 			this.#retryCancelRequested = false;
+			this.#gatewayOutage = undefined;
 			this.#retryContinuation++;
 		}
 		this.#retryAttempt++;
@@ -3393,12 +3411,22 @@ export class TurnRecovery {
 			: retrySettings.maxRetries;
 		const errorMessage = message.errorMessage || "Unknown error";
 		const id = this.#classifyRetryMessage(message);
+		// A gateway outage spends its own time window, not the attempt budget; once
+		// the gateway answers again, only the other errors count against the budget.
+		const gatewayOutage = AIError.isAuthGatewayOutage(errorMessage);
+		if (gatewayOutage) {
+			this.#gatewayOutage ??= { startedAtMs: Date.now(), attempts: 0 };
+			this.#gatewayOutage.attempts++;
+		}
+		const gatewayOutageElapsedMs = this.#gatewayOutage ? Date.now() - this.#gatewayOutage.startedAtMs : 0;
+		const budgetAttempt = this.#retryAttempt - (this.#gatewayOutage?.attempts ?? 0);
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
+		const gatewayOutageExhausted = gatewayOutage && gatewayOutageElapsedMs >= GATEWAY_OUTAGE_WINDOW_MS;
 		const retryBudgetExhausted =
 			transportRetriesExhausted ||
-			this.#retryAttempt > maxRetries ||
+			(gatewayOutage ? gatewayOutageExhausted : budgetAttempt > maxRetries) ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
@@ -3432,7 +3460,16 @@ export class TurnRecovery {
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
-			: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
+			: gatewayOutage
+				? Math.min(
+						calculateRetryBackoffDelayMs(
+							retrySettings.baseDelayMs,
+							this.#gatewayOutage?.attempts ?? 1,
+							GATEWAY_OUTAGE_MAX_BACKOFF_MS,
+						),
+						Math.max(0, GATEWAY_OUTAGE_WINDOW_MS - gatewayOutageElapsedMs),
+					)
+				: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, budgetAttempt);
 		// Transient rate/concurrency caps stay on the same credential, but must
 		// honor their reason-specific windows. The default exponential base
 		// (≈500ms, capped at 8s) otherwise re-hits the cap and burns the retry
@@ -3941,12 +3978,16 @@ export class TurnRecovery {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
 				// A transport-exhausted failure was never retried here; its own message already says what happened.
+				const outageTerminal = gatewayOutageExhausted
+					? `Auth gateway still unavailable after ${formatDuration(gatewayOutageElapsedMs)} (${attempt} ${attempt === 1 ? "retry" : "retries"}): ${terminalError}`
+					: undefined;
 				message.errorMessage =
-					transportRetriesExhausted && attempt === 0
+					outageTerminal ??
+					(transportRetriesExhausted && attempt === 0
 						? terminalError
-						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`;
+						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`);
 				await this.#closeRetrySaga(
-					{ success: false, attempt, finalError: withFitSkipped(terminalError) },
+					{ success: false, attempt, finalError: withFitSkipped(outageTerminal ?? terminalError) },
 					{ terminalTurn: message, retryErrors: { status: "superseded" } },
 				);
 				return false;
@@ -4037,7 +4078,7 @@ export class TurnRecovery {
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
 			attempt: this.#retryAttempt,
-			maxAttempts: maxRetries,
+			maxAttempts: gatewayOutage ? Math.max(maxRetries, this.#retryAttempt) : maxRetries,
 			delayMs,
 			errorMessage,
 			errorId: message.errorId,

@@ -81,7 +81,8 @@ async function refreshRecord(): Promise<void> {
 /**
  * Codex client version to present on the wire and to key the model cache:
  * `PI_AI_CODEX_CLIENT_VERSION` → latest npm release recorded on disk (when newer
- * than the pin) → {@link CODEX_CLIENT_VERSION}. Stable for the life of the process.
+ * than the pin) → {@link CODEX_CLIENT_VERSION}. Stable for the life of the
+ * process unless it calls {@link adoptLatestCodexClientVersion}.
  */
 export function getCodexClientVersion(): string {
 	const override = process.env.PI_AI_CODEX_CLIENT_VERSION;
@@ -98,6 +99,28 @@ export function getCodexClientVersion(): string {
 		refreshInFlight = refreshRecord();
 	}
 	return resolvedVersion;
+}
+
+/**
+ * For long-lived processes (the auth gateway): refresh a stale record now,
+ * waiting for the lookup, and move this process onto the recorded version when
+ * it is newer than the one in use. Without it a process that started before the
+ * record existed (a fresh container) keeps the pin forever, and the backend
+ * hides every SKU gated above it from `/models` and `/responses`. Resolves
+ * whether the version moved; the model-cache namespace follows it, so the caller
+ * must run Codex discovery again before serving the catalog.
+ */
+export async function adoptLatestCodexClientVersion(): Promise<boolean> {
+	const current = getCodexClientVersion();
+	if (process.env.PI_AI_CODEX_CLIENT_VERSION || isDynamicResolutionDisabled()) return false;
+	// Let the lookup the first read started land before deciding the record is stale.
+	await refreshInFlight;
+	const record = readRecord();
+	if (!record || Date.now() - record.checkedAt > REFRESH_INTERVAL_MS) await refreshRecord();
+	const latest = newerOf(readRecord()?.version);
+	if (compareVersions(latest, current) <= 0) return false;
+	resolvedVersion = latest;
+	return true;
 }
 
 /** Test-only: drop the memoized version and refresh latch so the next read re-resolves from disk. */

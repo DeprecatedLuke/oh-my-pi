@@ -111,6 +111,8 @@ const OPTION_TIERS = {
 	textVerbosity: "server",
 	// Writes request bodies to the gateway host's disk.
 	dumpRefusals: "server",
+	// Sandboxing protects the host that runs agy; a caller cannot turn it off.
+	agySandbox: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];
