@@ -11,6 +11,7 @@ import {
 	completeSimple,
 	type Message,
 	type Model,
+	type ProviderSessionState,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
@@ -449,26 +450,42 @@ async function generateTitleOnlineWithModels(
 
 			const response = await retryTransientCompletion(
 				async () => {
-					const message = await completeSimple(
-						model,
-						{
-							systemPrompt,
-							messages,
-						},
-						{
-							apiKey: registry.resolver(model, sessionId),
-							sessionId,
-							maxTokens,
-							disableReasoning: true,
-							// Greedy decode: titling is extraction, not generation. Backends that
-							// default temperature high (e.g. Ollama's 0.8) otherwise garble names
-							// from the message ("hashline" → "HasHroshi"). Providers whose models
-							// reject sampling params drop this via `supportsSamplingParams`.
-							temperature: 0,
-							metadata,
-							signal,
-						},
-					);
+					const isolatedAcp = model.api === "antigravity-acp";
+					const providerSessionState = isolatedAcp ? new Map<string, ProviderSessionState>() : undefined;
+					const sideSessionId = isolatedAcp ? `title:${crypto.randomUUID()}` : undefined;
+					let message: AssistantMessage;
+					try {
+						message = await completeSimple(
+							model,
+							{
+								systemPrompt,
+								messages,
+							},
+							{
+								apiKey: registry.resolver(model, sessionId),
+								sessionId: sideSessionId ?? sessionId,
+								...(providerSessionState ? { providerSessionState } : {}),
+								maxTokens,
+								disableReasoning: true,
+								// Greedy decode: titling is extraction, not generation. Backends that
+								// default temperature high (e.g. Ollama's 0.8) otherwise garble names
+								// from the message ("hashline" → "HasHroshi"). Providers whose models
+								// reject sampling params drop this via `supportsSamplingParams`.
+								temperature: 0,
+								metadata,
+								signal,
+							},
+						);
+					} finally {
+						if (providerSessionState && sideSessionId) {
+							await Promise.allSettled(
+								[...providerSessionState.values()].map(async state => {
+									if (state.releaseSession) await state.releaseSession(sideSessionId);
+									else state.close();
+								}),
+							);
+						}
+					}
 					// Every attempt that reached the provider was billed, failures included,
 					// so a transient retry must not discard the attempt it replaced.
 					reportTitleAttempt(onUsage, message, userMessage, modelContext);

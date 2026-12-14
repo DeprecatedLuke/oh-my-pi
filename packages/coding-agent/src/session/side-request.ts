@@ -9,6 +9,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type AssistantMessage,
 	type Model,
+	type ProviderSessionState,
 	providerHasInFlightLimit,
 	type SimpleStreamOptions,
 	type Tool,
@@ -138,12 +139,30 @@ export async function completeSideRequest(
 			toolChoice: request.toolChoice,
 			temperature: request.temperature,
 		};
-		const response = await instrumentedCompleteSimple(
-			model,
-			context,
-			options.prepareStreamOptions?.(streamOptions, model.provider) ?? streamOptions,
-			{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
-		);
+		const preparedOptions = options.prepareStreamOptions?.(streamOptions, model.provider) ?? streamOptions;
+		const isolatedAcp = model.api === "antigravity-acp";
+		const providerSessionState = isolatedAcp ? new Map<string, ProviderSessionState>() : undefined;
+		const sideSessionId = isolatedAcp ? `side:${request.oneshotKind}:${crypto.randomUUID()}` : undefined;
+		let response: AssistantMessage;
+		try {
+			response = await instrumentedCompleteSimple(
+				model,
+				context,
+				providerSessionState && sideSessionId
+					? { ...preparedOptions, sessionId: sideSessionId, providerSessionState }
+					: preparedOptions,
+				{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
+			);
+		} finally {
+			if (providerSessionState && sideSessionId) {
+				await Promise.allSettled(
+					[...providerSessionState.values()].map(async state => {
+						if (state.releaseSession) await state.releaseSession(sideSessionId);
+						else state.close();
+					}),
+				);
+			}
+		}
 		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response, request.prompt);
 		if (response.stopReason === "aborted" || signal.aborted) {

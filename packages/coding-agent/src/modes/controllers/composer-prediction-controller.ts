@@ -176,7 +176,16 @@ export class ComposerPredictionController {
 		// prediction), and a compaction would rewrite the history the prediction reads: skip the
 		// billed request either way.
 		const model = session.model;
-		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		// Stateful ACP side turns fork with a new sessionID and cannot share the live prompt cache,
+		// so predicting would cold-replay the full transcript.
+		if (
+			!model ||
+			model.api === "antigravity-acp" ||
+			session.isStreaming ||
+			session.isCompacting ||
+			this.#ctx.composer.text()
+		)
+			return;
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {

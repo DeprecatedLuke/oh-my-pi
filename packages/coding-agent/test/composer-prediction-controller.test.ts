@@ -860,4 +860,11 @@ describe("ComposerPredictionController metrics", () => {
 		);
 		await metrics.shutdown();
 	});
+
+	it("skips speculative prediction on antigravity-acp models", () => {
+		const acpModel = { ...MODEL, api: "antigravity-acp", provider: "antigravity-cli" } as Model;
+		const { controller, turns } = harness({ model: acpModel });
+		controller.request();
+		expect(turns).toHaveLength(0);
+	});
 });

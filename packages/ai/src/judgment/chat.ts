@@ -7,7 +7,7 @@ import * as AIError from "../error";
 import { retryTransientCompletion } from "../oneshot-retry";
 import { sendsImageInputOnWire } from "../providers/vision-guard";
 import { completeSimple } from "../stream";
-import type { Api, AssistantMessage, Model, SimpleStreamOptions, Tool } from "../types";
+import type { Api, AssistantMessage, Model, ProviderSessionState, SimpleStreamOptions, Tool } from "../types";
 import type { TextBackend, TextCompletion, TextPrompt } from "./text";
 import type { JudgeOptions } from "./types";
 
@@ -55,33 +55,49 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 				);
 			}
 			const response = await retryTransientCompletion(
-				() =>
-					completeSimple(
-						model,
-						{
-							systemPrompt: [prompt.system],
-							messages: [
-								{
-									role: "user",
-									content: prompt.images?.length
-										? [{ type: "text" as const, text: prompt.user }, ...prompt.images]
-										: prompt.user,
-									timestamp: Date.now(),
-								},
-							],
-							tools: prompt.retry ? [SUBMIT_JUDGMENT] : undefined,
-						},
-						{
-							apiKey: options.apiKey,
-							sessionId: options.sessionId,
-							metadata: options.metadata,
-							maxTokens: JUDGMENT_CHAT_MAX_TOKENS,
-							temperature: 0,
-							disableReasoning: true,
-							toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
-							signal: judge.signal,
-						},
-					),
+				async () => {
+					const isolatedAgy = model.api === "antigravity-acp";
+					const sideSessionId = isolatedAgy ? `judge:${crypto.randomUUID()}` : undefined;
+					const providerSessionState = isolatedAgy ? new Map<string, ProviderSessionState>() : undefined;
+					try {
+						return await completeSimple(
+							model,
+							{
+								systemPrompt: [prompt.system],
+								messages: [
+									{
+										role: "user",
+										content: prompt.images?.length
+											? [{ type: "text" as const, text: prompt.user }, ...prompt.images]
+											: prompt.user,
+										timestamp: Date.now(),
+									},
+								],
+								tools: prompt.retry ? [SUBMIT_JUDGMENT] : undefined,
+							},
+							{
+								apiKey: options.apiKey,
+								sessionId: sideSessionId ?? options.sessionId,
+								...(providerSessionState ? { providerSessionState } : {}),
+								metadata: options.metadata,
+								maxTokens: JUDGMENT_CHAT_MAX_TOKENS,
+								temperature: 0,
+								disableReasoning: true,
+								toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
+								signal: judge.signal,
+							},
+						);
+					} finally {
+						if (providerSessionState && sideSessionId) {
+							await Promise.allSettled(
+								[...providerSessionState.values()].map(async state => {
+									if (state.releaseSession) await state.releaseSession(sideSessionId);
+									else state.close();
+								}),
+							);
+						}
+					}
+				},
 				{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: options.onAttempt },
 			);
 			if (response.stopReason === "aborted" || judge.signal?.aborted) {
