@@ -194,6 +194,9 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 	const probe = async (): Promise<void> => {
 		const session = options.session();
 		if (!session?.isStreaming || signal.aborted) return;
+		// Stateful ACP conversations hold an unresolved tool call while streaming and cannot
+		// share their live prompt cache with a side turn; probing would cold-replay the full transcript.
+		if (session.model?.api === "antigravity-acp") return;
 		try {
 			const usageOwner = {
 				sessionId: session.sessionManager.getSessionId(),
