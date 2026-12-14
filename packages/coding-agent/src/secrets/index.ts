@@ -167,6 +167,8 @@ export {
 	obfuscateProviderContext,
 	obfuscateToolResult,
 	obfuscateToolArguments,
+	redactToolResult,
+	type ToolDetailsRedaction,
 } from "./message-transform";
 export { type NamedSecretEntry, type SecretEntry, SecretObfuscator, type SecretPlaceholderInfo } from "./obfuscator";
 export * from "./patterns";
