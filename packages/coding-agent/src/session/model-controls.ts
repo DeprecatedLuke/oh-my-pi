@@ -738,6 +738,11 @@ export class ModelControls {
 			// (and the `providers.autoThinkingMaxEffort` ceiling) and jump straight
 			// to the highest supported level for this model.
 			resolved = clampAutoThinkingEffort(model, Effort.Max);
+		} else if (model.api === "antigravity-acp" && this.#autoResolvedLevel !== undefined) {
+			// Changing thought_level mid-conversation on antigravity-acp switches backend
+			// model enums and invalidates Gemini's implicit prefix cache; keep the
+			// already-resolved level for the rest of the conversation.
+			return;
 		} else {
 			const controller = new AbortController();
 			const timer = setTimeout(() => controller.abort(), ModelControls.#AUTO_THINKING_TIMEOUT_MS);
@@ -752,7 +757,7 @@ export class ModelControls {
 						settings: this.#host.settings,
 						registry: this.#host.modelRegistry,
 						model,
-						sessionId: this.#host.sessionId(),
+						sessionId: `${this.#host.sessionId()}:auto-thinking`,
 						signal: controller.signal,
 						metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
 						onUsage: usage => {

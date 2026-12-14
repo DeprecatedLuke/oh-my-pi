@@ -343,10 +343,14 @@ export class AgyHost implements ProviderSessionState {
 				instructions: Bun.hash(instructions).toString(36),
 			});
 			const agy = this.#process;
-			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
-			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			const ledger = this.#ledger;
 			let plan = planTurn(context.messages, ledger);
+			// Mid-turn tool/instruction changes must not tear down a parked tool call and
+			// force a cold replay; defer the toolsKey restart until the next turn boundary.
+			const deferToolsRestart =
+				plan.kind === "resume" && this.#pending?.state === "parked" && agy !== undefined && agy.cwd === cwd;
+			const processMoves = !agy || (!deferToolsRestart && agy.toolsKey !== toolsKey) || agy.cwd !== cwd;
+			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			const parkedTurnMoves =
 				this.#pending?.state !== "detached" &&
 				this.#pending !== undefined &&
