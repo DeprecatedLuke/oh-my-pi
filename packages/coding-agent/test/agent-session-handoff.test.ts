@@ -19,6 +19,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionHandoff } from "@oh-my-pi/pi-coding-agent/session/compaction/handoff";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../src/session/compaction/labels";
 import {
 	cfgCompactionEnabled,
@@ -865,6 +866,113 @@ describe("AgentSession handoff", () => {
 			);
 			expect(hasCompaction()).toBe(false);
 			expect(session.isBackgroundCompacting).toBe(false);
+		});
+	});
+
+	describe("antigravity-acp live session reuse", () => {
+		let acpModel: Model;
+		let altAcpModel: Model;
+		let capturedSessionIds: Array<string | undefined>;
+		let releasedSessionIds: string[];
+
+		const okSideStreamFn: StreamFn = (requestModel, _context, options) => {
+			capturedSessionIds.push(options?.sessionId);
+			const stream = new AssistantMessageEventStream();
+			const message = assistantMessage(requestModel, [{ type: "text", text: HANDOFF_TEXT }]);
+			queueMicrotask(() => stream.push({ type: "done", reason: "stop", message }));
+			return stream;
+		};
+
+		const failingSideStreamFn: StreamFn = (requestModel, _context, options) => {
+			capturedSessionIds.push(options?.sessionId);
+			const stream = new AssistantMessageEventStream();
+			const error = assistantMessage(requestModel, [], { stopReason: "error", errorMessage: "boom" });
+			queueMicrotask(() => stream.push({ type: "error", reason: "error", error }));
+			return stream;
+		};
+
+		beforeEach(async () => {
+			acpModel = { ...model, id: "acp-live", api: "antigravity-acp", provider: "antigravity-cli" } as Model;
+			altAcpModel = { ...acpModel, id: "acp-other" };
+			authStorage.keys.setRuntime("antigravity-cli", "test-key");
+			capturedSessionIds = [];
+			releasedSessionIds = [];
+			await rebuild({
+				agent: { initialState: { model: acpModel, systemPrompt: ["Test"], tools: [], messages: [] } },
+				settings: {
+					"compaction.methodOrder": ["handoff"],
+					"compaction.idleMethodOrder": ["handoff"],
+				},
+				config: { sideStreamFn: okSideStreamFn },
+			});
+			vi.spyOn(session, "releaseSideSession").mockImplementation(sessionId => {
+				releasedSessionIds.push(sessionId);
+			});
+		});
+
+		it("reuses the live sessionId without releasing it for non-speculative handoff on the active model", async () => {
+			await session.compact(undefined, { mode: "handoff" });
+
+			expect(capturedSessionIds).toEqual([session.sessionId]);
+			expect(releasedSessionIds).toEqual([]);
+		});
+
+		it("does not release the live sessionId when a live-reused antigravity-acp handoff fails", async () => {
+			await rebuild({
+				agent: { initialState: { model: acpModel, systemPrompt: ["Test"], tools: [], messages: [] } },
+				settings: { "compaction.methodOrder": ["handoff"] },
+				config: { sideStreamFn: failingSideStreamFn },
+			});
+			vi.spyOn(session, "releaseSideSession").mockImplementation(sessionId => {
+				releasedSessionIds.push(sessionId);
+			});
+
+			await expect(session.compact(undefined, { mode: "handoff" })).rejects.toThrow("boom");
+			expect(capturedSessionIds).toEqual([session.sessionId]);
+			expect(releasedSessionIds).toEqual([]);
+		});
+
+		it("keeps explicit-snapshot, speculative, and different-model antigravity-acp handoffs isolated on :side: and releases them", async () => {
+			const handoff = new SessionHandoff({
+				agent: session.agent,
+				sessionManager,
+				settings: session.settings,
+				modelRegistry,
+				sideStreamFn: okSideStreamFn,
+				obfuscator: () => undefined,
+				thinkingLevel: () => undefined,
+				sessionId: () => session.sessionId,
+				obfuscateTextForProvider: text => text,
+				convertMessagesToLlm: async messages => compactionModule.defaultConvertToLlm(messages),
+				sideRequestOptions: (m, sid, req) => session.sideRequestOptions(m, sid, req),
+				prepareConversationRequest: (m, ctx, opts) => session.prepareConversationRequest(m, ctx, opts),
+				releaseSideSession: sid => session.releaseSideSession(sid),
+			});
+
+			const controller = new AbortController();
+			// Explicit snapshot (background handoff)
+			await handoff.generateDocument(undefined, {
+				model: acpModel,
+				signal: controller.signal,
+				messages: [userMessage("snapshot")],
+			});
+			// Speculative flag
+			await handoff.generateDocument(undefined, {
+				model: acpModel,
+				signal: controller.signal,
+				speculative: true,
+			});
+			// Different model than active
+			await handoff.generateDocument(undefined, {
+				model: altAcpModel,
+				signal: controller.signal,
+			});
+
+			expect(capturedSessionIds).toHaveLength(3);
+			for (const sid of capturedSessionIds) {
+				expect(sid).toMatch(new RegExp(`^${session.sessionId}:side:`));
+			}
+			expect(releasedSessionIds).toEqual(capturedSessionIds as string[]);
 		});
 	});
 });

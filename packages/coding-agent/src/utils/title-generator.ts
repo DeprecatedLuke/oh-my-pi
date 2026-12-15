@@ -11,9 +11,9 @@ import {
 	completeSimple,
 	type Message,
 	type Model,
-	type ProviderSessionState,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
+import { withIsolatedAntigravitySession } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -450,12 +450,8 @@ async function generateTitleOnlineWithModels(
 
 			const response = await retryTransientCompletion(
 				async () => {
-					const isolatedAcp = model.api === "antigravity-acp";
-					const providerSessionState = isolatedAcp ? new Map<string, ProviderSessionState>() : undefined;
-					const sideSessionId = isolatedAcp ? `title:${crypto.randomUUID()}` : undefined;
-					let message: AssistantMessage;
-					try {
-						message = await completeSimple(
+					const message = await withIsolatedAntigravitySession(model, "title", { sessionId }, sessionOverrides =>
+						completeSimple(
 							model,
 							{
 								systemPrompt,
@@ -463,8 +459,7 @@ async function generateTitleOnlineWithModels(
 							},
 							{
 								apiKey: registry.resolver(model, sessionId),
-								sessionId: sideSessionId ?? sessionId,
-								...(providerSessionState ? { providerSessionState } : {}),
+								...sessionOverrides,
 								maxTokens,
 								disableReasoning: true,
 								// Greedy decode: titling is extraction, not generation. Backends that
@@ -475,17 +470,8 @@ async function generateTitleOnlineWithModels(
 								metadata,
 								signal,
 							},
-						);
-					} finally {
-						if (providerSessionState && sideSessionId) {
-							await Promise.allSettled(
-								[...providerSessionState.values()].map(async state => {
-									if (state.releaseSession) await state.releaseSession(sideSessionId);
-									else state.close();
-								}),
-							);
-						}
-					}
+						),
+					);
 					// Every attempt that reached the provider was billed, failures included,
 					// so a transient retry must not discard the attempt it replaced.
 					reportTitleAttempt(onUsage, message, userMessage, modelContext);

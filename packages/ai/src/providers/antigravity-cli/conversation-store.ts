@@ -68,7 +68,7 @@ export function inspectConversationCheckpoint(
 	if (!DIGEST.test(digest) || !fingerprint) {
 		throw new Error("Antigravity CLI checkpoint was not recorded for this transcript");
 	}
-	const source = new Database(store, { readonly: true, create: false });
+	const source = openSqliteReader(store);
 	try {
 		return source.transaction(() => {
 			assertIdentity(source, sourceId);
@@ -124,7 +124,7 @@ export function forkConversation(
 			source.close();
 		}
 		let forkFingerprint: string;
-		const fork = new Database(target, { create: false });
+		const fork = new Database(target, { readwrite: true, create: false });
 		try {
 			forkFingerprint = fork.transaction(() => {
 				const meta = assertIdentity(fork, sourceId);
