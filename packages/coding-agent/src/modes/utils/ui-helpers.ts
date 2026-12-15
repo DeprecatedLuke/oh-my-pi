@@ -87,7 +87,7 @@ import {
 import { stripDraftPrefix } from "../view-model/prompt/queue-input";
 import { ExecRun } from "../../ui/transcript/exec-run";
 import { continuesConversation } from "./conversation-position";
-import { displaceableBy } from "./displaceable";
+import { closeOpenWait, displaceableBy, joinNotify, settleOpenWait } from "./displaceable";
 import { UpdateNotice } from "../interactive/update-notice";
 
 /** What a history replay draws into and reads: the live mode, or a replica with a transcript of its own. */
@@ -217,6 +217,13 @@ export async function materializeImageChipLinks(
 			return (await materializeImageReferenceLinks([image], putBlob))?.[0];
 		}),
 	);
+}
+
+const kActiveModelNotice = Symbol("omp.activeModelNotice");
+
+/** Focus preserves each session's last announcement; /new can reuse the handle with a different id. */
+interface NoticeSession extends AgentViewSession {
+	[kActiveModelNotice]?: { sessionId: string; provider: string; id: string };
 }
 
 /** What a replay of a session draws from: a parked view of it still shows the same while this is unchanged. */
@@ -359,8 +366,6 @@ export class UiHelpers {
 	#lastStatus: TranscriptBlock | undefined;
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
-	/** Session and model the last active-model notice named; cleared while no declaring provider serves. */
-	#activeModelNoticeKey: string | undefined;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -639,20 +644,21 @@ export class UiHelpers {
 			pendingUsage = undefined;
 			pendingReadUsageCallIds = undefined;
 		};
-		// Rebuild-time mirror of the event controller's displaceable-poll
-		// bookkeeping: a `wait` that found every watched job still running is
-		// superseded by the next `wait` call, so a rebuilt transcript collapses a
-		// repeated-poll run to its final snapshot instead of replaying the spam.
+		// Rebuild-time mirror of the event controller's open-wait bookkeeping
+		// (`displaceable.ts`): a `wait` that found every watched job still running
+		// is superseded by the next `wait` call, and one the job output woke takes
+		// that output in and hands it to the next `wait`, so a rebuilt transcript
+		// collapses repeated polls and runs of waits to their final card instead of
+		// replaying the spam.
 		let waitingPoll: PendingTool | null = null;
 		const resolveWaitingPoll = (nextToolName?: string) => {
 			const previous = waitingPoll;
-			if (!previous) return;
+			if (!previous) return undefined;
 			waitingPoll = null;
-			if (nextToolName === "wait" && displaceableBy(previous) === "wait" && !transcript.retired(previous.block)) {
-				transcript.remove(previous.block);
-			}
-			// Sealing finalizes the block and stops the waiting-poll spinner.
-			previous.seal();
+			return settleOpenWait(previous, nextToolName, transcript);
+		};
+		const closeWaitingPoll = () => {
+			if (waitingPoll && closeOpenWait(waitingPoll)) waitingPoll = null;
 		};
 		let todoSnapshot: PendingTool | null = resume?.todo ?? null;
 		const resolveTodoSnapshot = (nextToolName?: string) => {
@@ -747,7 +753,10 @@ export class UiHelpers {
 				assistant.servedModelMismatch.set(ctx.servedModelTracker.check(message));
 				// Rebuild reconstructs immutable history; seal (not finalize) because
 				// a pending entry otherwise keeps the group active indefinitely.
-				if (assistantHasVisibleContent(message)) sealReadGroup();
+				if (assistantHasVisibleContent(message)) {
+					sealReadGroup();
+					closeWaitingPoll();
+				}
 				const errorPresentation = resolveAssistantErrorPresentation(message, ctx.viewSession.retryAttempt);
 				const errorMessage = errorPresentation.kind === "full" ? errorPresentation.text : null;
 				// The turn's footer goes under the last answer drawn, as live.
@@ -773,7 +782,7 @@ export class UiHelpers {
 					}
 					const tool = ctx.viewSession.getToolByName(content.name);
 					const renderToolName = toolRenderName(content.name, tool);
-					resolveWaitingPoll(renderToolName);
+					const run = resolveWaitingPoll(renderToolName);
 
 					if (renderToolName === "read" && readArgsCollapseIntoGroup(content.arguments)) {
 						if (errorMessage) {
@@ -827,6 +836,8 @@ export class UiHelpers {
 						timestamp: message.timestamp,
 						replayResult: errorMessage ? undefined : results?.get(content.id),
 					});
+					// A card a repair reuses may hold the run it had live: the replay's own run replaces it.
+					if (renderToolName === "wait") pending.call?.setRun(run);
 					if (errorMessage) {
 						pending.updateResult(
 							{ content: [{ type: "text", text: errorMessage }], isError: true },
@@ -986,9 +997,12 @@ export class UiHelpers {
 				// A turn's prompt (see TurnUsageTally.observe) starts its clock, as live; a run starting in view
 				// is counted whole.
 				if (turnUsage.observe(message)) runStartUnseen = false;
-				if (irc && (message.role === "custom" || message.role === "hookMessage"))
-					irc.render(message, () => this.addMessageToChat(message, undefined, ctx));
-				else this.addMessageToChat(message, undefined, ctx);
+				if (!waitingPoll || !joinNotify(waitingPoll, message, transcript)) {
+					if ((message.role === "custom" && message.display) || message.role === "hookMessage") closeWaitingPoll();
+					if (irc && (message.role === "custom" || message.role === "hookMessage"))
+						irc.render(message, () => this.addMessageToChat(message, undefined, ctx));
+					else this.addMessageToChat(message, undefined, ctx);
+				}
 			}
 		}
 		flushPendingUsage();
@@ -1508,14 +1522,19 @@ export class UiHelpers {
 	 * plan · Acme 2", once per model the viewed session switches to or first runs.
 	 */
 	showActiveModelNotice(): void {
-		const session = this.ctx.viewSession;
+		const session: NoticeSession = this.ctx.viewSession;
+		// Focus replays an open run's agent_start while the outgoing transcript is still on screen.
+		if (session !== (this.#shown ?? this.ctx.session)) return;
+		const last = session[kActiveModelNotice];
 		const model = session.model;
-		const notice = model ? providerActiveNotice(model.provider) : undefined;
-		const key =
-			model && notice ? `${session.sessionManager.getSessionId()}\n${model.provider}/${model.id}` : undefined;
-		if (key === this.#activeModelNoticeKey) return;
-		this.#activeModelNoticeKey = key;
-		if (!model || !notice) return;
+		const notice = model && providerActiveNotice(model.provider);
+		if (!model || !notice) {
+			if (last) session[kActiveModelNotice] = undefined;
+			return;
+		}
+		const sessionId = session.sessionManager.getSessionId();
+		if (last?.sessionId === sessionId && last.provider === model.provider && last.id === model.id) return;
+		session[kActiveModelNotice] = { sessionId, provider: model.provider, id: model.id };
 		const text = `${notice} · ${model.name}`;
 		this.#presentNotice(() =>
 			jsx(StatusBlock, {

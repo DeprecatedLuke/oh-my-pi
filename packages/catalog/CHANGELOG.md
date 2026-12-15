@@ -11,6 +11,23 @@
 - Fixed ClinePass GLM-5.2 catalog metadata advertising the unsupported `max` reasoning effort instead of the gateway's `xhigh` top tier.
 - Fixed Antigravity CLI models dropping all but the 5 newest images from context, which made them re-read screenshots in a loop and restart agy's conversation on every image.
 
+### Fixed
+
+- Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
+
+### Added
+
+- Added the `streamFunctionCallArguments` compat flag, marking Gemini 3+ on Vertex AI (except Gemini 3.1 Flash-Lite) and on the Gemini Interactions API as able to stream tool-call arguments when the caller asks.
+- Added the `drop-unparsed-tool-calls` compatibility flag, on for Gemini, so replays leave out tool calls whose arguments never parsed.
+- Added the `supports-additional-tools` compatibility flag for GPT-5.4 and later on OpenAI and OpenCode Go: OpenCode Go was verified live to pass `additional_tools` input items through, and OpenAI is enabled per its documented API
+
+## [19.6.1] - 2026-12-14
+
+### Fixed
+
+- Fixed `omp stats` and other model views showing Gemini 4 Argon, Carbon, Hydrogen, and Neon as a single unclassified family instead of labeling each family by name.
+- Fixed the `ollama-cloud` model picker listing retired models that returned HTTP 410 errors. It now shows only models Ollama currently lists ([#22825](https://github.com/can1357/oh-my-pi/issues/22825)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
