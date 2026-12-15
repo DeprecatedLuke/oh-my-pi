@@ -1,7 +1,8 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
-import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import { matchesShakenText, shakeBlockRanges } from "@oh-my-pi/pi-utils/shake-text";
+import { parseSpillUrl, spillUrl } from "@oh-my-pi/pi-utils/spill-url";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
@@ -30,6 +31,7 @@ type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
 	digest: string;
+	exactDigest: string;
 	role: Message["role"];
 	parts?: LedgerPart[];
 	/** Agy's native turn identity also survives local elision of the message's content. */
@@ -115,22 +117,23 @@ export function transcriptDigest(messages: readonly Message[]): string {
 
 /** Record `messages` as the transcript the live conversation now holds. */
 export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
-	return messages.map(message => ({
-		digest: transcriptDigest([message]),
-		role: message.role,
-		parts:
-			message.role !== "toolResult" || message.content.some(part => part.type === "image")
-				? ledgerParts(message)
-				: undefined,
-		turnDigest:
-			message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
-				? message.providerPayload.digest
-				: undefined,
-		toolResult:
-			message.role === "toolResult"
-				? { id: message.toolCallId, name: message.toolName, isError: message.isError }
-				: undefined,
-	}));
+	return messages.map(message => {
+		const parts = ledgerParts(message);
+		return {
+			digest: transcriptDigest([message]),
+			exactDigest: exactMessageDigest(message, parts),
+			role: message.role,
+			parts,
+			turnDigest:
+				message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
+					? message.providerPayload.digest
+					: undefined,
+			toolResult:
+				message.role === "toolResult"
+					? { id: message.toolCallId, name: message.toolName, isError: message.isError }
+					: undefined,
+		};
+	});
 }
 
 /** Local elisions keep the live conversation intact only when agy still holds the retained content. */
@@ -142,9 +145,9 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 		if (message.prunedAt !== undefined) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
 	}
-	if (entry.digest === transcriptDigest([message])) return true;
-	if (!entry.parts) return false;
 	const parts = ledgerParts(message);
+	if (entry.exactDigest === exactMessageDigest(message, parts)) return true;
+	if (!entry.parts) return false;
 	const allowTextElision = message.role !== "toolResult";
 	if (matchesParts(parts, entry.parts, { allowTextElision }) === 0) return true;
 	if (!entry.parts.some(part => part.type === "image")) return false;
@@ -490,6 +493,68 @@ function contentBlocks(content: string | readonly UserContentBlock[]): ContentBl
 	);
 }
 
+const SHAKE_BLOCK_SENTINEL = "\0<shake-block>\0";
+const SHAKE_PLACEHOLDER_LINE = /^\[shaken ~\d+ tokens(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\]$/;
+const SHAKE_COMPACT_FOOTER_LINE =
+	/^\[… \d+ lines? compacted \(~\d+ tokens\)(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\]$/;
+
+function isValidRecoveryRef(ref: string | undefined): boolean {
+	if (ref === undefined) return true;
+	const id = parseSpillUrl(ref);
+	return id !== undefined && ref === spillUrl(id);
+}
+
+/**
+ * Normalize shake-eligible fenced/XML blocks and their in-place shake placeholders or
+ * compaction footers to a single sentinel, while preserving all surrounding text verbatim.
+ */
+function canonicalizeShakeText(text: string): string {
+	const ranges = shakeBlockRanges(text);
+	let normalized = text;
+	if (ranges.length > 0) {
+		const chunks: string[] = [];
+		let cursor = 0;
+		for (const range of ranges) {
+			chunks.push(text.slice(cursor, range.start), SHAKE_BLOCK_SENTINEL);
+			cursor = range.end;
+		}
+		chunks.push(text.slice(cursor));
+		normalized = chunks.join("");
+	}
+	if (!normalized.includes("[shaken ~") && !normalized.includes("compacted (~")) return normalized;
+	const lines = normalized.split("\n");
+	const out: string[] = [];
+	for (const line of lines) {
+		const hasCr = line.endsWith("\r");
+		const trimmedCr = hasCr ? line.slice(0, -1) : line;
+		const placeholder = SHAKE_PLACEHOLDER_LINE.exec(trimmedCr);
+		if (placeholder && isValidRecoveryRef(placeholder[1])) {
+			out.push(hasCr ? `${SHAKE_BLOCK_SENTINEL}\r` : SHAKE_BLOCK_SENTINEL);
+			continue;
+		}
+		const footer = SHAKE_COMPACT_FOOTER_LINE.exec(trimmedCr);
+		if (footer && isValidRecoveryRef(footer[1]) && out.at(-1)?.replace(/\r$/, "") === SHAKE_BLOCK_SENTINEL) {
+			continue;
+		}
+		out.push(line);
+	}
+	return out.join("\n");
+}
+
+function exactMessageDigest(message: Message, parts: readonly LedgerPart[]): string {
+	const payload =
+		message.role === "toolResult"
+			? {
+					role: message.role,
+					toolCallId: message.toolCallId,
+					toolName: message.toolName,
+					isError: message.isError,
+					parts,
+				}
+			: { role: message.role, parts };
+	return new Bun.SHA256().update(stableStringifyJson(payload)).digest("hex");
+}
+
 function messageContent(message: Message): unknown {
 	switch (message.role) {
 		case "toolResult":
@@ -504,24 +569,41 @@ function messageContent(message: Message): unknown {
 				};
 			break;
 	}
-	const content =
-		typeof message.content === "string"
-			? [{ type: "text", text: message.content }]
-			: message.content.flatMap((part): unknown[] => {
-					switch (part.type) {
-						case "text":
-							return [{ type: part.type, text: part.text }];
-						case "image":
-							return [{ type: part.type, data: part.data, mimeType: part.mimeType }];
-						case "thinking":
-							return [{ type: part.type, thinking: part.thinking }];
-						case "toolCall":
-							return [{ type: part.type, id: part.id, name: part.name, arguments: part.arguments }];
-						// Opaque blocks from other providers are not sent to agy.
-						default:
-							return [];
-					}
-				});
+	if (typeof message.content === "string") {
+		return { role: message.role, content: [{ type: "text", text: canonicalizeShakeText(message.content) }] };
+	}
+	let start = 0;
+	let end = message.content.length;
+	const hasImage = message.content.some(part => part.type === "image");
+	const last = message.content[end - 1];
+	if (!hasImage && last?.type === "text" && last.text === PROVIDER_IMAGE_OMISSION_TEXT) {
+		end--;
+	} else {
+		while (end > start) {
+			const tail = message.content[end - 1]!;
+			if (tail.type !== "text" || parseProviderImageOmission(tail.text) === undefined) break;
+			end--;
+		}
+		while (start < end) {
+			const head = message.content[start]!;
+			if (head.type !== "text" || parseProviderImageOmission(head.text) === undefined) break;
+			start++;
+		}
+	}
+	const content: unknown[] = [];
+	for (let index = start; index < end; index++) {
+		const part = message.content[index]!;
+		switch (part.type) {
+			case "text":
+				content.push({ type: part.type, text: canonicalizeShakeText(part.text) });
+				break;
+			case "toolCall":
+				content.push({ type: part.type, id: part.id, name: part.name, arguments: part.arguments });
+				break;
+			// Images, thinking, and opaque provider blocks are excluded from the structural
+			// checkpoint digest so local image clamping and thinking elision preserve restore.
+		}
+	}
 	return { role: message.role, content };
 }
 

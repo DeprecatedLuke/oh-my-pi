@@ -7,7 +7,9 @@ import {
 	planTurn,
 	replayPrompts,
 	toolResultDelivery,
+	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
 import type {
 	AntigravityCliToolCall,
 	AssistantMessage,
@@ -172,6 +174,121 @@ describe("antigravity-cli planTurn", () => {
 		const ledger = { entries: ledgerEntries(messages) };
 		messages[0] = user(replacement);
 		expect(planTurn([...messages, user("next")], ledger).kind).toBe("fresh");
+	});
+
+	it("restores from a checkpoint when earlier tool results were pruned, images omitted, text shaken, or thinking dropped", () => {
+		const fence = "```ts\nconst oldSource = true;\n```";
+		const compacted = "```ts\nconst oldSource = true;\n```\n[… 12 lines compacted (~40 tokens)]";
+		const priorAssistant = assistantMessage(
+			[
+				{ type: "thinking", thinking: "prior provider reasoning" },
+				{ type: "text", text: `Prior summary\n${fence}\nKeep this` },
+			],
+			{ stopReason: "stop" },
+		);
+		const toolStep = assistantMessage(
+			[{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "foo.ts" } }],
+			{ api: "antigravity-acp", provider: "antigravity-cli" },
+		);
+		const finalBase = assistantMessage([{ type: "text", text: "done" }], {
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+			stopReason: "stop",
+		});
+		const original: Message[] = [
+			user([{ type: "text", text: `Analyze\n${fence}` }, img("A")]),
+			priorAssistant,
+			user([{ type: "text", text: `Inspect\n${fence}` }, img("B"), img("C")]),
+			toolStep,
+			toolResultMessage("agy_1", "x".repeat(200)),
+			finalBase,
+		];
+		const checkpoint = { steps: 10, generations: 4, executions: 1 };
+		const digest = transcriptDigest(original);
+		const checkpointed: AssistantMessage = {
+			...finalBase,
+			providerPayload: { type: "antigravityCli", conversationId: "conv-restore", digest, checkpoint },
+		};
+		const next = user("continue after restart");
+
+		const restoredMessages: Message[] = [
+			user([
+				{ type: "text", text: "Analyze\n[shaken ~10 tokens]" },
+				{ type: "text", text: PROVIDER_IMAGE_OMISSION_TEXT },
+			]),
+			assistantMessage([{ type: "text", text: "Prior summary\n[shaken ~10 tokens]\nKeep this" }], {
+				stopReason: "stop",
+			}),
+			user([
+				{ type: "text", text: `Inspect\n${compacted}` },
+				{ type: "text", text: "[2 images omitted: provider image limit]" },
+			]),
+			toolStep,
+			toolResultMessage("agy_1", "[Uneventful result elided]", { prunedAt: 1234 }),
+			checkpointed,
+			next,
+		];
+
+		expect(planTurn(restoredMessages, undefined)).toEqual({
+			kind: "restore",
+			conversationId: "conv-restore",
+			digest,
+			checkpoint,
+			replay: [next],
+		});
+	});
+
+	it("rejects checkpoint restore when an earlier user message, assistant message, or tool call sequence was rewritten", () => {
+		const checkpoint = { steps: 10, generations: 4, executions: 1 };
+		const build = () => {
+			const priorAssistant = assistantMessage([{ type: "text", text: "earlier reply" }], { stopReason: "stop" });
+			const toolStep = assistantMessage(
+				[{ type: "toolCall", id: "agy_1", name: "read", arguments: { path: "foo.ts" } }],
+				{ api: "antigravity-acp", provider: "antigravity-cli" },
+			);
+			const finalBase = assistantMessage([{ type: "text", text: "done" }], {
+				api: "antigravity-acp",
+				provider: "antigravity-cli",
+				stopReason: "stop",
+			});
+			const base: Message[] = [
+				user("Please keep this instruction"),
+				priorAssistant,
+				user("check foo"),
+				toolStep,
+				toolResultMessage("agy_1", "contents"),
+				finalBase,
+			];
+			const digest = transcriptDigest(base);
+			base[5] = {
+				...finalBase,
+				providerPayload: { type: "antigravityCli", conversationId: "conv-restore", digest, checkpoint },
+			};
+			return base;
+		};
+
+		const editedUser = build();
+		editedUser[0] = user("Edited instruction");
+		expect(planTurn([...editedUser, user("next")], undefined).kind).toBe("fresh");
+
+		const fakeShakenUser = build();
+		fakeShakenUser[0] = user("[shaken ~20 tokens]");
+		expect(planTurn([...fakeShakenUser, user("next")], undefined).kind).toBe("fresh");
+
+		const editedAssistant = build();
+		editedAssistant[1] = assistantMessage([{ type: "text", text: "rewritten reply" }], { stopReason: "stop" });
+		expect(planTurn([...editedAssistant, user("next")], undefined).kind).toBe("fresh");
+
+		const editedToolCall = build();
+		editedToolCall[3] = assistantMessage(
+			[{ type: "toolCall", id: "agy_1", name: "write", arguments: { path: "foo.ts" } }],
+			{ api: "antigravity-acp", provider: "antigravity-cli" },
+		);
+		expect(planTurn([...editedToolCall, user("next")], undefined).kind).toBe("fresh");
+
+		const editedToolResultId = build();
+		editedToolResultId[4] = toolResultMessage("agy_2", "[Uneventful result elided]", { prunedAt: 1 });
+		expect(planTurn([...editedToolResultId, user("next")], undefined).kind).toBe("fresh");
 	});
 });
 

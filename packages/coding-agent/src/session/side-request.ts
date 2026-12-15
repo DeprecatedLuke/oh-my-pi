@@ -9,13 +9,13 @@ import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type AssistantMessage,
 	type Model,
-	type ProviderSessionState,
 	providerHasInFlightLimit,
 	type SimpleStreamOptions,
 	type Tool,
 	type ToolChoice,
 	type UserMessage,
 } from "@oh-my-pi/pi-ai";
+import { withIsolatedAntigravitySession } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -140,29 +140,18 @@ export async function completeSideRequest(
 			temperature: request.temperature,
 		};
 		const preparedOptions = options.prepareStreamOptions?.(streamOptions, model.provider) ?? streamOptions;
-		const isolatedAcp = model.api === "antigravity-acp";
-		const providerSessionState = isolatedAcp ? new Map<string, ProviderSessionState>() : undefined;
-		const sideSessionId = isolatedAcp ? `side:${request.oneshotKind}:${crypto.randomUUID()}` : undefined;
-		let response: AssistantMessage;
-		try {
-			response = await instrumentedCompleteSimple(
-				model,
-				context,
-				providerSessionState && sideSessionId
-					? { ...preparedOptions, sessionId: sideSessionId, providerSessionState }
-					: preparedOptions,
-				{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
-			);
-		} finally {
-			if (providerSessionState && sideSessionId) {
-				await Promise.allSettled(
-					[...providerSessionState.values()].map(async state => {
-						if (state.releaseSession) await state.releaseSession(sideSessionId);
-						else state.close();
-					}),
-				);
-			}
-		}
+		const response = await withIsolatedAntigravitySession(
+			model,
+			`side:${request.oneshotKind}`,
+			preparedOptions,
+			sessionOverrides =>
+				instrumentedCompleteSimple(
+					model,
+					context,
+					{ ...preparedOptions, ...sessionOverrides },
+					{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
+				),
+		);
 		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response, request.prompt);
 		if (response.stopReason === "aborted" || signal.aborted) {

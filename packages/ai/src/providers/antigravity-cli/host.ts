@@ -32,6 +32,7 @@ import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../
 import { type AgyAcpProcess, FINAL_NOTICE, quotaNotice, rateLimitError, spawnAgyAcp } from "./acp";
 import instructionsTemplate from "./instructions.md" with { type: "text" };
 import nativeToolTemplate from "./native-tool.md" with { type: "text" };
+import noToolsTemplate from "./no-tools.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
 	conversationStorePath,
@@ -166,6 +167,8 @@ interface AgyProcess extends AgyTransport {
 	tools: ReadonlyMap<string, BridgedTool>;
 	/** Appended to agy's system prompt for every session this process opens or loads. */
 	instructions: string;
+	/** Hash of `instructions` bound to the currently active conversation. */
+	instructionsKey: string;
 	/** agy-named tools that replace agy's own workspace tools. */
 	workspaceTools: string[];
 	/** True when `initialize` advertised `sessionCapabilities.fork` and the connection supports it. */
@@ -185,8 +188,6 @@ interface Conversation {
 	agyModels?: string[];
 	effort?: string;
 	defaultEffort?: string;
-	/** Lowest advertised `thought_level` option, used for quiet history-seeding turns. */
-	lowestEffort?: string;
 	requestedEffort?: string;
 }
 
@@ -298,6 +299,18 @@ export class AgyHost implements ProviderSessionState {
 		return this.#turn !== undefined || this.#pending !== undefined || this.#step !== undefined;
 	}
 
+	/** True when this host has a live ACP process ready for reuse with matching MCP tools, cwd, and credentials. */
+	matchesWarmProcess(cwd: string, toolsKey: string, credentialVersion?: string): boolean {
+		const agy = this.#process;
+		return (
+			agy !== undefined &&
+			!this.hasPendingTurn &&
+			agy.cwd === cwd &&
+			agy.toolsKey === toolsKey &&
+			agy.credentialVersion === credentialVersion
+		);
+	}
+
 	/** Fingerprint the current native prefix for session maintenance without starting the transport. */
 	replayedDigests(): ReadonlySet<string> | undefined {
 		if (!this.#conversation || !this.#ledger) return undefined;
@@ -341,13 +354,13 @@ export class AgyHost implements ProviderSessionState {
 			const instructions = prompt.render(instructionsTemplate, {
 				instructions: (context.systemPrompt ?? []).join("\n\n"),
 				aliases: toolAliases(bridged),
+				noTools: bridged.length === 0,
 			});
-			const toolsKey = stableStringifyJson({
-				tools: bridged.map(tool => tool.definition),
-				instructions: Bun.hash(instructions).toString(36),
-			});
+			const toolsKey = stableStringifyJson(bridged.map(tool => tool.definition));
+			const instructionsKey = Bun.hash(instructions).toString(36);
 			const agy = this.#process;
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
+			const instructionsChanged = agy !== undefined && agy.instructionsKey !== instructionsKey;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			const ledger = this.#ledger;
 			let plan = planTurn(context.messages, ledger);
@@ -355,11 +368,12 @@ export class AgyHost implements ProviderSessionState {
 				this.#pending?.state !== "detached" &&
 				this.#pending !== undefined &&
 				(processMoves ||
+					instructionsChanged ||
 					this.#conversation?.model !== model.id ||
 					this.#conversation.requestedEffort !== options.reasoning);
 			if (
 				plan.kind === "resume" &&
-				(!this.#conversation || parkedTurnMoves || (plan.toolResult && !this.#pending))
+				(!this.#conversation || instructionsChanged || parkedTurnMoves || (plan.toolResult && !this.#pending))
 			) {
 				plan = planTurn(context.messages, undefined);
 			}
@@ -373,7 +387,7 @@ export class AgyHost implements ProviderSessionState {
 						? context.messages.slice(ledger.entries.length).map(message => message.role)
 						: undefined,
 					pending: this.#pending?.state,
-					toolsChanged: this.#process?.toolsKey !== toolsKey,
+					toolsChanged: this.#process?.toolsKey !== toolsKey || instructionsChanged,
 					credentialChanged: this.#process?.credentialVersion !== options.credentialVersion,
 					modelChanged: this.#conversation.model !== model.id,
 					effortChanged: this.#conversation.requestedEffort !== options.reasoning,
@@ -386,7 +400,11 @@ export class AgyHost implements ProviderSessionState {
 					this.#detach(pending);
 					if (pending.drain) await this.#setup(pending.drain);
 				}
-				await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options);
+				await this.#startProcess(bridged, instructions, instructionsKey, toolsKey, cwd, step, options);
+			} else {
+				// Instructions ride on each session's `_meta`; updating them avoids respawning the ACP subprocess.
+				this.#process.instructions = instructions;
+				this.#process.instructionsKey = instructionsKey;
 			}
 			let loadId: string | undefined;
 			let nativeForkId: string | undefined;
@@ -403,8 +421,10 @@ export class AgyHost implements ProviderSessionState {
 						plan.checkpoint,
 						plan.digest,
 					);
-				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+				} catch (error) {
+					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", {
+						error: error instanceof Error ? error.message : String(error),
+					});
 				}
 				if (checkpointState === "tip" && this.#process?.supportsFork) {
 					nativeForkId = plan.conversationId;
@@ -412,8 +432,10 @@ export class AgyHost implements ProviderSessionState {
 					let forkId: string | undefined;
 					try {
 						forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
-					} catch {
-						logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+					} catch (error) {
+						logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", {
+							error: error instanceof Error ? error.message : String(error),
+						});
 					}
 					if (forkId) {
 						this.#ownedConversations.add(forkId);
@@ -429,7 +451,7 @@ export class AgyHost implements ProviderSessionState {
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					this.#stopProcess();
-					await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options);
+					await this.#startProcess(bridged, instructions, instructionsKey, toolsKey, cwd, step, options);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			} else if (loadId) {
@@ -439,7 +461,7 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
-					await this.#startProcess(bridged, instructions, toolsKey, cwd, step, options);
+					await this.#startProcess(bridged, instructions, instructionsKey, toolsKey, cwd, step, options);
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
@@ -463,7 +485,6 @@ export class AgyHost implements ProviderSessionState {
 					loaded: true,
 					agyModels: modelValues(created.configOptions),
 					defaultEffort: thoughtLevel(created.configOptions),
-					lowestEffort: lowestThoughtLevel(created.configOptions),
 				};
 				this.#contextTokens = 0;
 				this.#unreportedUsage = undefined;
@@ -479,7 +500,7 @@ export class AgyHost implements ProviderSessionState {
 						[...lateToolResultPrompt(plan.toolResult, pending.name), ...plan.input.flatMap(inputBlocks)],
 						replayOptions,
 					);
-					await this.#deliverPrompts(chunks, model, options.reasoning, step);
+					await this.#deliverPrompts(chunks, model.id, step);
 				} else {
 					pending?.expiry.cancel();
 					const delivery =
@@ -488,7 +509,7 @@ export class AgyHost implements ProviderSessionState {
 					if (steer.length > 0) {
 						if (!pending && !this.#turn) {
 							const chunks = chunkInputBlocks(steer, replayOptions);
-							await this.#deliverPrompts(chunks, model, options.reasoning, step);
+							await this.#deliverPrompts(chunks, model.id, step);
 						} else {
 							const previous = this.#turn;
 							this.#prompt(model.id, steer);
@@ -518,7 +539,7 @@ export class AgyHost implements ProviderSessionState {
 				// The instructions ride on the session; a new or restored conversation continues from the transcript.
 				const chunks = replayChunks ?? replayPrompts(plan.replay, replayOptions);
 				if (chunks.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
-				await this.#deliverPrompts(chunks, model, options.reasoning, step);
+				await this.#deliverPrompts(chunks, model.id, step);
 			}
 			step.delivered = true;
 			await step.done.promise;
@@ -551,6 +572,38 @@ export class AgyHost implements ProviderSessionState {
 		);
 		await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
 		this.#ownedConversations.clear();
+	}
+
+	/**
+	 * Release completed ephemeral conversation state and delete its on-disk store while keeping
+	 * the warm ACP subprocess alive for reuse by another one-shot request. Returns false if the
+	 * process is no longer healthy or still holds pending state (caller should `dispose()`).
+	 */
+	async recycle(): Promise<boolean> {
+		if (!this.#process || this.hasPendingTurn) return false;
+		this.#cancelIdleStop();
+		try {
+			await withTimeout(
+				this.#unloadConversation(),
+				this.#options.cancelTimeoutMs,
+				"Antigravity CLI did not close conversation",
+				this.#options.schedule,
+			);
+		} catch {
+			return false;
+		}
+		const owned = [...this.#ownedConversations];
+		this.#ownedConversations.clear();
+		await Promise.allSettled(owned.map(id => deleteConversation(this.#geminiDir, id)));
+		this.#conversation = undefined;
+		this.#ledger = undefined;
+		this.#unreportedUsage = undefined;
+		this.#contextTokens = 0;
+		this.#held = undefined;
+		this.#announced.clear();
+		if (!this.#process || this.hasPendingTurn) return false;
+		this.#armIdleStop();
+		return true;
 	}
 
 	async #setup<T>(operation: Promise<T>): Promise<T> {
@@ -587,6 +640,7 @@ export class AgyHost implements ProviderSessionState {
 	async #startProcess(
 		bridged: readonly BridgedTool[],
 		instructions: string,
+		instructionsKey: string,
 		toolsKey: string,
 		cwd: string,
 		step: ActiveStep,
@@ -639,6 +693,7 @@ export class AgyHost implements ProviderSessionState {
 			credentialVersion: options.credentialVersion,
 			tools: new Map(bridged.map(tool => [tool.definition.name, tool])),
 			instructions,
+			instructionsKey,
 			workspaceTools: bridged.filter(tool => tool.target !== tool.definition.name).map(tool => tool.definition.name),
 			supportsFork: false,
 			cwd,
@@ -736,7 +791,6 @@ export class AgyHost implements ProviderSessionState {
 				loaded: true,
 				agyModels: modelValues(forked.configOptions),
 				defaultEffort: thoughtLevel(forked.configOptions),
-				lowestEffort: lowestThoughtLevel(forked.configOptions),
 			};
 			this.#contextTokens = 0;
 		} finally {
@@ -765,7 +819,6 @@ export class AgyHost implements ProviderSessionState {
 				loaded: true,
 				agyModels: modelValues(loaded.configOptions),
 				defaultEffort: thoughtLevel(loaded.configOptions),
-				lowestEffort: lowestThoughtLevel(loaded.configOptions),
 			};
 			this.#contextTokens = 0;
 		} finally {
@@ -787,7 +840,6 @@ export class AgyHost implements ProviderSessionState {
 			conversation.agyModel = agyModel;
 			conversation.agyModels = modelValues(response.configOptions) ?? conversation.agyModels;
 			conversation.defaultEffort = thoughtLevel(response.configOptions) ?? conversation.defaultEffort;
-			conversation.lowestEffort = lowestThoughtLevel(response.configOptions) ?? conversation.lowestEffort;
 			conversation.effort = thoughtLevel(response.configOptions);
 		}
 		conversation.model = model.id;
@@ -805,34 +857,26 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	/**
-	 * Send one or more prompt chunks. Leading chunks run quietly as acknowledgement turns at
-	 * the lowest thought level so large transcripts or user pastes never hit agy's per-prompt
-	 * truncation limit; the final chunk runs at the requested effort as the live turn.
+	 * Send one or more prompt chunks. Leading chunks run quietly as acknowledgement turns so
+	 * large transcripts or user pastes never hit agy's per-prompt truncation limit. Keep the
+	 * already-configured effort across every chunk: agy maps effort levels to distinct backend
+	 * model enums, so switching effort between seed and final chunks invalidates 100% of the
+	 * warmed prefix cache.
 	 */
-	async #deliverPrompts(
-		prompts: readonly ContentBlock[][],
-		model: Model,
-		effort: string | undefined,
-		step: ActiveStep,
-	): Promise<void> {
+	async #deliverPrompts(prompts: readonly ContentBlock[][], modelId: string, step: ActiveStep): Promise<void> {
 		if (prompts.length === 0) return;
 		if (prompts.length > 1) {
-			const seedEffort = this.#conversation?.lowestEffort;
-			if (seedEffort && seedEffort !== this.#conversation?.effort) {
-				await this.#setup(this.#configure(model, seedEffort));
-			}
 			step.seeding = true;
 			try {
 				for (let index = 0; index < prompts.length - 1; index++) {
-					await this.#runSeedTurn(prompts[index]!, step, model.id);
+					await this.#runSeedTurn(prompts[index]!, step, modelId);
 				}
 			} finally {
 				step.seeding = false;
 			}
-			await this.#setup(this.#configure(model, effort));
 			step.controller.signal.throwIfAborted();
 		}
-		this.#prompt(model.id, prompts[prompts.length - 1]!);
+		this.#prompt(modelId, prompts[prompts.length - 1]!);
 	}
 
 	/** Execute one quiet history-seeding turn without emitting output or recording a ledger step. */
@@ -1200,7 +1244,9 @@ export class AgyHost implements ProviderSessionState {
 				if (this.#step?.seeding) return;
 				const name = MCP_TOOL_NAME.exec(update.title)?.[1];
 				if (!name) {
-					if (update.kind && WORKSPACE_KINDS[update.kind]) this.#redirectNative();
+					if (this.#process?.tools.size === 0 || (update.kind && WORKSPACE_KINDS[update.kind])) {
+						this.#redirectNative();
+					}
 					return;
 				}
 				const waiter = [...this.#announcementWaiters].find(candidate => candidate.name === name);
@@ -1213,20 +1259,26 @@ export class AgyHost implements ProviderSessionState {
 
 	/**
 	 * agy's own workspace tools run in a box without the project, so a call to one is steered
-	 * once per step toward the workspace tools. Never while a workspace tool call is parked:
-	 * that turn resumes with its result.
+	 * once per step toward the workspace tools. For explicitly toolless requests (e.g. titles,
+	 * judges, summaries), any native tool call is steered back to answering from the prompt alone.
+	 * Never while a workspace tool call is parked: that turn resumes with its result.
 	 */
 	#redirectNative(): void {
 		const step = this.#step;
 		const agy = this.#process;
 		if (!step || !agy || step.redirected || step.aborted || this.#pending || !this.#turn || this.#turn.cancelling)
 			return;
-		if (agy.workspaceTools.length === 0) return;
+		let steer: string;
+		if (agy.workspaceTools.length > 0) {
+			steer = prompt.render(nativeToolTemplate, { tools: agy.workspaceTools });
+		} else if (agy.tools.size === 0) {
+			steer = prompt.render(noToolsTemplate, {});
+		} else {
+			return;
+		}
 		step.redirected = true;
 		this.#releaseHeld(step.writer);
-		this.#prompt(step.writer.output.model, [
-			{ type: "text", text: prompt.render(nativeToolTemplate, { tools: agy.workspaceTools }) },
-		]);
+		this.#prompt(step.writer.output.model, [{ type: "text", text: steer }]);
 	}
 
 	/**
@@ -1521,11 +1573,6 @@ function thoughtLevel(options: SessionConfigOption[] | null | undefined): string
 	return option?.type === "select" ? option.currentValue : undefined;
 }
 
-function lowestThoughtLevel(options: SessionConfigOption[] | null | undefined): string | undefined {
-	const option = options?.find(candidate => candidate.id === "thought_level");
-	return option?.type === "select" ? option.options[0]?.value : undefined;
-}
-
 function modelValues(options: SessionConfigOption[] | null | undefined): string[] | undefined {
 	const option = options?.find(candidate => candidate.id === "model");
 	return option?.type === "select" ? option.options.map(choice => choice.value) : undefined;
@@ -1637,6 +1684,11 @@ function mapAgyError(error: unknown): Error {
 		return new Error(`prompt is too long: Antigravity CLI ${error.message}`);
 	}
 	return error instanceof Error ? error : new Error(String(error));
+}
+
+/** Stable key for the MCP tool definitions bound into an `agy acp` process. */
+export function agyToolsKey(tools: Context["tools"]): string {
+	return stableStringifyJson(bridgeTools(tools ?? []).map(tool => tool.definition));
 }
 
 function scheduleTimer(delayMs: number, callback: () => void): AgyTimer {

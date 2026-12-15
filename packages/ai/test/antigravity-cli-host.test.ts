@@ -267,7 +267,7 @@ async function expectAsyncContextOverflow(promise: Promise<unknown>): Promise<Er
 }
 
 describe("AgyHost chunked replay and context overflow", () => {
-	it("seeds multi-chunk fresh replay at lowest thought_level, hides seed output, rejects seed tool calls, and emits only the final turn", async () => {
+	it("keeps the requested thought_level across multi-chunk fresh replay, hides seed output, rejects seed tool calls, and emits only the final turn", async () => {
 		const harness = new Harness();
 		const chunkBytes = 1_600;
 		let activeThoughtLevel = "medium";
@@ -359,11 +359,10 @@ describe("AgyHost chunked replay and context overflow", () => {
 		const writer = await harness.step(messages, host, [readTool], { reasoning: "high" });
 
 		expect(promptRecords.length).toBeGreaterThan(2);
-		for (const seed of promptRecords.slice(0, -1)) {
-			expect(seed.thoughtLevel).toBe("minimal");
+		for (const record of promptRecords) {
+			expect(record.thoughtLevel).toBe("high");
 		}
-		expect(promptRecords.at(-1)!.thoughtLevel).toBe("high");
-		expect(thoughtLevelChanges.slice(-2)).toEqual(["minimal", "high"]);
+		expect(thoughtLevelChanges).toEqual(["high"]);
 
 		expect(seedToolOutputs.length).toBe(promptRecords.length - 1);
 		for (const rejected of seedToolOutputs) {
