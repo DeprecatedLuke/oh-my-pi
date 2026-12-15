@@ -37,6 +37,15 @@ function createHandoffFileName(date = new Date()): string {
 	return `handoff-${fileTimestamp}.md`;
 }
 
+function isLiveTranscriptSnapshot(
+	messages: readonly AgentMessage[] | undefined,
+	liveMessages: readonly AgentMessage[],
+): boolean {
+	if (messages === undefined || messages === liveMessages) return true;
+	if (messages.length !== liveMessages.length) return false;
+	return messages.every((message, index) => message === liveMessages[index]);
+}
+
 function throwIfHandoffAborted(signal: AbortSignal): void {
 	if (signal.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
 }
@@ -134,9 +143,13 @@ export class SessionHandoff {
 			const sameModel = modelsAreEqual(model, this.#host.agent.state.model);
 			// On antigravity-acp, forking to a :side: session allocates a new agy Conversation ID with 0%
 			// prompt-cache hit. A non-speculative handoff over the live transcript on the active model
-			// reuses the live AgyHost so planTurn resumes the warm conversation instead.
+			// while idle reuses the live AgyHost so planTurn resumes the warm conversation instead.
 			const reuseLiveSession =
-				model.api === "antigravity-acp" && sameModel && messages === undefined && !speculative;
+				model.api === "antigravity-acp" &&
+				sameModel &&
+				!speculative &&
+				!this.#host.agent.state.isStreaming &&
+				isLiveTranscriptSnapshot(messages, this.#host.agent.state.messages);
 			const requestSessionId = reuseLiveSession ? cacheSessionId : `${cacheSessionId}:side:${Snowflake.next()}`;
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,
