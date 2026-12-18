@@ -27,6 +27,7 @@ import type {
 	Model,
 	ProviderSessionState,
 	ToolCall,
+	ToolResultMessage,
 } from "../../types";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
 import { type AgyAcpProcess, FINAL_NOTICE, quotaNotice, rateLimitError, spawnAgyAcp } from "./acp";
@@ -35,11 +36,14 @@ import nativeToolTemplate from "./native-tool.md" with { type: "text" };
 import noToolsTemplate from "./no-tools.md" with { type: "text" };
 import { resolveAgyBinary } from "./binary";
 import {
+	appendLedger,
 	conversationStorePath,
 	deleteConversation,
 	forkConversation,
 	inspectConversationCheckpoint,
+	locateConversation,
 	readConversationCheckpoint,
+	readLedger,
 } from "./conversation-store";
 import {
 	type McpCallHandler,
@@ -53,6 +57,7 @@ import {
 	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
+	latestConversationId,
 	ledgerEntries,
 	maxReplayBytes,
 	planTurn,
@@ -77,6 +82,8 @@ const ANNOUNCEMENT_TIMEOUT_MS = 2_000;
 // Leave enough time to force-stop a process that never acknowledges cancellation.
 const HOLD_LIMIT_MS = 165_000;
 const CANCEL_TIMEOUT_MS = 5_000;
+// agy accepts a steer by settling its in-flight prompt, which waits out the whole model call.
+const STEER_TIMEOUT_MS = 120_000;
 // An idle, turn-free ACP process can always be relaunched and reload its disk history.
 const IDLE_STOP_MS = 10 * 60_000;
 const MCP_TOOL_NAME = /\bmcp_ide-tools_(\S+)/;
@@ -92,6 +99,8 @@ const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
 
 /** Per-step request settings. */
 export interface AgyStepOptions {
+	/** Account-scoped agy configuration and conversation directory; a session's conversation follows it. */
+	geminiDir: string;
 	cwd?: string;
 	reasoning?: string;
 	signal?: AbortSignal;
@@ -151,6 +160,13 @@ export interface AgyHostOptions {
 	startTransport?: (options: AgyTransportOptions) => Promise<AgyTransport>;
 	holdLimitMs?: number;
 	cancelTimeoutMs?: number;
+	/**
+	 * How long a steering prompt may wait for agy to settle its in-flight prompt; accepting a
+	 * steer waits out the entire previous model call. Independent of the parked tool's hold
+	 * limit: the hold-limit expiry timer is cancelled before the steer is sent, so it cannot
+	 * backstop this wait.
+	 */
+	steerTimeoutMs?: number;
 	announcementTimeoutMs?: number;
 	startupTimeoutMs?: number;
 	/** Stop an idle, turn-free ACP process after this long; disk history reloads on the next turn. */
@@ -237,13 +253,16 @@ interface Turn {
 
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
 export class AgyHost implements ProviderSessionState {
-	readonly #geminiDir: string;
+	#geminiDir = "";
 	readonly #options: Required<Omit<AgyHostOptions, "chunkBytes">> & Pick<AgyHostOptions, "chunkBytes">;
-	readonly #ownedConversations = new Set<string>();
+	/** Conversations this host created, by the account directory holding them. */
+	readonly #ownedConversations = new Map<string, string>();
 	readonly #exits = new Set<Promise<number>>();
 	#process: AgyProcess | undefined;
 	#conversation: Conversation | undefined;
 	#ledger: Ledger | undefined;
+	/** Ledger entries already recorded on disk for a conversation. */
+	#recorded: { conversationId: string; entries: number } | undefined;
 	#pending: PendingCall | undefined;
 	/** Sibling calls from the parked call's model response, in agy's order; omp receives each as its own step. */
 	readonly #queued: PendingCall[] = [];
@@ -265,15 +284,16 @@ export class AgyHost implements ProviderSessionState {
 	/** Trailing line of streamed text withheld because it may still become a quota retry notice. */
 	#held: { kind: "text" | "thinking"; text: string } | undefined;
 	#announced = new Map<string, number>();
+	/** Calls that ran before their announcement; each late announcement is absorbed instead of credited to a later call. */
+	#unannounced = new Map<string, number>();
 	#announcementWaiters = new Set<{ name: string; finish(announced: boolean): void }>();
 
-	/** geminiDir is the account-scoped agy configuration and conversation directory. */
-	constructor(geminiDir: string, options: AgyHostOptions = {}) {
-		this.#geminiDir = geminiDir;
+	constructor(options: AgyHostOptions = {}) {
 		this.#options = {
 			startTransport: options.startTransport ?? startTransport,
 			holdLimitMs: options.holdLimitMs ?? HOLD_LIMIT_MS,
 			cancelTimeoutMs: options.cancelTimeoutMs ?? CANCEL_TIMEOUT_MS,
+			steerTimeoutMs: options.steerTimeoutMs ?? STEER_TIMEOUT_MS,
 			announcementTimeoutMs: options.announcementTimeoutMs ?? ANNOUNCEMENT_TIMEOUT_MS,
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
@@ -283,6 +303,7 @@ export class AgyHost implements ProviderSessionState {
 		if (
 			this.#options.holdLimitMs <= 0 ||
 			this.#options.cancelTimeoutMs <= 0 ||
+			this.#options.steerTimeoutMs <= 0 ||
 			this.#options.holdLimitMs + this.#options.cancelTimeoutMs >= 180_000
 		) {
 			throw new Error("Antigravity CLI cancellation must finish before its 180s MCP deadline");
@@ -338,6 +359,8 @@ export class AgyHost implements ProviderSessionState {
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
 		this.#step = step;
+		// A new account directory also changes the credential, which restarts agy there.
+		this.#geminiDir = options.geminiDir;
 		const onAbort = () => {
 			step.aborted = true;
 			if (step.delivered && this.#turn && !this.#turn.cancelling && !this.#pending) this.#interrupt(step);
@@ -362,8 +385,16 @@ export class AgyHost implements ProviderSessionState {
 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 			const instructionsChanged = agy !== undefined && agy.instructionsKey !== instructionsKey;
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
+			const reattached = !this.#ledger && this.#reattach(context.messages);
 			const ledger = this.#ledger;
 			let plan = planTurn(context.messages, ledger);
+			if (reattached && plan.kind === "resume") {
+				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
+				const exact = planTurn(context.messages, undefined);
+				if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
+					plan = exact;
+				}
+			}
 			const parkedTurnMoves =
 				this.#pending?.state !== "detached" &&
 				this.#pending !== undefined &&
@@ -371,9 +402,13 @@ export class AgyHost implements ProviderSessionState {
 					instructionsChanged ||
 					this.#conversation?.model !== model.id ||
 					this.#conversation.requestedEffort !== options.reasoning);
+			// A loaded conversation owes a tool result only to its parked call; a reloaded one takes it late.
 			if (
 				plan.kind === "resume" &&
-				(!this.#conversation || instructionsChanged || parkedTurnMoves || (plan.toolResult && !this.#pending))
+				(!this.#conversation ||
+					instructionsChanged ||
+					parkedTurnMoves ||
+					(plan.toolResult && !this.#pending && this.#conversation.loaded))
 			) {
 				plan = planTurn(context.messages, undefined);
 			}
@@ -413,34 +448,32 @@ export class AgyHost implements ProviderSessionState {
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded) loadId = conversation.id;
 			} else if (plan.kind === "restore") {
+				const { checkpoint, digest } = plan;
+				let from: string | undefined;
 				let checkpointState: "tip" | "rewind" | undefined;
 				try {
-					checkpointState = inspectConversationCheckpoint(
-						this.#geminiDir,
-						plan.conversationId,
-						plan.checkpoint,
-						plan.digest,
-					);
+					from = locateConversation(this.#geminiDir, plan.conversationId);
+					if (!from) throw new Error("Antigravity CLI checkpoint store is missing");
+					checkpointState = inspectConversationCheckpoint(from, plan.conversationId, checkpoint, digest);
 				} catch (error) {
 					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", {
 						error: error instanceof Error ? error.message : String(error),
 					});
 				}
-				if (checkpointState === "tip" && this.#process?.supportsFork) {
+				// Native session/fork reads the source store from the process's own account directory.
+				if (checkpointState === "tip" && from === this.#geminiDir && this.#process?.supportsFork) {
 					nativeForkId = plan.conversationId;
-				} else if (checkpointState) {
-					let forkId: string | undefined;
+				} else if (from && checkpointState) {
 					try {
-						forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
+						loadId = this.#own(
+							forkConversation(from, plan.conversationId, this.#geminiDir, { checkpoint, digest }),
+						);
 					} catch (error) {
 						logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript", {
 							error: error instanceof Error ? error.message : String(error),
 						});
 					}
-					if (forkId) {
-						this.#ownedConversations.add(forkId);
-						loadId = forkId;
-					} else plan = { kind: "fresh", replay: [...context.messages] };
+					if (!loadId) plan = { kind: "fresh", replay: [...context.messages] };
 				} else {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
@@ -456,7 +489,7 @@ export class AgyHost implements ProviderSessionState {
 				}
 			} else if (loadId) {
 				try {
-					await this.#setup(this.#loadConversation(loadId, cwd));
+					await this.#setup(this.#loadConversation(this.#claim(loadId), cwd));
 				} catch (error) {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
@@ -479,7 +512,7 @@ export class AgyHost implements ProviderSessionState {
 					agy.connection.newSession({ cwd, mcpServers: [], _meta: instructionsMeta(agy.instructions) }),
 				);
 				conversationStorePath(this.#geminiDir, created.sessionId);
-				this.#ownedConversations.add(created.sessionId);
+				this.#own(created.sessionId);
 				this.#conversation = {
 					id: created.sessionId,
 					loaded: true,
@@ -494,10 +527,16 @@ export class AgyHost implements ProviderSessionState {
 			if (plan.kind === "resume") {
 				const pending = this.#pending;
 				if (pending?.drain) await this.#setup(pending.drain);
-				if (plan.toolResult && pending?.state === "detached") {
+				if (plan.toolResult && (!pending || pending.state === "detached")) {
 					this.#releasePending();
 					const chunks = chunkInputBlocks(
-						[...lateToolResultPrompt(plan.toolResult, pending.name), ...plan.input.flatMap(inputBlocks)],
+						[
+							...lateToolResultPrompt(
+								plan.toolResult,
+								pending?.name ?? agyToolName(context.messages, plan.toolResult),
+							),
+							...plan.input.flatMap(inputBlocks),
+						],
 						replayOptions,
 					);
 					await this.#deliverPrompts(chunks, model.id, step);
@@ -514,15 +553,7 @@ export class AgyHost implements ProviderSessionState {
 							const previous = this.#turn;
 							this.#prompt(model.id, steer);
 							// The old prompt settling proves agy accepted the steer before the held tool resumes.
-							if (previous)
-								await this.#setup(
-									withTimeout(
-										previous.response.promise,
-										this.#options.cancelTimeoutMs,
-										"Antigravity CLI did not accept steering",
-										this.#options.schedule,
-									),
-								);
+							if (previous) await this.#awaitSteerAcceptance(previous);
 						}
 					}
 					if (pending?.drain) await this.#setup(pending.drain);
@@ -570,7 +601,7 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI did not exit",
 			this.#options.schedule,
 		);
-		await Promise.all([...this.#ownedConversations].map(id => deleteConversation(this.#geminiDir, id)));
+		await Promise.all([...this.#ownedConversations].map(([id, dir]) => deleteConversation(dir, id)));
 		this.#ownedConversations.clear();
 	}
 
@@ -594,13 +625,14 @@ export class AgyHost implements ProviderSessionState {
 		}
 		const owned = [...this.#ownedConversations];
 		this.#ownedConversations.clear();
-		await Promise.allSettled(owned.map(id => deleteConversation(this.#geminiDir, id)));
+		await Promise.allSettled(owned.map(([id, dir]) => deleteConversation(dir, id)));
 		this.#conversation = undefined;
 		this.#ledger = undefined;
+		this.#recorded = undefined;
 		this.#unreportedUsage = undefined;
 		this.#contextTokens = 0;
 		this.#held = undefined;
-		this.#announced.clear();
+		this.#resetAnnouncements();
 		if (!this.#process || this.hasPendingTurn) return false;
 		this.#armIdleStop();
 		return true;
@@ -615,6 +647,24 @@ export class AgyHost implements ProviderSessionState {
 			"Antigravity CLI setup timed out",
 			this.#options.schedule,
 		);
+	}
+
+	/**
+	 * Steer acceptance waits out the whole previous model call, so it uses its own
+	 * `steerTimeoutMs` instead of the `startupTimeoutMs` cap that #setup enforces.
+	 */
+	async #awaitSteerAcceptance(previous: Turn): Promise<void> {
+		const step = this.#step;
+		if (!step) throw new Error("Antigravity CLI request ended during setup");
+		await Promise.race([
+			withTimeout(
+				previous.response.promise,
+				this.#options.steerTimeoutMs,
+				"Antigravity CLI did not accept steering",
+				this.#options.schedule,
+			),
+			step.interrupted.promise,
+		]);
 	}
 
 	#requireProcess(): AgyProcess {
@@ -749,8 +799,7 @@ export class AgyHost implements ProviderSessionState {
 		const cancelled = errorOutput("Tool call cancelled: the host stopped this turn.");
 		this.#releasePending()?.settle(cancelled);
 		this.#dropQueued(cancelled);
-		for (const waiter of this.#announcementWaiters) waiter.finish(false);
-		this.#announced.clear();
+		this.#resetAnnouncements();
 		if (this.#conversation) this.#conversation.loaded = false;
 		if (agy) {
 			agy.connection.signal.removeEventListener("abort", agy.onClosed);
@@ -785,7 +834,7 @@ export class AgyHost implements ProviderSessionState {
 			if (this.#process !== agy || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Antigravity CLI fork was interrupted");
 			conversationStorePath(this.#geminiDir, forked.sessionId);
-			this.#ownedConversations.add(forked.sessionId);
+			this.#own(forked.sessionId);
 			this.#conversation = {
 				id: forked.sessionId,
 				loaded: true,
@@ -795,6 +844,62 @@ export class AgyHost implements ProviderSessionState {
 			this.#contextTokens = 0;
 		} finally {
 			if (this.#loading === loading) this.#loading = undefined;
+		}
+	}
+
+	/**
+	 * Without a live ledger, take up the on-disk conversation the newest step ran in, as its
+	 * recorded ledger describes it; `planTurn` resumes it only while that ledger still holds.
+	 * The store may also hold the input of a prompt that failed after the ledger was recorded;
+	 * resuming then delivers that input again.
+	 */
+	#reattach(messages: readonly Message[]): boolean {
+		const id = latestConversationId(messages);
+		// Only another live conversation keeps the host. A stopped one yields, such as a fork whose first
+		// step failed before any published step named it.
+		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return false;
+		let ledger: Ledger | undefined;
+		try {
+			const from = locateConversation(this.#geminiDir, id);
+			ledger = from ? readLedger(from, id) : undefined;
+		} catch (error) {
+			logger.debug("Antigravity CLI conversation is not reattachable", { error: String(error) });
+		}
+		if (!ledger) return false;
+		if (this.#conversation?.id !== id) this.#conversation = { id, loaded: false };
+		this.#ledger = ledger;
+		this.#recorded = { conversationId: id, entries: ledger.entries.length };
+		return true;
+	}
+
+	/**
+	 * The conversation to load for `id`. Only a conversation this host created in the current account
+	 * directory loads in place; any other copy is forked in whole, so a rotated account or another session
+	 * sharing the transcript never writes the same store.
+	 */
+	#claim(id: string): string {
+		if (this.#ownedConversations.get(id) === this.#geminiDir) return id;
+		const from = locateConversation(this.#geminiDir, id);
+		if (!from) throw new Error("Antigravity CLI conversation store is missing");
+		return this.#own(forkConversation(from, id, this.#geminiDir));
+	}
+
+	#own(id: string): string {
+		this.#ownedConversations.set(id, this.#geminiDir);
+		return id;
+	}
+
+	/** Hold `transcript` as the conversation's content and record what is new in its on-disk ledger. */
+	#commitLedger(conversationId: string, transcript: readonly Message[], pendingToolCallId?: string): void {
+		const ledger: Ledger = { entries: ledgerEntries(transcript), pendingToolCallId };
+		this.#ledger = ledger;
+		const recorded = this.#recorded?.conversationId === conversationId ? this.#recorded.entries : 0;
+		try {
+			appendLedger(this.#geminiDir, conversationId, ledger, recorded);
+			this.#recorded = { conversationId, entries: ledger.entries.length };
+		} catch (error) {
+			this.#recorded = undefined;
+			logger.debug("Antigravity CLI ledger was not recorded", { error: String(error) });
 		}
 	}
 
@@ -908,7 +1013,7 @@ export class AgyHost implements ProviderSessionState {
 		} finally {
 			this.#turns.delete(turn);
 			if (this.#turn === turn) this.#turn = undefined;
-			this.#announced.clear();
+			this.#resetAnnouncements();
 		}
 		// A seeding prompt still bills its model calls; the live turn's step publishes them.
 		this.#recordUsage(turn, response.usage);
@@ -1027,7 +1132,7 @@ export class AgyHost implements ProviderSessionState {
 			if (response.stopReason !== "cancelled" || this.#turn !== turn)
 				throw new Error("Antigravity CLI cancellation was not acknowledged");
 			this.#turn = undefined;
-			this.#announced.clear();
+			this.#resetAnnouncements();
 		})();
 		return turn.cancellation;
 	}
@@ -1043,10 +1148,12 @@ export class AgyHost implements ProviderSessionState {
 		step.interrupted.reject(error);
 		step.done.reject(error);
 		this.#held = undefined;
+		const conversationId = this.#turn?.conversationId;
 		this.#interruption = this.#cancelTurn()
 			.then(
 				() => {
-					this.#ledger = { entries: ledgerEntries(step.messages) };
+					if (conversationId) this.#commitLedger(conversationId, step.messages);
+					else this.#ledger = { entries: ledgerEntries(step.messages) };
 				},
 				() => {
 					this.#ledger = undefined;
@@ -1090,13 +1197,11 @@ export class AgyHost implements ProviderSessionState {
 				"Tool call rejected; no execution occurred. Workspace tools are only available in the main conversation: return to it and call the tool there.",
 			);
 		}
+		const turn = this.#turn;
+		// The announcement orders the call after the text agy streamed before it; ACP and MCP are separate channels.
 		const announced = await this.#awaitAnnouncement(name);
 		const step = this.#step;
 		const live = step && !step.writer.done && !step.aborted ? step : undefined;
-		const conversationId = this.#conversation?.id;
-		// agy sometimes skips the tool_call announcement (seen for parallel calls to
-		// list_dir/run_command); the remaining checks still tie the call to this step.
-		if (!announced) logger.debug("Antigravity CLI tool call arrived unannounced", { tool: name });
 		// A sibling from the parked call's response queues behind it. A call while the held call is
 		// cancelling or detached cannot run: refuse it to the model instead of killing the whole request.
 		if (
@@ -1105,45 +1210,36 @@ export class AgyHost implements ProviderSessionState {
 			this.#pending.state !== "parked" &&
 			this.#turn &&
 			!this.#turn.cancelling &&
-			(callerId === undefined || callerId === conversationId)
+			(callerId === undefined || callerId === this.#conversation?.id)
 		) {
 			return errorOutput(
 				"Tool call rejected; no execution occurred. Another tool call is in progress: call tools one at a time and retry this call after it returns.",
 			);
 		}
-		const outside =
-			this.#process !== agy
-				? "the process changed"
-				: !conversationId
-					? "no conversation is loaded"
-					: callerId !== undefined && callerId !== conversationId
-						? "the call came from another conversation"
-						: !this.#turn
-							? "no turn is running"
-							: this.#turn.cancelling
-								? "the turn is cancelling"
-								: this.#pending
-									? undefined
-									: !step
-										? "no step is active"
-										: step.writer.done
-											? "the step already finished"
-											: step.aborted
-												? "the step was aborted"
-												: undefined;
-		if (outside !== undefined) {
-			logger.warn("Antigravity CLI tool call outside the active step", {
-				reason: outside,
+		const rejection = this.#rejectCall(agy, callerId, turn, step);
+		if (rejection) {
+			logger.warn("Antigravity CLI tool call rejected", {
+				reason: rejection,
 				tool: name,
-				pending: this.#pending?.state,
-				stepDone: step?.writer.done,
-				hasTurn: this.#turn !== undefined,
+				announced,
+				callerId: callerId?.slice(0, MAX_DIAGNOSTIC_TOOL_NAME),
+				conversationId: this.#conversation?.id,
+				pendingState: this.#pending?.state,
+				queued: this.#queued.length,
 			});
 			if (this.#process === agy)
 				this.#fail(
-					new Error(`Antigravity CLI requested a tool outside the active step (${outside}, tool ${name})`),
+					new Error(`Antigravity CLI requested a tool outside the active step (${rejection}, tool ${name})`),
 				);
 			return errorOutput("Tool call rejected; no execution occurred.");
+		}
+		// agy sometimes skips the tool_call announcement (seen for parallel calls to
+		// list_dir/run_command); the checks above still tie the call to this step.
+		if (!announced) {
+			logger.warn("Antigravity CLI tool call arrived before its announcement", {
+				tool: name,
+				timeoutMs: this.#options.announcementTimeoutMs,
+			});
 		}
 		const validation = validateJsonSchemaValue(tool.definition.inputSchema, args);
 		if (!validation.success) return errorOutput(describeToolArguments(tool.definition, args, validation));
@@ -1171,6 +1267,31 @@ export class AgyHost implements ProviderSessionState {
 		return result.promise;
 	}
 
+	/**
+	 * Why an MCP call from `agy`, received during `turn`, cannot run now, or undefined when it can park or queue.
+	 * A call whose turn ended while it awaited its announcement belongs to no live prompt.
+	 */
+	#rejectCall(
+		agy: AgyProcess,
+		callerId: string | undefined,
+		turn: Turn | undefined,
+		step: ActiveStep | undefined,
+	): string | undefined {
+		if (this.#process !== agy) return "process replaced";
+		const conversationId = this.#conversation?.id;
+		if (!conversationId) return "no conversation";
+		if (callerId !== undefined && callerId !== conversationId) return "foreign conversation";
+		if (!this.#turn) return "no turn";
+		if (this.#turn.cancelling) return "turn cancelling";
+		// A sibling from the parked call's response waits its turn; any other call needs a live step.
+		if (this.#pending) return this.#pending.state === "parked" ? undefined : `pending call ${this.#pending.state}`;
+		if (this.#turn !== turn) return "turn replaced";
+		if (!step) return "no step";
+		if (step.aborted) return "step aborted";
+		if (step.writer.done) return "step finished";
+		return undefined;
+	}
+
 	/** Publish `pending` as the step's tool call and hold its MCP request until omp returns the result. */
 	#park(pending: PendingCall, step: ActiveStep): void {
 		const conversationId = this.#conversation?.id;
@@ -1187,7 +1308,7 @@ export class AgyHost implements ProviderSessionState {
 			digest,
 			...(pending.agyCall ? { call: pending.agyCall } : {}),
 		});
-		this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id };
+		this.#commitLedger(conversationId, transcript, pending.call.id);
 		step.done.resolve();
 		// Its hold limit passed while queued; omp still runs it and agy receives the result in a new turn.
 		if (pending.expired) this.#detach(pending);
@@ -1201,6 +1322,14 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
+	/** A finished prompt owes no announcements; dropping them keeps one turn's misses from delaying the next. */
+	#resetAnnouncements(): void {
+		for (const waiter of this.#announcementWaiters) waiter.finish(false);
+		this.#announced.clear();
+		this.#unannounced.clear();
+	}
+
+	/** Resolves false when agy's announcement misses the timeout or the turn stops first. */
 	#awaitAnnouncement(name: string): Promise<boolean> {
 		const count = this.#announced.get(name) ?? 0;
 		if (count > 0) {
@@ -1216,7 +1345,10 @@ export class AgyHost implements ProviderSessionState {
 				result.resolve(announced);
 			},
 		};
-		const timer = this.#options.schedule(this.#options.announcementTimeoutMs, () => waiter.finish(false));
+		const timer = this.#options.schedule(this.#options.announcementTimeoutMs, () => {
+			this.#unannounced.set(name, (this.#unannounced.get(name) ?? 0) + 1);
+			waiter.finish(false);
+		});
 		this.#announcementWaiters.add(waiter);
 		return result.promise;
 	}
@@ -1247,6 +1379,11 @@ export class AgyHost implements ProviderSessionState {
 					if (this.#process?.tools.size === 0 || (update.kind && WORKSPACE_KINDS[update.kind])) {
 						this.#redirectNative();
 					}
+					return;
+				}
+				const late = this.#unannounced.get(name) ?? 0;
+				if (late > 0) {
+					this.#unannounced.set(name, late - 1);
 					return;
 				}
 				const waiter = [...this.#announcementWaiters].find(candidate => candidate.name === name);
@@ -1329,6 +1466,7 @@ export class AgyHost implements ProviderSessionState {
 	#turnEnded(turn: Turn, response: PromptResponse): void {
 		if (this.#turn !== turn || turn.cancelling) return;
 		this.#turn = undefined;
+		this.#resetAnnouncements();
 		const step = this.#step;
 		if (!step || step.writer.done || this.#pending) {
 			this.#fail(new Error("Antigravity CLI ended a turn while its tool was still parked"));
@@ -1373,7 +1511,7 @@ export class AgyHost implements ProviderSessionState {
 			digest,
 			checkpoint,
 		});
-		this.#ledger = { entries: ledgerEntries(transcript) };
+		this.#commitLedger(turn.conversationId, transcript);
 		step.done.resolve();
 	}
 
@@ -1595,6 +1733,17 @@ function agyModelValue(model: Model, effort: string | undefined, advertised: str
 
 function errorOutput(text: string): McpToolOutput {
 	return { content: [{ type: "text", text }], isError: true };
+}
+
+/** The tool name agy called for `result`; its step records agy's form when omp ran the call under another tool. */
+function agyToolName(messages: readonly Message[], result: ToolResultMessage): string {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role !== "assistant" || message.providerPayload?.type !== "antigravityCli") continue;
+		if (!message.content.some(part => part.type === "toolCall" && part.id === result.toolCallId)) continue;
+		return message.providerPayload.call?.name ?? result.toolName;
+	}
+	return result.toolName;
 }
 
 /** Whether a step has produced visible text or a tool call. */

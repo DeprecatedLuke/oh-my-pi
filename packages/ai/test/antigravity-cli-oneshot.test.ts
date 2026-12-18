@@ -55,7 +55,7 @@ describe("antigravity-cli toolless one-shot hardening and recycling", () => {
 		const receivedPrompts: ContentBlock[][] = [];
 		let promptCount = 0;
 
-		const host = new AgyHost(geminiDir, {
+		const host = new AgyHost({
 			startTransport: async (options: AgyTransportOptions) => {
 				const controller = new AbortController();
 				const connection = {
@@ -104,7 +104,7 @@ describe("antigravity-cli toolless one-shot hardening and recycling", () => {
 			systemPrompt: ["Generate a short title wrapped in <title> tags."],
 			messages: [user("Summarize the preprocessing algorithm")],
 		};
-		await host.step(model, context, { cwd: "/tmp/work" }, writer);
+		await host.step(model, context, { geminiDir, cwd: "/tmp/work" }, writer);
 
 		const append = receivedMeta[0]?.antigravity?.systemPrompt?.append;
 		expect(append).toContain("No workspace or built-in tools are available");
@@ -126,7 +126,7 @@ describe("antigravity-cli toolless one-shot hardening and recycling", () => {
 		const closedSessions: string[] = [];
 		const newSessionMeta: string[] = [];
 
-		const host = new AgyHost(geminiDir, {
+		const host = new AgyHost({
 			startTransport: async (options: AgyTransportOptions) => {
 				const controller = new AbortController();
 				const connection = {
@@ -166,7 +166,7 @@ describe("antigravity-cli toolless one-shot hardening and recycling", () => {
 		await host.step(
 			model,
 			{ systemPrompt: ["Judge whether the turn stopped unexpectedly."], messages: [user("check 1")] },
-			{ cwd: "/tmp/work", credentialVersion: "v1" },
+			{ geminiDir, cwd: "/tmp/work", credentialVersion: "v1" },
 			new StepWriter(model, new AssistantMessageEventStream()),
 		);
 		const firstConvId = host.conversationId!;
@@ -185,7 +185,7 @@ describe("antigravity-cli toolless one-shot hardening and recycling", () => {
 		await host.step(
 			model,
 			{ systemPrompt: ["Generate a concise 3-word title."], messages: [user("check 2")] },
-			{ cwd: "/tmp/work", credentialVersion: "v1" },
+			{ geminiDir, cwd: "/tmp/work", credentialVersion: "v1" },
 			new StepWriter(model, new AssistantMessageEventStream()),
 		);
 		// Must reuse the single warm ACP transport without respawning!

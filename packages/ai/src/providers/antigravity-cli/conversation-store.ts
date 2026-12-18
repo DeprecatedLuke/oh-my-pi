@@ -1,21 +1,31 @@
 /** WAL-safe agy conversation checkpoints and copy-on-rewind forks synced with agy's Branch format. */
 import { Database } from "bun:sqlite";
-import { appendFileSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isRecord, openSqliteReader } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, openSqliteReader } from "@oh-my-pi/pi-utils";
 import type { AntigravityCliCheckpoint } from "../../types";
+import type { Ledger, LedgerEntry } from "./reconcile";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DIGEST = /^[0-9a-f]{64}$/;
 const FINGERPRINT_PREFIX = "v2:";
 // CortexTrajectoryReferenceType.FORK = 2 in agy's cortex_pb.
 const REFERENCE_TYPE_FORK = 2;
+/** A conversation untouched this long is deleted; resuming its session falls back to a replay. */
+const CONVERSATION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const SWEEP_INTERVAL_MS = 24 * 60 * 60 * 1000;
+let sweepEnabled = true;
 
 interface TrajectoryMetaRow {
 	cascade_id: string;
 	trajectory_id: string;
 	trajectory_type: number;
+}
+
+/** Turn the daily sweep of idle conversations on or off for this process; hosts call it from their settings. */
+export function configureAgyConversationSweep(enabled: boolean): void {
+	sweepEnabled = enabled;
 }
 
 /** Store path of a validated ACP conversation UUID; never accepts path components. */
@@ -28,6 +38,46 @@ export function conversationStorePath(geminiDir: string, id: string): string {
 function checkpointRecordPath(geminiDir: string, id: string): string {
 	if (!UUID.test(id)) throw new Error("Invalid Antigravity CLI conversation id");
 	return path.join(geminiDir, "omp-checkpoints", `${id}.jsonl`);
+}
+
+/**
+ * Delete conversations no store, WAL or ledger write touched within the retention window, across every
+ * account directory under the agy root. Runs at most once per interval for all processes sharing the root.
+ */
+export async function sweepConversations(root: string, now = Date.now()): Promise<void> {
+	if (!sweepEnabled) return;
+	const marker = path.join(root, "conversations-swept");
+	try {
+		if (now - (await fs.stat(marker)).mtimeMs < SWEEP_INTERVAL_MS) return;
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+	await Bun.write(marker, "");
+	for (const account of await fs.readdir(root, { withFileTypes: true })) {
+		if (!account.isDirectory()) continue;
+		const geminiDir = path.join(root, account.name);
+		let files: string[];
+		try {
+			files = await fs.readdir(path.join(geminiDir, "antigravity-cli", "conversations"));
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		for (const file of files) {
+			const id = file.endsWith(".db") ? file.slice(0, -3) : undefined;
+			if (!id || !UUID.test(id)) continue;
+			const store = conversationStorePath(geminiDir, id);
+			const touched = await Promise.all(
+				["", "-wal", ".ledger"].map(suffix =>
+					fs.stat(`${store}${suffix}`).then(
+						stat => stat.mtimeMs,
+						() => 0,
+					),
+				),
+			);
+			if (now - Math.max(...touched) >= CONVERSATION_TTL_MS) await deleteConversation(geminiDir, id);
+		}
+	}
 }
 
 /** Read and record a nonempty turn-end checkpoint bound to this exact transcript digest. */
@@ -95,90 +145,90 @@ export function inspectConversationCheckpoint(
 }
 
 /**
- * Fork only high-water marks previously recorded for the matching source and transcript.
+ * Fork conversation `sourceId` from account directory `from` into `to` under a new id: whole, or rewound
+ * to a checkpoint previously recorded for the matching transcript. agy stores carry no account identity.
  * VACUUM INTO includes the source WAL. All truncation and identity changes affect only the copy,
  * matching agy's native `dbTrajectory.Branch` layout (`trajectory_meta`, `parent_references`,
  * `trajectory_metadata_blob`, and truncated step/metadata tables).
  */
 export function forkConversation(
-	geminiDir: string,
+	from: string,
 	sourceId: string,
-	checkpoint: AntigravityCliCheckpoint,
-	digest: string,
+	to: string,
+	at?: { checkpoint: AntigravityCliCheckpoint; digest: string },
 ): string {
-	assertCheckpoint(checkpoint);
-	const store = conversationStorePath(geminiDir, sourceId);
-	const fingerprint = recordedFingerprint(geminiDir, sourceId, store, checkpoint, digest);
-	if (!DIGEST.test(digest) || !fingerprint) {
-		throw new Error("Antigravity CLI checkpoint was not recorded for this transcript");
+	const store = conversationStorePath(from, sourceId);
+	let fingerprint: string | undefined;
+	if (at) {
+		assertCheckpoint(at.checkpoint);
+		fingerprint = recordedFingerprint(from, sourceId, store, at.checkpoint, at.digest);
+		if (!DIGEST.test(at.digest) || !fingerprint) {
+			throw new Error("Antigravity CLI checkpoint was not recorded for this transcript");
+		}
 	}
 	const forkId = crypto.randomUUID();
-	const target = conversationStorePath(geminiDir, forkId);
+	const target = conversationStorePath(to, forkId);
 	try {
-		// Not query-only: SQLite refuses `VACUUM INTO` on a query-only connection.
-		const source = openSqliteReader(store, { queryOnly: false });
-		try {
-			assertIdentity(source, sourceId);
-			source.run("VACUUM INTO ?", [target]);
-		} finally {
-			source.close();
-		}
-		let forkFingerprint: string;
+		mkdirSync(path.dirname(target), { recursive: true });
+		vacuumInto(store, sourceId, target);
+		let forkFingerprint: string | undefined;
 		const fork = new Database(target, { readwrite: true, create: false });
 		try {
 			forkFingerprint = fork.transaction(() => {
 				const meta = assertIdentity(fork, sourceId);
-				const current = highWaterMarks(fork);
-				if (
-					checkpoint.steps > current.steps ||
-					checkpoint.generations > current.generations ||
-					checkpoint.executions > current.executions
-				) {
-					throw new Error("Antigravity CLI checkpoint exceeds its conversation store");
-				}
-				if (prefixFingerprint(fork, checkpoint) !== fingerprint) {
-					throw new Error("Antigravity CLI checkpoint history no longer matches its recorded state");
-				}
-				const branchStepIndex = checkpoint.steps - 1;
-				const lastStepRow = fork
-					.query<{ step_type: number }, [number]>("SELECT step_type FROM steps WHERE idx = ?")
-					.get(branchStepIndex);
-				const lastStepType = lastStepRow?.step_type ?? 0;
+				if (at) {
+					const { checkpoint } = at;
+					const current = highWaterMarks(fork);
+					if (
+						checkpoint.steps > current.steps ||
+						checkpoint.generations > current.generations ||
+						checkpoint.executions > current.executions
+					) {
+						throw new Error("Antigravity CLI checkpoint exceeds its conversation store");
+					}
+					if (prefixFingerprint(fork, checkpoint) !== fingerprint) {
+						throw new Error("Antigravity CLI checkpoint history no longer matches its recorded state");
+					}
+					const branchStepIndex = checkpoint.steps - 1;
+					const lastStepRow = fork
+						.query<{ step_type: number }, [number]>("SELECT step_type FROM steps WHERE idx = ?")
+						.get(branchStepIndex);
+					const lastStepType = lastStepRow?.step_type ?? 0;
 
-				// Keep ancestor references up to the branch point and append the parent reference,
-				// matching agy's CalculateParentReferences + SetParentRefs.
-				const existingRefs = fork
-					.query<{ idx: number; data: Uint8Array }, []>("SELECT idx, data FROM parent_references ORDER BY idx")
-					.all();
-				const keptRefs = existingRefs
-					.map(row => row.data)
-					.filter(data => {
-						const refStep = readParentReferenceStepIndex(data);
-						return refStep === undefined || refStep <= branchStepIndex;
-					});
-				keptRefs.push(
-					encodeParentReference({
-						trajectoryId: meta.trajectory_id,
-						stepIndex: branchStepIndex,
-						trajectoryType: meta.trajectory_type,
-						stepType: lastStepType,
-						referenceType: REFERENCE_TYPE_FORK,
-						conversationId: sourceId,
-					}),
-				);
-				fork.run("DELETE FROM parent_references");
-				for (let idx = 0; idx < keptRefs.length; idx++) {
-					fork.run("INSERT INTO parent_references (idx, data) VALUES (?, ?)", [idx, keptRefs[idx]!]);
-				}
+					// Keep ancestor references up to the branch point and append the parent reference,
+					// matching agy's CalculateParentReferences + SetParentRefs.
+					const existingRefs = fork
+						.query<{ idx: number; data: Uint8Array }, []>("SELECT idx, data FROM parent_references ORDER BY idx")
+						.all();
+					const keptRefs = existingRefs
+						.map(row => row.data)
+						.filter(data => {
+							const refStep = readParentReferenceStepIndex(data);
+							return refStep === undefined || refStep <= branchStepIndex;
+						});
+					keptRefs.push(
+						encodeParentReference({
+							trajectoryId: meta.trajectory_id,
+							stepIndex: branchStepIndex,
+							trajectoryType: meta.trajectory_type,
+							stepType: lastStepType,
+							referenceType: REFERENCE_TYPE_FORK,
+							conversationId: sourceId,
+						}),
+					);
+					fork.run("DELETE FROM parent_references");
+					for (let idx = 0; idx < keptRefs.length; idx++) {
+						fork.run("INSERT INTO parent_references (idx, data) VALUES (?, ?)", [idx, keptRefs[idx]!]);
+					}
 
-				fork.run("DELETE FROM steps WHERE idx >= ?", [checkpoint.steps]);
-				fork.run("DELETE FROM gen_metadata WHERE idx >= ?", [checkpoint.generations]);
-				fork.run("DELETE FROM executor_metadata WHERE idx >= ?", [checkpoint.executions]);
-				if (hasTable(fork, "battle_mode_infos")) {
-					fork.run("DELETE FROM battle_mode_infos");
+					fork.run("DELETE FROM steps WHERE idx >= ?", [checkpoint.steps]);
+					fork.run("DELETE FROM gen_metadata WHERE idx >= ?", [checkpoint.generations]);
+					fork.run("DELETE FROM executor_metadata WHERE idx >= ?", [checkpoint.executions]);
+					if (hasTable(fork, "battle_mode_infos")) {
+						fork.run("DELETE FROM battle_mode_infos");
+					}
 				}
-				const newTrajectoryId = crypto.randomUUID();
-				fork.run("UPDATE trajectory_meta SET cascade_id = ?, trajectory_id = ?", [forkId, newTrajectoryId]);
+				fork.run("UPDATE trajectory_meta SET cascade_id = ?, trajectory_id = ?", [forkId, crypto.randomUUID()]);
 
 				if (hasTable(fork, "trajectory_metadata_blob")) {
 					const blobRow = fork
@@ -193,30 +243,107 @@ export function forkConversation(
 						fork.run("UPDATE trajectory_metadata_blob SET data = ? WHERE id = 'main'", [patched]);
 					}
 				}
-				return prefixFingerprint(fork, checkpoint);
+				return at ? prefixFingerprint(fork, at.checkpoint) : undefined;
 			})();
 		} finally {
 			fork.close();
 		}
-		appendCheckpointRecord(geminiDir, forkId, { digest, checkpoint, fingerprint: forkFingerprint });
+		if (at && forkFingerprint) {
+			appendCheckpointRecord(to, forkId, {
+				digest: at.digest,
+				checkpoint: at.checkpoint,
+				fingerprint: forkFingerprint,
+			});
+		} else {
+			// Identical step, reference and metadata rows keep every recorded checkpoint valid in the copy.
+			copyCheckpointRecords(from, sourceId, store, to, forkId);
+		}
 		return forkId;
 	} catch (error) {
 		for (const suffix of ["", "-wal", "-shm", ".checkpoints"]) rmSync(`${target}${suffix}`, { force: true });
-		rmSync(checkpointRecordPath(geminiDir, forkId), { force: true });
+		rmSync(checkpointRecordPath(to, forkId), { force: true });
 		throw error;
 	}
 }
 
-/** Remove only the validated conversation's store, checkpoint records and per-conversation artifacts. */
+/** The account directory, `geminiDir` first, then its siblings under the same agy root, that holds conversation `id`. */
+export function locateConversation(geminiDir: string, id: string): string | undefined {
+	if (existsSync(conversationStorePath(geminiDir, id))) return geminiDir;
+	const root = path.dirname(geminiDir);
+	let accounts: string[];
+	try {
+		accounts = readdirSync(root);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	for (const account of accounts) {
+		const dir = path.join(root, account);
+		if (existsSync(conversationStorePath(dir, id))) return dir;
+	}
+	return undefined;
+}
+
+/** Record that the conversation holds `ledger`, whose entries before `at` were already recorded. */
+export function appendLedger(geminiDir: string, id: string, ledger: Ledger, at: number): void {
+	const record = { at, entries: ledger.entries.slice(at), pending: ledger.pendingToolCallId };
+	// Leading newline: a record never joins a torn one left by an interrupted append.
+	appendFileSync(`${conversationStorePath(geminiDir, id)}.ledger`, `\n${JSON.stringify(record)}\n`, {
+		mode: 0o600,
+	});
+}
+
+/** The last ledger recorded for the conversation; torn records are skipped, gaps end it. */
+export function readLedger(geminiDir: string, id: string): Ledger | undefined {
+	let records: string;
+	try {
+		records = readFileSync(`${conversationStorePath(geminiDir, id)}.ledger`, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	let ledger: Ledger | undefined;
+	for (const line of records.split("\n")) {
+		if (!line) continue;
+		let record: unknown;
+		try {
+			record = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (!isRecord(record) || !Array.isArray(record.entries)) break;
+		const entries = ledger?.entries ?? [];
+		const at = record.at;
+		if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0 || at > entries.length) break;
+		entries.length = at;
+		for (const entry of record.entries as LedgerEntry[]) entries.push(entry);
+		ledger = { entries, pendingToolCallId: typeof record.pending === "string" ? record.pending : undefined };
+	}
+	return ledger;
+}
+
+/** Remove only the validated conversation's store, host sidecars and per-conversation artifacts. */
 export async function deleteConversation(geminiDir: string, id: string): Promise<void> {
 	const store = conversationStorePath(geminiDir, id);
 	const appDir = path.join(geminiDir, "antigravity-cli");
 	await Promise.all([
-		...["", "-wal", "-shm", ".checkpoints"].map(suffix => fs.rm(`${store}${suffix}`, { force: true })),
+		...["", "-wal", "-shm", ".checkpoints", ".ledger"].map(suffix => fs.rm(`${store}${suffix}`, { force: true })),
 		fs.rm(checkpointRecordPath(geminiDir, id), { force: true }),
 		fs.rm(path.join(appDir, "brain", id), { recursive: true, force: true }),
 		fs.rm(path.join(appDir, "annotations", `${id}.pbtxt`), { force: true }),
 	]);
+}
+
+/** WAL-inclusive copy of a validated store. */
+function vacuumInto(store: string, id: string, target: string): void {
+	// Not query-only: SQLite refuses `VACUUM INTO` on a query-only connection.
+	const source = openSqliteReader(store, { queryOnly: false });
+	try {
+		assertIdentity(source, id);
+		source.run("VACUUM INTO ?", [target]);
+	} finally {
+		source.close();
+	}
 }
 
 function appendCheckpointRecord(
@@ -227,6 +354,25 @@ function appendCheckpointRecord(
 	const file = checkpointRecordPath(geminiDir, id);
 	mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
 	appendFileSync(file, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+}
+
+/** Carry the source's checkpoint records, current and legacy, over to an unmodified copy. */
+function copyCheckpointRecords(from: string, sourceId: string, store: string, to: string, forkId: string): void {
+	let records = "";
+	for (const candidate of [`${store}.checkpoints`, checkpointRecordPath(from, sourceId)]) {
+		let text: string;
+		try {
+			text = readFileSync(candidate, "utf8");
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		records += text.endsWith("\n") || text.length === 0 ? text : `${text}\n`;
+	}
+	if (records.length === 0) return;
+	const file = checkpointRecordPath(to, forkId);
+	mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+	appendFileSync(file, records, { mode: 0o600 });
 }
 
 function assertCheckpoint(value: AntigravityCliCheckpoint): void {
@@ -338,7 +484,6 @@ function nextIndex(db: Database, table: "steps" | "gen_metadata" | "executor_met
 	const row = db.query<{ next: number }, []>(`SELECT coalesce(max(idx) + 1, 0) AS next FROM ${table}`).get();
 	return row?.next ?? 0;
 }
-
 function encodeVarint(value: number | bigint): Uint8Array {
 	let remaining = typeof value === "bigint" ? value : BigInt(value);
 	if (remaining < 0n) remaining = BigInt.asUintN(64, remaining);

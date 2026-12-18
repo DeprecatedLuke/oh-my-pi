@@ -1,3 +1,4 @@
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
 	AudioContent,
@@ -25,6 +26,12 @@ declare module "@oh-my-pi/pi-agent-core" {
 }
 
 export const SKILL_PROMPT_MESSAGE_TYPE = "skill-prompt";
+
+/**
+ * Custom message type of a request a /btw side answer passed to the main agent (`<inject>`): the user's words,
+ * delivered and attributed like their own steer, shown as `btw → main` rather than a user bubble.
+ */
+export const BTW_INJECT_MESSAGE_TYPE = "btw-inject";
 
 export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
 
@@ -70,6 +77,25 @@ export interface LiveDelegationDetails {
 
 /** Session custom entry (outside LLM context) recording one finished voice turn: `{ role, text, delegationId? }`. */
 export const LIVE_TRANSCRIPT_ENTRY_TYPE = "live-transcript";
+
+/** The UI-only projection of a finished voice turn, never a coding-agent user or assistant message. */
+export type LiveTranscriptMessage = CustomMessage<LiveTurn["role"]> & {
+	customType: typeof LIVE_TRANSCRIPT_ENTRY_TYPE;
+	content: string;
+	display: true;
+	excludeFromContext: true;
+};
+
+export function isLiveTranscriptMessage(message: AgentMessage): message is LiveTranscriptMessage {
+	return (
+		message.role === "custom" &&
+		message.customType === LIVE_TRANSCRIPT_ENTRY_TYPE &&
+		message.display === true &&
+		message.excludeFromContext === true &&
+		typeof message.content === "string" &&
+		(message.details === "user" || message.details === "assistant")
+	);
+}
 
 /** Session custom entry (outside LLM context) recording a live call's start or end: `{ event, voice, model, error? }`. */
 export const LIVE_CALL_ENTRY_TYPE = "live-call";
@@ -381,7 +407,8 @@ export function isUserInvokedSkillPrompt(message: CustomMessage): boolean {
 export function isUserTurnInitiator(message: CustomMessage): boolean {
 	return (
 		isUserInvokedSkillPrompt(message) ||
-		(message.customType === COLLAB_PROMPT_MESSAGE_TYPE && message.attribution === "user")
+		((message.customType === COLLAB_PROMPT_MESSAGE_TYPE || message.customType === BTW_INJECT_MESSAGE_TYPE) &&
+			message.attribution === "user")
 	);
 }
 

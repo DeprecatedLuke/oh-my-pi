@@ -70,6 +70,7 @@ const OPTION_TIERS = {
 	kimiApiFormat: "gateway",
 	syntheticApiFormat: "gateway",
 	preferWebsockets: "gateway",
+	deltaTunnel: "gateway",
 	streamFunctionCallArguments: "gateway",
 	maxHttpAttempts: "gateway",
 	maxRetryDelayMs: "gateway",
@@ -116,6 +117,8 @@ const OPTION_TIERS = {
 	dumpRefusals: "server",
 	// Sandboxing protects the host that runs agy; a caller cannot turn it off.
 	agySandbox: "server",
+	// Lets text the model writes run as a tool call: the host's decision, never a caller's.
+	textToolCalls: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];

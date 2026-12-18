@@ -6,6 +6,7 @@
  */
 import * as path from "node:path";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type {
 	Context,
@@ -17,6 +18,7 @@ import type {
 } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
+import { sweepConversations } from "./antigravity-cli/conversation-store";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
 import { AgyHost, agyToolsKey } from "./antigravity-cli/host";
 import { StepWriter } from "./antigravity-cli/step-writer";
@@ -29,7 +31,6 @@ export interface AntigravityCliOptions extends StreamOptions {
 
 interface RetainedHost {
 	host: AgyHost;
-	account: string;
 	idle?: NodeJS.Timeout;
 	/** When the host first started waiting with an unresolved turn; bounded by MAX_PENDING_MS. */
 	idleSince?: number;
@@ -69,7 +70,6 @@ function ensureExitCleanupHook(): void {
 
 function checkoutOneShotHost(
 	account: string,
-	directory: string,
 	cwd: string,
 	toolsKey: string,
 	credentialVersion: string | undefined,
@@ -86,7 +86,7 @@ function checkoutOneShotHost(
 			return entry.host;
 		}
 	}
-	const host = new AgyHost(directory);
+	const host = new AgyHost();
 	pooledHostAccounts.set(host, account);
 	return host;
 }
@@ -186,8 +186,9 @@ export async function withIsolatedAntigravitySession<T>(
 	}
 }
 
-function isSessionKey(key: string, sessionId: string): boolean {
-	return key.startsWith("antigravity-acp:") && key.endsWith(`:${sessionId}`);
+/** One host per session: an account rotation moves its conversation along instead of reseeding it. */
+function sessionKey(sessionId: string): string {
+	return `antigravity-acp:${sessionId}`;
 }
 
 /** Fingerprints of messages already held by this session's active Antigravity conversation. */
@@ -197,10 +198,8 @@ export function antigravityCliReplayedDigests(
 	sessionId: string,
 ): ReadonlySet<string> | undefined {
 	if (model?.api !== "antigravity-acp") return undefined;
-	for (const [key, state] of sessions) {
-		if (state instanceof AgyHost && isSessionKey(key, sessionId)) return state.replayedDigests();
-	}
-	return undefined;
+	const state = sessions.get(sessionKey(sessionId));
+	return state instanceof AgyHost ? state.replayedDigests() : undefined;
 }
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
@@ -232,10 +231,15 @@ async function runStep(
 ): Promise<void> {
 	options.signal?.throwIfAborted();
 	if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
+	const root = agyGeminiDir();
+	sweepConversations(root).catch(error =>
+		logger.debug("Antigravity CLI conversation sweep failed", { error: String(error) }),
+	);
 	const account = agyCredentialKey(options.apiKey);
-	const directory = path.join(agyGeminiDir(), account);
+	const directory = path.join(root, account);
 	await stageAgyCredentials(options.apiKey, directory);
 	const stepOptions = {
+		geminiDir: directory,
 		cwd: options.cwd,
 		reasoning: options.reasoning,
 		signal: options.signal,
@@ -243,8 +247,7 @@ async function runStep(
 		sandbox: options.agySandbox,
 	};
 	const sessions = options.providerSessionState;
-	const sessionId = options.sessionId ?? "default";
-	const key = `antigravity-acp:${account}:${sessionId}`;
+	const key = sessionKey(options.sessionId ?? "default");
 	const cwd = stepOptions.cwd ?? process.cwd();
 	if (sessions) {
 		const existing = sessions.get(key);
@@ -252,18 +255,9 @@ async function runStep(
 			existing instanceof AgyHost
 				? existing
 				: pooledOneShotMaps.has(sessions)
-					? checkoutOneShotHost(account, directory, cwd, agyToolsKey(context.tools), stepOptions.credentialVersion)
-					: new AgyHost(directory);
+					? checkoutOneShotHost(account, cwd, agyToolsKey(context.tools), stepOptions.credentialVersion)
+					: new AgyHost();
 		if (host !== existing) sessions.set(key, host);
-		// Account rotation or a helper stream must not leave the previous account's
-		// ACP process resident for this session; close() kills the process but keeps
-		// the on-disk history forkable for a later restore.
-		for (const [candidate, state] of sessions) {
-			if (candidate !== key && isSessionKey(candidate, sessionId) && state instanceof AgyHost) {
-				sessions.delete(candidate);
-				state.close();
-			}
-		}
 		await host.step(model, context, stepOptions, writer);
 		return;
 	}
@@ -276,23 +270,23 @@ async function runStep(
 	let implicitKey = options.sessionId ? key : undefined;
 	if (!implicitKey && payload?.type === "antigravityCli") {
 		for (const [candidate, entry] of implicitSessions) {
-			if (entry.account === account && entry.host.conversationId === payload.conversationId) {
+			if (entry.host.conversationId === payload.conversationId) {
 				implicitKey = candidate;
 				break;
 			}
 		}
 	}
 	const isEphemeralOneShot = implicitKey === undefined;
-	implicitKey ??= `${account}:request:${crypto.randomUUID()}`;
+	implicitKey ??= `request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
 	clearTimeout(retained?.idle);
 	delete retained?.idleSince;
 	const host =
 		retained?.host ??
 		(isEphemeralOneShot
-			? checkoutOneShotHost(account, directory, cwd, agyToolsKey(context.tools), stepOptions.credentialVersion)
-			: new AgyHost(directory));
-	const entry = retained ?? { host, account };
+			? checkoutOneShotHost(account, cwd, agyToolsKey(context.tools), stepOptions.credentialVersion)
+			: new AgyHost());
+	const entry = retained ?? { host };
 	// Register before publishing any terminal event: callers can immediately
 	// start the next stream when toolUse resolves, before our finally runs.
 	implicitSessions.set(implicitKey, entry);

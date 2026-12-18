@@ -216,7 +216,7 @@ const NON_ASCII_RE = /[^\x00-\x7F]/;
 /** Distinct placeholder prefixes whose regex verdict is memoized; forged prefixes beyond this are just re-tested. */
 const MAX_PREFIX_REGEX_MEMO = 4096;
 
-/** Distinct shared-values contents remembered at once; see `#sharedEpoch`. */
+/** Distinct shared-values contents remembered at once; see {@link SecretObfuscator.sharedEpoch}. */
 const MAX_SHARED_EPOCHS = 64;
 
 /**
@@ -1022,7 +1022,7 @@ export class SecretObfuscator {
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
 		const batch = this.#batchScans;
 		if (!batch) return this.#obfuscateNow(text, sharedValues);
-		const epoch = this.#sharedEpoch(sharedValues);
+		const epoch = this.sharedEpoch(sharedValues);
 		const revision = this.#revision.value;
 		const memo = batch.entries.get(text);
 		// The set may grow after this call; revalidation compares the contents the epoch names.
@@ -1161,7 +1161,12 @@ export class SecretObfuscator {
 		return snapshot;
 	}
 
-	#sharedEpoch(values: ReadonlySet<string>): number | undefined {
+	/**
+	 * Identifies the contents of a shared-values set within this obfuscator:
+	 * 0 when empty, equal for equal {@link SecretValueSet}s while cached,
+	 * undefined (not memoizable) for other sets.
+	 */
+	sharedEpoch(values: ReadonlySet<string>): number | undefined {
 		if (values.size === 0) return 0;
 		if (!(values instanceof SecretValueSet)) return undefined;
 		const key = values.contentKey;

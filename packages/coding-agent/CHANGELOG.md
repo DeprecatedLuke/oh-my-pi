@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.2] - 2026-12-18
+
 ### Added
 
 - Added `providers.antigravity-cli.sandbox` (default on) to run agy without bubblewrap; when bwrap is missing or cannot start, agy now runs unsandboxed with a logged warning instead of failing
@@ -47,145 +49,212 @@
 - `composer.bar` (Settings › Appearance › Composer › Composer Bar) chooses and orders what Tern's composer bar shows
 - `glob` accepts `!glob` exclusion entries (`src/**/*.ts;!**/*.test.ts`) like `grep`; excluded folders are not walked
 - Extension select options take an `icon` (`file`, `lock`, `eye`, …) drawn before the label in the terminal and in Tern; the large-paste menu shows one per choice
+- Added `tools.textToolCalls` (on by default). Turn it off to prevent model-generated text from running as tool calls, including text calls from DeepSeek, Kimi K2, and Qwen on Ollama, in-band calls via `tools.format`, and inline edit recovery. These calls are reported as failed without running. When enabled, recovery may still mistake quoted content for an intended call.
+- Set `steeringTarget` to `aside` to get immediate answers in the agent’s voice without interrupting its work. Requests that require action are forwarded as steering messages, and any unanswered messages are passed to the agent unchanged when it finishes.
+- `/btw` can use read-only `read`, `grep`, and `glob` tools when the conversation doesn’t contain the answer, without changing the main agent’s files or state.
+- `/live` voice calls now support Stencil Cloud, billed to your omp pass, without an OpenAI Codex login. Set `live.provider` to `codex` or `stencil` to choose a service, or keep the default `auto` to use Codex when signed in and Stencil Cloud otherwise. On Stencil Cloud, the assistant’s turn ends after a short silence even if you don’t speak.
 
 ### Changed
 
-- In `/live`, requests handed to the agent read "delegated to agent", the voice's replies are labeled, and your finished spoken turns appear in the transcript
-- The `/live` voice speaks in a warmer, more natural style and asks the agent's questions one at a time
-- `/live` uses the voice selected in your ChatGPT account unless `live.voice` names one; `live.voice` takes a voice's name or id (`sol` and `glimmer` are the same voice), and the RPC `live_start`/`live_connect` results carry `voice` only when one was chosen
-- `/new`, `/clear` and extension-started sessions no longer print a "New session started" line
-- Rewinding no longer shows a "Rewound N turns" toast with Undo; the path it leaves stays a branch you can return to in `/tree`
-- Closing a `/debug` viewer (recent logs, raw SSE stream) returns to the session instead of reopening the debug menu
-- When one bash run or eval cell has 10 or more file previews, they share one expandable card with per-file line counts. Smaller edits keep their individual diffs.
-- In Tern, queued and steering messages show above the working row and its background jobs instead of between them and the composer
-- In Tern, an ask form's Other answer is typed right in its row instead of in a field under the options that showed it a second time
-- In Tern, Background jobs uses scrollable tabs; use a running job’s × to cancel it, and read its command and output together below.
-- In Tern, queued messages drop the "2 queued" count and show Edit once, on the first message
-- Back-to-back `wait` calls read as one card that counts the waits and keeps one clock, instead of a row per wait
-- In Tern, a wait that ran out with nothing new shows a struck-through stopwatch and no longer unfolds to its idle note
-- Agent and job chips in replies appear only where the agent writes `agent://<id>` or `proc://<id>`; a word that matches an agent or job name, including an old one, stays plain text
-- Checking reset credits for OpenAI Codex accounts reused the cached usage snapshot instead of polling usage again
-- MCP resource mentions and the Integrations scope of the `@` palette show a link icon instead of a plug
-- In the terminal, the `@` palette's category tabs sit inside a dim rule above the list, so they no longer read as a list row
-- Tool commands a bash call ran no longer show a `(no output)` line, and in the terminal take one row each (the tool's icon, name and arguments) instead of a checkmark card with an arguments row
-- Computer use and Browser use mention chips read "Computer use" and "Browser use" with their palette icons, instead of `computer` and `browser` with a plug
-- In Tern, the paste menu, secret detection, confirmations and extension selectors and prompts appear right above the composer instead of replacing it: the composer folds to one row with your draft under the question (click it to keep typing) and opens again once you answer. Selectors are a card with Cancel and Select, and yes/no questions a single row with their answers as buttons
-- Confirmations you trigger yourself (clearing the prompt, exiting, stopping a turn, deleting a session, forking, dropping a goal, leaving plan mode) no longer post a "waiting for you" notification
-- A pasted secret is asked about in one prompt that shows its first and last characters around a censored middle: Enter keeps it hidden for this session, typing a name first saves it as `@s:<name>`, ↓ picks Not a secret, and Esc now pastes it as ordinary text
-- In Tern, a tool approval rises out of the composer like the other questions, the composer folded to your draft under it: the call shows as a small terminal (the tool's icon, then `$` and the command drawn as the chat draws it), each choice appears once, and Show all appears only when the full call holds more
-- A compaction queued for your next message is a mark on the context line at its target, with the part it cuts dashed (press Backspace at the start of the draft, or in Tern click the mark, to cancel), instead of a label in front of your draft; Tern's `skips ask` chip is gone too, since Send already reads Skip & send
-- In the terminal, the status line shows the draft's mode in place of the omp brand, and its leading `!`, `$` or `?` takes the mode's color: bash and python drafts as their language icon (dimmed for a `!!` or `$$` run kept from the model), `/btw` drafts and follow-ups as `btw`, tangents as their id
-- Mid-conversation changes to the system prompt or tool definitions (settings edits, new skills, MCP servers, tool toggles) no longer rewrite the cached request prefix while the model's prompt cache is warm: the model is told what changed, and the change reaches its context at the next refresh — when the cache has gone cold, when history is rewritten (compaction, shake, Spotlight), on plan/vibe mode changes, or right away with `/refresh`, which costs one cache break; `context.applyToolChangesImmediately` applies tool and MCP changes at once, breaking the cache each time. `/reload-plugins` no longer forces a refresh. A settings edit that waits says so. Security and privacy settings (`security.enabled`, Hide Secrets, `images.blockImages`) still apply immediately. Models whose prompt cache does not expire (ChatGPT sign-in) apply every change immediately. A change that lands while a reply is still streaming waits like one made on a warm cache, except while the session's first request is under way. A resumed session keeps the prompt and tool definitions it was cached with; after an omp update it re-renders them once and breaks the cache only if they changed
-- Bash commands in Tern's omp chats color their flags, paths, quoted strings and numbers, not just command names
-- After you switch an agent's model, the Agent Hub and Tern's agent tray name the new model right away, with "(was …)" until it answers
-- `edit` fuzzy matching forgives only whitespace and punctuation, never different words, numbers or letter case, and says when it matched approximately
-- `edit` picks the match covering whole lines at the find's indentation instead of reporting it ambiguous, and says when a replacement changed only part of a line
-- A partly applied `edit` is reported as an error that still shows the applied diff, so rejected hunks don't go unnoticed
-- `edit` rejects unknown `@@:` header rows (`@@:mv`, a bare `@@:`) instead of writing them into the file; prefix `\` to keep one as text
-- `lsp` on a file in a linked worktree or ovnfs checkout of the session's repository runs against a language server rooted at that checkout instead of warning that only the session checkout is indexed
-- When the judge answers no filename batch in time, `find` skips passage scoring and gives verification the remaining time; concurrent `find` calls in a session share one limit of 16 judge requests
-- The system prompt lists MCP tool commands by their runnable `mcp__…` name, so agents stop running the MCP tool's own name in bash
-- Bash refuses `o2ctl` and tool commands in `name` services and `pty` commands with a clear error instead of "command not found"
-- `history://` and `session://` `?detail=` accept a global level combined with per-kind overrides (`brief,user:full`)
-- URL reads don't follow a delayed meta refresh to another host, say when a refresh was followed or a linked document stood in for an empty page, and take an `llms.txt` index only from the page's own directory
-- When `read` falls back to fetching a URL with its line selector included, the output says so and names the URL it read
-- Ask forms take a note on any answer, chosen or not, with room for several lines (⇧⏎), and in Tern the note opens under its answer
-- `/debug` rows lead with an icon per tool, in the terminal and in Tern, where the menu opens as the same card over the composer as other menus
-- Provider labels use friendly names in model pickers, account screens, and usage reports, falling back to the provider ID for unknown providers
-- The terminal's `/switch` picker shows model display names followed by their providers, searches by name or ID, and shows the highlighted model's exact `provider/id` below the list
-- Searching `/tree` for Spotlight finds entries labeled “Spotlit”
-
-### Removed
-
-- The `provider.appendOnlyContext` setting: every session now keeps its system prompt and tool specs stable across turns, so provider prompt caches hit without opting in; an existing value in your config is dropped on load
-- The `system-prompt-digest` session entry; sessions now record the prompt and tool definitions they were sent with as `committed-head` entries
-- A stalled request's status line shows only what the request is doing; its provider and model moved into the expanded details
-- In Tern, edit and AST edit diffs still streaming in stay inline until complete, instead of flipping from side by side to inline when a long line arrives
-- The Cancel and Select buttons under menus over Tern's composer; Enter picks and Esc cancels
-- Status messages that only repeated what is already on screen: `--restore` with nothing to resume or only the turn to resume, "Resumed session", "Retrying the turn", "Navigated to selected point", "Sent queued message", "Fallback succeeded", "Transcribing...", "Naming background tan…", "Continuing with <model>", "Plan updated in external editor", "Aborting the request to retry it", extension reload/branch notices, and "… cancelled" after you dismiss a prompt; `/loop`, `/vibe` and `/precise` now just say the mode is enabled
+- Steering messages from `/btw`, including those sent via `app.btw.inject`, now appear in the transcript as `btw → main` rather than as your own messages.
+- MCP servers above `mcp.namespaceThreshold` (12 tools by default) now expose a single `mcp-<server>` Bash command with subcommands and a server namespace in eval, instead of one command per tool. Tools are grouped by name prefix, with documentation available on demand.
 
 ### Fixed
 
-- `/live` no longer marks the window ready or sends a completion notification after every delegated turn
-- In `/live`, short answers like "yes" reach the agent with the spoken exchange they answer, so it stops re-asking questions you already answered
-- In `/live`, an answer the agent finished while you kept talking is spoken right away instead of after the whole run
-- `/live` no longer plays 120 ms of synthesized noise when the server sends an empty audio packet
-- `/live` speech no longer has short pauses mid-sentence on Wi-Fi: playback buffers more when the network gets jumpy, adjusting only in the pauses between sentences
-- An unavailable `live.voice` (such as `marin`) fails right away with the list of available voices instead of timing out after 20 s
-- Switching to a subagent and back no longer repeats the Google AI Ultra plan notice in the main chat
-- In Tern, reading an SVG shows the drawing in the gallery and on hover instead of a file chip, even when the agent read the source as text
-- Fewer prompt-cache breaks when a tool result arrives after a request already went out without it: the result now follows the conversation instead of rewriting the earlier placeholder
-- Turning Hide Secrets on or off mid-session now updates the model's instructions on the next request, as `security.enabled` does, instead of waiting for the prompt cache to go cold
-- Auto-learn capture turns send the same tool definitions as the main conversation, so they reuse its prompt cache while a tool change is still held
-- With `inlineToolDescriptors` on, a tool enabled mid-session is no longer sent without its description: the change waits for the next refresh like other held changes
-- A workpool worker moving between batches and idle turns keeps its prompt cache: its `yield` keeps the workpool schema for the worker's whole life, and a yield outside a batch is refused with an error
-- Switching back to a model whose prompt cache is still warm resends images in the form that model cached them in
-- Slash commands typed in a focused subagent view (`/session`, `/context`, `/tools`, `/dump`, `/todo`, `/advisor`, `/memory`, `/share`, `/rename`, `/fast`, …) show the same panels and replies as in the main view, for that subagent, instead of a plain-text report; clicking the status line's context or cache figures while viewing a subagent opens that subagent's report
-- In Tern, the `/debug` menu and other pickers over the composer close when you click into the composer, instead of staying open with Esc no longer closing them
-- An `edit` call that ends right after a `@@:find` block fails with a message telling the model to add `@@:rep`, instead of streaming junk rows until the model's output budget runs out
-- `@@:open` edits end at an optional last `*** End Patch` row; `@@:begin` and `@@:end` are no longer part of the format and are rejected as unknown headers
-- `@` completion no longer lists a running session twice, once as a peer and once from history
-- Fixed `changes.jsonl` being reported as a subagent by `--restore`, anonymized dumps, and `history://` ([#22953](https://github.com/can1357/oh-my-pi/issues/22953))
+- Spotlight no longer sends dummy ranking requests to check access or warm up. If Stencil Cloud rejects a ranking request because your omp pass is missing, you’re out of credit, or your plan is past due, Spotlight shows the reason once and pauses requests for a few hours.
+- Fixed unintended edits when a model quotes an edit payload from a file, webpage, or message. Inline edit recovery (`edit.recoverInlineEdits`) now runs only for models that emit tool calls as text and is disabled when `tools.textToolCalls` is off.
 
-- `/live` and dictation no longer freeze omp when macOS holds the microphone (for example behind an unanswered permission prompt); Escape still ends the call and stopping cancels the dictation ([#23002](https://github.com/can1357/oh-my-pi/pull/23002) by [@brymko](https://github.com/brymko))
-- The turn's time, tokens and cost line sits right under the answer with a clock icon instead of after a blank line
-- The tok/s and session title row stays on the composer when you paste or attach something; the attachment cards now show above it
-- Between turns, the composer no longer leaves a block of empty rows above it when a panel, attachment card or todo list goes away; it moves up under the last output
-- Tool commands run inside a bash call now show under its Output section instead of below the command, and no longer paint a colored background
-- The mention picker (`^`, `@`) spans the full width like slash completion, with its scrollbar on the right edge and facts such as context and price aligned against it
-- `computer.window({ title: /…/ })` and `windows()` accept a RegExp title (also nested in Python dicts) instead of failing with a TypeError.
-- Computer-use drawings scale to thousands of marks: `{op:"addMany", marks}` adds a batch in one call, canvases hold 16,384 marks, `strokeWidth: 0` draws fill-only shapes, and canvas errors name the limit or the valid ops.
-- On macOS, computer-use element clicks no longer hit whatever covers a control's center, and accessibility reads cope better with busy apps, huge tables and freshly opened Chromium/Electron windows.
-- On macOS, a background `el.click()` on a control scrolled out of view scrolls it into view once (when it offers scroll-into-view), checks it again and clicks it instead of refusing; accessibility reads stop at the call's remaining time instead of overrunning it.
-- Computer-use reads right after input to a window wait briefly for its UI to settle instead of showing the UI from before the input.
-- A computer-use window handle whose window closed now says the window is no longer listed and how to pick it again, instead of "no window matches"; an app filter that finds no window says whether the app is running without a window or not running at all.
-- When computer-use input fails in the background and then in the takeover fallback, the error gives both causes and says whether the takeover sent nothing, part of the input, or possibly all of it.
-- Computer-use refusals because you were using the app (`UserIntervened`), and background refusals the tool cannot fall back from, say what to do next instead of only that nothing was sent.
-- A computer-use `wait(predicate)` that times out names its optional `label`, poll count and elapsed time, and says the condition stayed false rather than implying the input failed.
-- Code inside `computer.run` that uses `computer` instead of `desktop` works instead of failing with `computer is not defined`.
-- Browser popup notices no longer suggest `computer.window(id)` in sessions where the computer helpers are unavailable.
-- `win.presentCanvas()` returns `{canvas, presented, durationMs}` instead of nothing, in JavaScript and Python.
-- An empty computer-use `find()` from a search cut short by a huge window now says the search was partial instead of implying the element is absent.
-- Computer-use key chords accept named punctuation such as `cmd+minus`, `equal`, `comma`, `period`, `slash` and `bracketleft` (main keyboard, never the keypad), and an unknown key name suggests close matches.
-- ACP prompt responses wait for in-flight updates, with a bounded wait when cancelled ([#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-))
-- The draft cursor now stays visible and follows edits while a tool approval is open ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
-- ACP clients receive ordinary tool approval requests as permission cards tied to the tool call ([#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-))
-- MCP commands now run after `cd` in `bash` even when their tools have path-named arguments such as Azure DevOps `areaPath`. `cd` doesn't change an MCP server's own directory, so pass absolute paths to reach local files from the shell's directory ([#22656](https://github.com/can1357/oh-my-pi/issues/22656), [#22738](https://github.com/can1357/oh-my-pi/pull/22738) by [@jefgen](https://github.com/jefgen)).
-- Tool commands run in `bash` after `cd` no longer refuse fields whose names merely look like paths but whose type can't hold one, such as a numeric `max_per_file` ([#22656](https://github.com/can1357/oh-my-pi/issues/22656)).
-- `omp plugin doctor --fix` restores missing user-level marketplace links from the cache without deleting plugin settings ([#22873](https://github.com/can1357/oh-my-pi/pull/22873) by [@materemias](https://github.com/materemias)).
-- `edit` now refuses an apply_patch `*** Add File:` of a remote URL (such as `ssh://`) when the header is indented, ends in stray whitespace such as `\r`, or the patch is wrapped in a `<<EOF` heredoc
-- Edit previews now list the files of an apply_patch payload wrapped in `<<EOF` … `EOF` or with an indented first file header, and no longer list a header-shaped context line inside an update as a file ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95))
-- Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
-- Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
-- `/mcp add <name>` no longer freezes the terminal after you choose a transport or move between its options; dialogs in the editor area keep keyboard focus when their step changes.
-- An image first sent inline (its upload had failed) switches to its uploaded reference once keeping it inline would push the request over the provider's inline-image size limit, instead of an older image being dropped
-- Tern no longer repeats a `/shake` or `/compact shake|spotlight` result as a chat line under its token divider
-- An active plan, goal (with its budget) or loop stays in Tern's composer bar when it narrows, as on a phone, instead of dropping before the git branch
-- Hovering a background job under the working row shows its whole command
-- omp no longer mistakes package names such as `nvidia-580xx-dkms-580.196.07-2` for secrets
-- `/add-dir` takes paths copied from Finder or a shell, such as iCloud Drive's escaped `Mobile\ Documents` paths
-- Expanding a Learn call shows the lesson it stored, and long notes on a question's answer wrap inside their box
-- A retry after a usage limit counts its resets-in time down live
-- `todo` `append` with an empty `phase` targets the active phase, as an omitted one does, instead of failing with "Missing phase name"
-- `wait` shows the deadline of a bash command backgrounded with a positive `timeout` instead of "no deadline"
-- `write` through an ACP client reports the size of the file as the client saved it, after format-on-save
-- Glob patterns with an empty brace alternative (`dir/{,sub/}file`) match the empty branch too, in `glob` and in `grep` path filters
-- `lsp` finds project manifests created after the session started or located above a subdirectory cwd, and `lsp reload *` finds language servers installed on PATH after startup
-- `read` on a URL with a line range or `:raw` no longer fetches the selector as part of the URL (404s, wrong pages); failed or empty responses show the HTTP status instead of empty output
-- PDF and Office documents served from URLs without a file extension, or with encoded download filenames, are converted to text instead of shown as binary
-- GitHub pull request `.diff`/`.patch` URLs return the diff or patch instead of the open pull request list
-- `history://` and `session://` transcripts include turns from before a compaction, so `?turns=` no longer reports zero turns on active or compacted sessions
-- Progress shown for another omp instance's agents no longer links to a `history://` URI that cannot resolve
-- eval's `sh()` runs `o2ctl` like the bash tool
-- Background jobs started with `&` keep the launching call's tool commands (`lsp`, MCP commands, `generate_image`, `o2ctl`) and internal-URL paths (`local://`…) after the call returns; a tool command that would need approval from such a job fails with a clear message instead of opening a prompt
-- Output of a background job you `wait` for appears before what the command prints after the `wait`
-- `find` reports a slow judge as timed out instead of "all judge requests failed"
-- A judge route that answers 400 because it doesn't serve the requested model is skipped for 5 minutes, like a 404, instead of failing every call
-- `edit` fuzzy matches no longer join a replacement onto the previous line
-- `edit` hunks written with diff-style `-`/`+` row prefixes apply as intended instead of writing the prefixes into the file
-- A later overlapping `edit` hunk no longer matches text an earlier hunk of the same call wrote (doubled prefixes such as `x.x.foo`)
-- `edit` matches ellipses that are part of the file's text (`……`, a trailing `…`) literally instead of rejecting or misreading them
-- Tern's wait consoles show a running pipeline whole (`cargo build 2>&1 | head -30`) instead of only its last filter (`head -30`)
+## [19.8.1] - 2026-12-18
+
+### Changed
+
+- Model pickers show the list price of models a plan includes (the omp pass) struck through, marked "(included)"
+
+### Fixed
+
+- Stopping the text prediction unit (`omp ps stop`, or its 15-minute idle stop) now frees its completion engines; previously each restart loaded another engine (about 500 MB for SmolLM) into the background process without releasing the old one.
+- Pressing Tab with text selected in the composer no longer replaces your selection with the end of a suggestion ([#23301](https://github.com/can1357/oh-my-pi/pull/23301) by [@wolfiesch](https://github.com/wolfiesch))
+- A tool approval or question that arrives while a full-screen report such as `/context` is open no longer takes the keys from it; Esc closes the page, then the prompt gets the keys ([#23280](https://github.com/can1357/oh-my-pi/pull/23280) by [@koeria](https://github.com/koeria)).
+- The browser relay no longer brings Chrome (or Brave) in front of your app when omp brings a tab forward (`Page.bringToFront`, `Target.activateTarget`): the tab is selected in its window without focusing it ([#23227](https://github.com/can1357/oh-my-pi/pull/23227) by [@koeria](https://github.com/koeria)).
+- Editors using the bundled MCP schema now accept server names with colons or single internal spaces ([#23284](https://github.com/can1357/oh-my-pi/pull/23284) by [@callmejie6](https://github.com/callmejie6)).
+- Background `task` subagents now show their short generated label in the task call's rows, as foreground subagents already do, instead of their full assignment ([#23272](https://github.com/can1357/oh-my-pi/pull/23272) by [@connect-kai](https://github.com/connect-kai)).
+- Fullscreen extension views in the terminal keep keyboard focus until closed, then hand it to any waiting question or approval ([#23258](https://github.com/can1357/oh-my-pi/issues/23258), [#23273](https://github.com/can1357/oh-my-pi/pull/23273) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- Extension widgets with invalid content, or a factory that throws, now show a warning instead of crashing the session ([#23289](https://github.com/can1357/oh-my-pi/issues/23289), [#23296](https://github.com/can1357/oh-my-pi/pull/23296) by [@azharpratama](https://github.com/azharpratama)).
+- Keys typed ahead of a large or native paste no longer stall Send, and a native paste now places what the clipboard held when you pasted rather than something copied afterwards ([#23218](https://github.com/can1357/oh-my-pi/pull/23218) by [@Xytronix](https://github.com/Xytronix)).
+- `commit.draft()` now selects files that `lsp.formatOnWrite` formatted when several `edit`/`write` calls in one message were batched, instead of holding them for review as rewritten by an unrecorded change ([#23250](https://github.com/can1357/oh-my-pi/issues/23250)).
+- OpenRouter web searches now respect provider ordering and restrictions (`compat.openRouterRouting`, `@provider` pins, and `compat.extraBody.provider` overrides) and are attributed to omp on OpenRouter ([#23220](https://github.com/can1357/oh-my-pi/pull/23220) by [@stevenwhitlow](https://github.com/stevenwhitlow))
+- Eval `commit()` offers the deletion of files behind a symlinked directory, such as the old side of a `git mv` replaced by a link, and refuses a selection that would put a file and a directory at the same path instead of writing a tree `git fsck` and remotes reject ([#23214](https://github.com/can1357/oh-my-pi/issues/23214))
+
+## [19.8.0] - 2026-12-17
+
+### Added
+
+- Attach WAV or MP3 audio to prompts for GPT-6.3 Astra on the omp pass. Run `omp models` to see which models accept audio.
+- omp pass sessions now send only what changed after the first request, reducing upload size on later turns. Sessions fall back to HTTP if the server declines the WebSocket connection. Set `providers.stencilDeltaTunnel` to `false` to disable this behavior.
+- Export omp Wrapped cards as an animated GIF. Press `s` to star cards, then `g` to save the starred cards (or the current card if none are starred) as `omp-wrapped-<year>.gif` in Downloads. The GIF omits prompts, session titles, and MCP and other non-omp tool names, and replaces project names with labels such as Project A ([#23257](https://github.com/can1357/oh-my-pi/pull/23257) by [@wolfiesch](https://github.com/wolfiesch)).
+- When you're signed in to Stencil without a Parallel key, `web_search` uses Stencil Cloud's Parallel key and bills searches to your Stencil account. Results are still labeled Parallel. Without Stencil Cloud access, searches continue to use Parallel's public MCP.
+
+### Changed
+
+- Set `STENCIL_CLOUD_URL` to use a different Stencil Cloud deployment for Spotlight, Stencil web search, and omp pass models. Set `STENCIL_SEARCH_URL` to override only the search endpoint. Stencil Cloud web search now honors the configured endpoint.
+- Spotlight `:raw` reads now preserve text verbatim. For multiline reads over roughly 12,000 characters, Spotlight shows the opening lines verbatim and tells you which line range to read next instead of trimming by relevance.
+- The downloaded Chrome for Testing now follows the current Chrome Stable release instead of the version pinned at omp's release. Newer releases (checked twice a day) download in the background, resume across sessions, and are used from the next session; outdated copies are deleted once no browser runs them.
+
+### Fixed
+
+- Fixed session freezes during large file rewrites in `commit.draft()` and other selective-commit calls. Edit auto-repair now also leaves a syntax warning instead of freezing when an edit rewrites most of a large file and introduces a syntax error.
+- Fixed malformed `edit` calls from GPT models on OpenAI and Codex. If a header follows `@@:find`, `@@:before`, or `@@:after` without the required content, the call now reports which rows are missing rather than treating the header as edit content.
+- Fixed Spotlight incorrectly hiding files as already seen when the agent read or printed them after writing them.
+- Fixed `completion()` failing on the `smol` or `slow` tier without a `modelRoles` entry when the role's preferred default model is unavailable. It now uses the next available model in the role's default list.
+
+## [19.7.1] - 2026-12-17
+
+### Breaking Changes
+
+- Replace `/reload-plugins` with `/reload keep` to reload the same sources without invalidating the prompt cache.
+- Import `splitBtwInject` and `BtwInjectParts` from `@oh-my-pi/pi-coding-agent/session/btw-inject` instead of `@oh-my-pi/pi-coding-agent/session/btw-history-model`. RPC hosts can bundle the new module without native or Bun-only dependencies ([#22962](https://github.com/can1357/oh-my-pi/pull/22962) by [@pasquale95](https://github.com/pasquale95)).
+
+### Added
+
+- Click a Tern composer attachment to edit text in place or open it in an editor, annotate images, or play audio and video.
+- Review your year in omp with omp Wrapped, a card-by-card recap with a soundtrack. omp offers it once at startup during the December 1–January 15 window; `/wrapped [year]` and `omp wrapped [year]` open it anytime.
+- RPC tool approval requests include `toolCallId` and, for calls from Eval or a `bash` tool command, `parentToolCallId`, so hosts can display each approval on the call it controls ([#22870](https://github.com/can1357/oh-my-pi/pull/22870) by [@pasquale95](https://github.com/pasquale95)).
+- Use `xiaomi-tts` models such as Xiaomi MiMo TTS with `tts` and cloud speech vocalization ([#22940](https://github.com/can1357/oh-my-pi/pull/22940) by [@Golden0Voyager](https://github.com/Golden0Voyager)).
+- Batch background `task` results into one follow-up with `wake: "all"`, set for the whole call or per item. Results wait briefly for one another without letting a slow agent hold up the rest ([#21446](https://github.com/can1357/oh-my-pi/pull/21446) by [@Xytronix](https://github.com/Xytronix)).
+- Set `providers.antigravity-cli.conversationSweep: false` in the config file to keep Antigravity CLI conversations beyond the default 14 idle days.
+- On Linux, the agent's workstation context now reports container memory and CPU limits when they are lower than the host's available resources.
+
+### Changed
+
+- `/refresh` is now `/reload`, with `/refresh` retained as an alias. Reload updates system prompt files (including those supplied on the command line), skills, task agents, custom commands, plugins, and TUI MCP servers. It also updates skills and custom commands in print mode. Run `/reload` from a subagent's view, or use `/reload tree` to include all live descendant subagents. The completion message tells you when context changes are held back to preserve the prompt cache.
+
+### Fixed
+
+- History search (Ctrl+R) no longer lags while you type in a large history: results update once you pause, and the sheet keeps its height as the matches narrow.
+- Fixed the browser relay cursor lagging during drags and showing “Dragging” after a drag was canceled ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz)).
+- Spawning an `m<N>` agent for a model tagged with `^` no longer silently falls back to the session model when the requested model is unavailable. The error names the model and tells you which `/login` to run if sign-in has expired.
+- Fixed Tern push-to-talk so holding Space doesn't type repeated spaces during transcription and rapid taps don't start dictation.
+- Clarified in the Eval tool description that images returned by nested tool calls attach automatically, without being printed ([#23189](https://github.com/can1357/oh-my-pi/pull/23189) by [@alphastorm](https://github.com/alphastorm)).
+- `read` now renders PDF pages as images without external tools for supported documents, including on Linux arm64 and in minimal containers. It still tries external renderers when needed and reports the document's page count for out-of-range requests. When Chromium is needed but missing, `read` and the browser explain what to install and detect it once installed without restarting omp.
+- Snapcompact now works on systems without installed fonts, including minimal Linux containers.
+- On Linux, omp gives its Bash commands, Eval kernels, and debug adapters higher priority for termination under memory pressure, reducing the risk of losing the session.
+- Daemon upgrades can proceed with sessions open and no longer stall when an omp process is suspended or stops responding. `/new`, `/fork`, and `/wt` can open sessions during a restart, and existing sessions keep saving without losing ownership or allowing another process to write to the same session if the daemon disconnects or stops responding. The daemon log explains when an upgrade must wait ([#23152](https://github.com/can1357/oh-my-pi/issues/23152), [#22857](https://github.com/can1357/oh-my-pi/issues/22857), [#22868](https://github.com/can1357/oh-my-pi/issues/22868)).
+- Repeated repair failures no longer make the session persistence warning grow ([#22866](https://github.com/can1357/oh-my-pi/issues/22866)).
+- A malformed discovered `SYSTEM_TEMPLATE.md` now triggers a warning and falls back to the bundled prompt. If omp cannot inspect a path passed to `--system-prompt` or `--append-system-prompt`, startup fails instead of treating the path as prompt text.
+- `read` now honors `?q=` JSON selectors for `git://show` and other internal file URLs such as `skill://`. Bash `ls` can now list `git://show` directories ([#23187](https://github.com/can1357/oh-my-pi/pull/23187) by [@alphastorm](https://github.com/alphastorm)).
+- An Eval cell ending in a commit draft operation now prints the output once, or not at all when `silent` is set ([#23188](https://github.com/can1357/oh-my-pi/pull/23188) by [@alphastorm](https://github.com/alphastorm)).
+- Reduced memory use in long sessions after compaction ([#23077](https://github.com/can1357/oh-my-pi/pull/23077) by [@wolfiesch](https://github.com/wolfiesch)).
+- Large rich-text pastes with images now prompt once for all the text. Attaching the text as a local file keeps every message and marks image positions, while the actual images attach separately and unloaded placeholders are skipped ([#22490](https://github.com/can1357/oh-my-pi/pull/22490) by [@Xytronix](https://github.com/Xytronix)).
+- Long pastes beginning with `!` or `$ ` are now sent as messages instead of being executed as shell or Python commands ([#23149](https://github.com/can1357/oh-my-pi/pull/23149) by [@Xytronix](https://github.com/Xytronix)).
+- In Tern, prompts that arrive while a sheet is open no longer steal keyboard input. Esc closes the sheet before the prompt takes focus.
+- OpenAI-compatible endpoints now receive the configured `maxTokens` from `models.yml` or `modelOverrides` without a silent 64,000-token cap ([#23190](https://github.com/can1357/oh-my-pi/issues/23190)).
+- With `--no-session`, messages to `agent://<id>` can wake parked subagents. In Eval, `write()` now throws when a tool write fails, including when a message cannot be delivered to a subagent.
+- Composer chips survive prompt rewrites by custom slash commands, slash-command files, and prompt templates, including in steered and queued messages. Model chips retain the exact model selected.
+- Model mentions now resolve next to closing punctuation, and URI mentions such as `agent://` and `git://` exclude unmatched trailing brackets or quotes.
+- Composer predictions, `/btw`, recaps, handoff, and auto-learn now reuse the conversation's prompt cache in Persistent mode without inheriting its deadline, even when extensions rewrite context. Side requests honor the conversation's thinking budgets, Kimi API format, and sampling settings. Handoff keeps the active system prompt and reasoning effort, and auto-learn preserves mid-session reasoning effort changes on GPT-6 Codex. With External Thinking enabled, side requests and native compaction keep native reasoning disabled; native compaction also respects conversation reasoning effort and configured thinking budgets ([#22767](https://github.com/can1357/oh-my-pi/issues/22767)).
+- In Persistent mode, `/fork`, cut forks, and `/tan` clones preserve the conversation's request settings so their first request can reuse its prompt cache.
+- Todo replanning no longer replaces a session title with an example copied from the title-generation prompt.
+
+## [19.7.0] - 2026-12-15
+
+### Breaking Changes
+
+- Removed `provider.appendOnlyContext`. Stable prompt and tool definitions are now the default, and obsolete values are discarded on load.
+- The `edit` tool rejects unknown `@@:` headers, including the former `@@:begin` and `@@:end` markers. Escape literal headers with `\`. An `@@:open` patch may end with `*** End Patch`.
+
+### Added
+
+- `/live` picks up the recent conversation when started mid-session and lets you keep talking while the agent works. It acknowledges new requests immediately, speaks results as they arrive, and saves the voice transcript and reported billable duration with the session, including an estimated Codex budget equivalent where available.
+- `/live` adds microphone and speaker pickers (`i`/`o`) for local devices or remote Tern viewers. Remote calls default to the initiating viewer’s audio. Configure devices with `live.inputDevice` and `live.outputDevice`, and toggle audio processing with `live.echoCancellation`, `live.noiseSuppression`, and `live.autoGain`.
+- Tern lets you edit pasted text directly from its composer chip or inline label. Replies render code-formatted commit hashes as commit chips.
+- `providers.geminiStreamToolArguments` enables incremental tool-call arguments for Gemini 3+ on Vertex AI and Google AI Ultra. It is off by default because long arguments are more likely to produce malformed calls.
+- `images.evictionStep` controls how many images are dropped when a conversation exceeds the provider’s limit. It defaults to 25% of the limit; `0` drops only the excess but breaks the prompt cache with every new image once the limit is reached.
+- Computer use displays a separate animated cursor on macOS, Windows, and composited X11. It is excluded from screenshots and can be disabled with `computer.agentCursor`.
+- Computer use can display animated, click-through annotations over a window without screen capture or control permission. `win.presentCanvas()` reports the canvas, display status, and duration in JavaScript and Python; overlays default to 60 seconds and support batched drawing.
+- Computer use adds window-scoped capture and live frame sampling (`win.captureScoped()`, `win.frames()`), foreground gestures, and field-level pasting (`win.paste()`) with confirmation of the target or action. It can also read a confirmed remote-viewer window without sending input.
+- `win.axDelta()` reports accessibility changes since the last read. On macOS, accessibility reads include link and file destinations, and page navigation appears as a changed web area.
+- `computer.systemAudio.record()` records system output in real time, preserving silence, and saves only to a new `.wav` file you name after you approve each recording. `computer.features()` reports platform support, and `tools.approval` can deny individual operations without prompting.
+- Tern’s `/btw` notes support Follow up and Steer with this; right-click to copy the conversation.
+- `@` file-path completion now works in ask forms, notes, and other dialog editors.
+- Inline images redraw faster in kitty and Ghostty when the terminal can read local image files. This is disabled over SSH or in terminal multiplexers and can be turned off with `PI_NO_KITTY_FILES=1`.
+- Tern’s interactive Console can be minimized while it runs, reopened from Background jobs, or force-stopped from its context menu. Customize the composer bar’s items and order with `composer.bar`; active plans, goals, and loops stay visible on narrow layouts.
+- `glob` supports `!` exclusion patterns like `grep` and skips excluded directories.
+- Extensions can assign icons to select options and use `ctx.ui.searchSelect` for searchable, paginated choices, with a dialog fallback over RPC and ACP.
+
+### Changed
+
+- `/live` uses your ChatGPT account voice unless `live.voice` specifies a name or ID. Unavailable voices are reported immediately with available options. The `live_start` and `live_connect` RPC results include `voice` only when a voice was selected.
+- `/live` speaks more naturally and asks the agent’s questions one at a time. The transcript distinguishes your speech, voice replies, and delegated requests.
+- Mid-session prompt and tool changes normally wait for the next context refresh while the prompt cache is warm. Run `/refresh` to apply pending settings, skills, tools, MCP, or instruction-file changes immediately at the cost of one cache break, or enable `context.applyToolChangesImmediately` for tool and MCP changes. `/refresh` is a no-op when current, and `/reload-plugins` no longer forces a refresh. Security and privacy changes, and changes on models with non-expiring prompt caches such as ChatGPT sign-in, still apply immediately.
+- Rewind leaves the previous path available in `/tree` instead of showing an Undo toast. Searching `/tree` for Spotlight also finds entries labeled “Spotlit.”
+- Closing a `/debug` viewer returns directly to the session. The debug menu identifies tools with icons and opens above the composer in Tern.
+- Large sets of file previews from one bash run or eval cell share an expandable summary with per-file line counts. In Tern, streaming edit diffs stay inline until complete.
+- Tern shows queued and steering messages above active work, with one Edit action. Background jobs use scrollable tabs with command and output together and a cancel button on running jobs.
+- Consecutive `wait` calls share one card and timer. Tern marks waits that timed out without new output without opening an idle note.
+- Agent and job chips now require explicit `agent://<id>` or `proc://<id>` references; ordinary words matching their names stay plain text.
+- Checking Codex reset credits reuses the latest cached usage snapshot.
+- Mention pickers and chips more clearly identify integrations, Computer use, and Browser use. Terminal category tabs are visually separated from search results.
+- Bash tool calls display nested tool commands compactly under Output, without empty-output placeholders. Tern also highlights shell flags, paths, strings, and numbers.
+- Tern’s prompts, selectors, and tool approvals open above the composer so your draft stays accessible. Use Enter to select and Esc to dismiss menus. Approvals show the command and expand only when there is more to see. Confirmations you trigger no longer send waiting notifications.
+- Pasted secrets use one masked confirmation. Enter keeps the secret hidden for the session, entering a name saves it as `@s:<name>`, Down marks it as not a secret, and Esc pastes it as ordinary text.
+- Queued compaction appears at its target on the context line. Cancel it with Backspace at the start of the draft or by clicking the marker in Tern.
+- The terminal status line identifies the current draft mode, including bash, Python, `/btw`, and tangents.
+- The Agent Hub and Tern agent tray show a model switch immediately, with the previous model noted until the agent replies.
+- `edit` fuzzy matching tolerates only whitespace and punctuation differences and reports approximate matches. It prefers whole lines at the requested indentation, flags partial-line replacements, and reports partially applied edits as errors while preserving the applied diff.
+- `lsp` uses a language server rooted in the file’s linked worktree or ovnfs checkout when it belongs to the session repository.
+- When filename scoring runs out of time, `find` prioritizes verification. Concurrent searches share a session-wide limit of 16 judge requests.
+- Agents see runnable MCP command names in their instructions. Bash clearly rejects `o2ctl` and tool commands in `name` services and `pty` commands.
+- `history://` and `session://` support a default `detail` level with per-kind overrides, such as `brief,user:full`.
+- URL reads no longer follow delayed redirects to another host and only use `llms.txt` from the page’s own directory. Results explain when a redirect, linked document, or URL containing the original line selector was used.
+- Ask forms support multiline notes on any answer, selected or not. In Tern, notes open beneath their answer, and Other answers can be typed directly in their row.
+- Model pickers, account screens, and usage reports show friendly provider names. The terminal `/switch` picker searches model names and IDs and shows the selected model’s exact `provider/id`.
+- Long sessions fork faster through `/fork`, `--fork`, and Tern, and resume faster in the terminal, especially on Windows.
+- The `/review` and `/annotate code-review` pickers search all open pull and merge requests as you type, support loading more results, and open a request directly from its number or URL ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
+
+### Fixed
+
+- `/live` no longer sends completion notifications for every delegated turn. Short spoken answers carry their question context, and playback is smoother on unstable connections without noise from empty audio packets.
+- On macOS, a blocked microphone no longer freezes `/live` or dictation. Calls and dictation can still be canceled ([#23002](https://github.com/can1357/oh-my-pi/pull/23002) by [@brymko](https://github.com/brymko)).
+- ACP replay hides internal reminders, prompt responses wait for pending updates with a bounded wait on cancellation, and ordinary tool approvals appear as permission cards linked to their calls. `write` reports the file size after client-side formatting ([#23047](https://github.com/can1357/oh-my-pi/issues/23047), [#21525](https://github.com/can1357/oh-my-pi/pull/21525) by [@Phoenix-](https://github.com/Phoenix-), [#21473](https://github.com/can1357/oh-my-pi/pull/21473) by [@Phoenix-](https://github.com/Phoenix-)).
+- Switching back from a subagent no longer repeats the Google AI Ultra plan notice. Slash commands and context or cache reports in a focused subagent view now show that agent’s own panels.
+- Tern previews SVG drawings in the gallery and on hover, even when read as source text.
+- Reduced avoidable prompt-cache breaks from late tool results, workpool workers moving between active and idle batches, and switches back to models with cached images.
+- Tern’s over-composer pickers dismiss correctly when you return to the draft, and the draft cursor stays visible and follows edits during tool approval ([#22064](https://github.com/can1357/oh-my-pi/issues/22064), [#22115](https://github.com/can1357/oh-my-pi/pull/22115) by [@J4ck1e2000](https://github.com/J4ck1e2000)).
+- `@` completion no longer lists running sessions twice. Restore, anonymized dumps, and `history://` no longer misidentify `changes.jsonl` as a subagent ([#22953](https://github.com/can1357/oh-my-pi/issues/22953)).
+- Composer and transcript layout no longer jumps unnecessarily when attachments, panels, or todos appear or disappear. Turn metrics sit under the answer, and mention pickers use the full width.
+- Computer-use window selectors accept regular expressions in JavaScript and Python. Window lookups distinguish closed windows, apps without windows, and apps that are not running.
+- On macOS, computer use clicks the intended control rather than an overlapping element, scrolls eligible offscreen controls into view, and reads accessibility data more reliably in busy apps and large windows. Reads after input give the UI time to settle, and incomplete searches are flagged.
+- Computer-use errors explain failed background input and takeover attempts, indicate whether input may have been sent, and suggest next steps after user intervention. Timed-out waits identify the condition and elapsed time.
+- `computer.run` recognizes `computer` as well as `desktop`, and key chords accept named punctuation and suggest close matches for unknown keys. Browser popup notices no longer suggest unavailable computer helpers.
+- MCP and other tool commands work after `cd` in bash even when an argument’s name looks like a path but it is not a local file path. For MCP servers, pass absolute local paths when needed; shell `cd` does not change the server’s working directory ([#22656](https://github.com/can1357/oh-my-pi/issues/22656), [#22738](https://github.com/can1357/oh-my-pi/pull/22738) by [@jefgen](https://github.com/jefgen)).
+- `omp plugin doctor --fix` restores missing user-level marketplace links from cache without deleting plugin settings ([#22873](https://github.com/can1357/oh-my-pi/pull/22873) by [@materemias](https://github.com/materemias)).
+- `edit` rejects remote URLs in Add File patches consistently. Patch previews identify the actual target files, including in indented or heredoc-wrapped patches ([#22852](https://github.com/can1357/oh-my-pi/pull/22852) by [@pasquale95](https://github.com/pasquale95)).
+- Dialogs such as `/mcp add` and the Agent Hub transcript viewer retain keyboard focus when their contents redraw ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Repeating a prompt repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
+- An image originally sent inline switches to its uploaded reference when necessary to stay within the provider’s inline size limit, instead of evicting an older image.
+- Tern no longer duplicates shake or Spotlight compaction results. Job hover text and wait consoles show the full command or pipeline.
+- Package names resembling credentials are no longer incorrectly detected as secrets.
+- `/add-dir` accepts escaped paths copied from Finder or a shell.
+- Expanded Learn calls show the saved lesson, and long ask-form notes wrap within their boxes.
+- Usage-limit retries show a live reset countdown.
+- `todo append` treats an empty phase like an omitted phase and uses the active phase.
+- `wait` shows deadlines for background bash commands with a timeout and prints the job’s output before the command continues.
+- `glob` and `grep` path filters match empty alternatives in brace patterns.
+- `lsp` finds manifests created after startup or above the working directory, and `lsp reload *` discovers language servers added to PATH after startup.
+- `read` handles URL line ranges and `:raw` without sending them as part of the URL and reports HTTP status for failed or empty responses. It extracts text from PDFs and Office documents served without clear file extensions and returns the actual patch for GitHub PR `.diff` and `.patch` URLs.
+- `history://` and `session://` include turns from before compaction, and agent progress no longer links to unreachable transcripts in other instances.
+- Eval’s `sh()` can run `o2ctl`. Background bash jobs retain access to tool commands and internal URL paths after the launching call returns, and report when a command cannot run because it needs approval.
+- `find` reports slow judge requests as timeouts and temporarily skips routes that do not serve the requested model.
+- `edit` handles diff-style prefixes and literal ellipses, preserves line boundaries on fuzzy matches, and prevents overlapping hunks from matching text inserted by earlier hunks in the same call. Missing `@@:rep` blocks produce a clear error.
+- Model presets stay isolated across running instances and SDK sessions and restore correctly after retries or failed turns. SDK overlays with their own preset no longer inherit unspecified roles from the parent preset ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Session-only `cfg://modelRoles` approvals apply only to changed roles. Saving preset-controlled roles or `defaultThinkingLevel` through `cfg://…/save` identifies the result as an unsaved preset edit and directs you to `/modelpreset save`.
+- Binary bash output no longer produces spurious image attachments ([#22744](https://github.com/can1357/oh-my-pi/issues/22744)).
+- `/precise` checks for changes to sessions, services, user data, and version history before acting on a predicted follow-up.
+- A `/tan` transcript no longer ends with a duplicate card for the tangent itself.
+
+### Removed
+
+- Removed redundant status messages for session creation and resume, navigation, retries, queued sends, cancellations, and other actions already visible in the UI. `/loop`, `/vibe`, and `/precise` now simply confirm that the mode is enabled. Provider and model information for stalled requests remains available in expanded details.
 
 ## [19.6.1] - 2026-12-14
 
@@ -228,22 +297,6 @@
 - Composer predictions, `/btw`, recaps, handoff, auto-learn, and native compaction now preserve the conversation settings and context needed to reuse its prompt cache, including in Persistent mode and with External Thinking enabled. Persistent-mode forks and tangents also reuse the cache on their first request ([#22767](https://github.com/can1357/oh-my-pi/issues/22767)).
 - Replanning todos no longer replaces the session title with an example title from the title-generation prompt.
 - With `memory.backend: mnemopi`, the first `omp -p` or RPC prompt after startup now includes automatically recalled memories, and `recall` works on that first turn ([#22729](https://github.com/can1357/oh-my-pi/issues/22729)).
-- Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
-- Approving a session-only `cfg://modelRoles` change no longer also approves the models of untouched roles that a project config or project-defined model preset assigns.
-- Saving a `defaultThinkingLevel` or role through `cfg://…/save` that the session's model preset decides now reports it as an unsaved preset edit (keep it with `/modelpreset save`) instead of claiming it was saved to the global config.
-- Retrying a failed tool batch or cutting a failed turn after switching model presets no longer makes a later resume restore the old preset.
-- An SDK settings overlay bound to its own model preset no longer inherits roles from the parent session's preset that its preset leaves out.
-- SDK sessions created without `settings` each get their own settings, so switching the model preset in one no longer switches it in the others.
-- A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
-- `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
-- Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
-- Extensions can open a selector that fetches options as the user types, with paging, via `ctx.ui.searchSelect` (through the `searchSelect` helper, which falls back to dialogs on RPC and ACP).
-
-### Changed
-
-- Forking long sessions is faster: `/fork`, `--fork` and forks Tern opens in a new pane copy the saved history as it is instead of writing it out again, and forking from the turn menu trims the shown transcript instead of redrawing all of it.
-- Resuming long sessions is faster in the terminal UI, especially on Windows.
-- The `/review` and `/annotate code-review` PR/MR picker now searches all open PRs/MRs as you type, loads more with **Load more…**, and opens `#123` or a pasted PR/MR link directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
 
 ### Removed
 
@@ -22607,3 +22660,4 @@ Older entries are archived in [packages/coding-agent/CHANGELOG.md@9f5f6fbfb521](
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@a6c8feb636c6](https://github.com/can1357/oh-my-pi/blob/a6c8feb636c69c0f1ecbeba33154a9331ee00d51/packages/coding-agent/CHANGELOG.md).
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@0343ba7ee817](https://github.com/can1357/oh-my-pi/blob/0343ba7ee817276c054e554ddf062702e64af4fe/packages/coding-agent/CHANGELOG.md).
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@b5de5f338a1f](https://github.com/can1357/oh-my-pi/blob/b5de5f338a1f0b261b92a53b45209b4167a94a8d/packages/coding-agent/CHANGELOG.md).
+Older entries are archived in [packages/coding-agent/CHANGELOG.md@90c6a7ac2531](https://github.com/can1357/oh-my-pi/blob/90c6a7ac25315171505f03c82fa3c66dc9140c9e/packages/coding-agent/CHANGELOG.md).

@@ -19,6 +19,7 @@ import { mistralUsageProvider } from "./mistral";
 import { ollamaCloudUsageProvider, ollamaUsageProvider } from "./ollama";
 import { codexRankingStrategy, openaiCodexUsageProvider } from "./openai-codex";
 import { opencodeGoRankingStrategy, opencodeGoUsageProvider } from "./opencode-go";
+import { stencilUsageProvider } from "./stencil";
 import { syntheticUsageProvider } from "./synthetic";
 import { umansUsageProvider } from "./umans";
 import { veniceUsageProvider } from "./venice";
@@ -56,6 +57,7 @@ export const DEFAULT_USAGE_PROVIDERS: readonly UsageProvider[] = [
 	commandCodeUsageProvider,
 	mistralUsageProvider,
 	kiroUsageProvider,
+	stencilUsageProvider,
 ];
 
 const DEFAULT_USAGE_PROVIDER_MAP = new Map<Provider, UsageProvider>(

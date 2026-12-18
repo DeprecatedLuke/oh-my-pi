@@ -99,6 +99,17 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	return { kind: "fresh", replay: [...messages] };
 }
 
+/** The agy conversation the newest Antigravity CLI step ran in. */
+export function latestConversationId(messages: readonly Message[]): string | undefined {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "assistant" && message.providerPayload?.type === "antigravityCli") {
+			return message.providerPayload.conversationId;
+		}
+	}
+	return undefined;
+}
+
 /**
  * Fingerprint the transcript's shape: user and developer content, tool call ids and names,
  * and which call each tool result answers. agy keeps its own copy of tool results, tool

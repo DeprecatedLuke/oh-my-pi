@@ -14,7 +14,7 @@ import {
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
 import { withIsolatedAntigravitySession } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
-import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -622,8 +622,12 @@ function stripLeadingLeakedThinkingMarkup(text: string): string {
 }
 
 function stripLeakedThinkingMarkup(text: string): string {
-	const healer = new StreamMarkupHealing({ pattern: "thinking" });
-	return healer.feed(text) + healer.flushPending();
+	const healer = new MarkupHealingScanner();
+	let visible = "";
+	for (const event of [...healer.feed(text), ...healer.flush()]) {
+		if (event.type === "text") visible += event.text;
+	}
+	return visible;
 }
 
 /**

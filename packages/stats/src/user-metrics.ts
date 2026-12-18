@@ -72,8 +72,10 @@ export interface UserMessageMetrics {
  * Australian/Irish slang, religious exclamations, chat acronyms, and
  * frustration interjections. Curated to exclude racial, homophobic, and
  * other identity slurs.
+ *
+ * Plain lowercase words, matched case-insensitively on word boundaries.
  */
-const PROFANITY: readonly string[] = [
+export const PROFANITY: readonly string[] = [
 	// f-word family
 	"fuck",
 	"fucks",
