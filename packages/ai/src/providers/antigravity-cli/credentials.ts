@@ -10,18 +10,14 @@ import { withFileLock } from "@oh-my-pi/pi-utils";
 import { REMOTE_REFRESH_SENTINEL } from "../../auth/types";
 import * as AIError from "../../error";
 import type { OAuthCredentials } from "../../registry/oauth/types";
-import type { FetchImpl } from "../../types";
 
 const PROVIDER = "antigravity-cli";
 // ACP stores credentials under app-data-dir, whose default is the
 // antigravity-cli subdirectory of --gemini-dir (not directly in gemini-dir).
 const TOKEN_FILE = path.join("antigravity-cli", "antigravity-oauth-token");
-const REQUEST_TIMEOUT_MS = 30_000;
-const EXPIRY_SKEW_MS = 60_000;
 // These public installed-application credentials match agy's getOauthParams
 // consumer branch, not Gemini CLI's different OAuth client.
 export const AGY_OAUTH_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
-const CLIENT_SECRET = Buffer.from("R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY=", "base64").toString();
 
 function invalid(message: string): AIError.OAuthError {
 	return new AIError.OAuthError(message, { kind: "validation", provider: PROVIDER });
@@ -167,6 +163,11 @@ export async function stageAgyCredentials(apiKey: string, geminiDir: string): Pr
 	const credentials = parseAgyApiKey(apiKey);
 	agyCredentialKey(apiKey);
 	if (credentials.expires <= Date.now()) throw invalid("Antigravity CLI credentials must be refreshed before use");
+	await stageAgyGrant(credentials, geminiDir);
+}
+
+/** Write `credentials` as agy's token file in `geminiDir`, holding the directory lock through readback. */
+export async function stageAgyGrant(credentials: OAuthCredentials, geminiDir: string): Promise<void> {
 	const token = {
 		access_token: credentials.access,
 		token_type: "Bearer",
@@ -209,84 +210,4 @@ export async function stageAgyCredentials(apiKey: string, geminiDir: string): Pr
 	} finally {
 		await fs.rm(temporary, { force: true }).catch(() => {});
 	}
-}
-
-/** Bounded, secret-safe refresh; only known OAuth error codes reach callers. */
-export async function refreshAgyCredentials(
-	credentials: OAuthCredentials,
-	signal?: AbortSignal,
-	fetchImpl: FetchImpl = fetch,
-): Promise<OAuthCredentials> {
-	if (!nonempty(credentials.refresh) || credentials.refresh === REMOTE_REFRESH_SENTINEL) {
-		throw invalid("Antigravity CLI refresh must be performed by the credential owner");
-	}
-	if (signal?.aborted) throw new AIError.LoginCancelledError("Antigravity CLI credential refresh cancelled");
-	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-	const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-	let response: Response;
-	let body: Record<string, unknown> | undefined;
-	try {
-		response = await fetchImpl("https://oauth2.googleapis.com/token", {
-			method: "POST",
-			headers: { "Content-Type": "application/x-www-form-urlencoded" },
-			body: new URLSearchParams({
-				client_id: AGY_OAUTH_CLIENT_ID,
-				client_secret: CLIENT_SECRET,
-				grant_type: "refresh_token",
-				refresh_token: credentials.refresh,
-			}),
-			signal: requestSignal,
-		});
-		try {
-			body = record(await response.json());
-		} catch {
-			// Preserve HTTP status for revocation/rate-limit classification even
-			// when a proxy or the provider sends a non-JSON failure body.
-			if (response.ok) throw new Error();
-		}
-		if (requestSignal.aborted) throw new Error();
-	} catch {
-		if (signal?.aborted) throw new AIError.LoginCancelledError("Antigravity CLI credential refresh cancelled");
-		throw new AIError.OAuthError(
-			timeout.aborted ? "Antigravity CLI credential refresh timed out" : "Antigravity CLI credential refresh failed",
-			{ kind: timeout.aborted ? "timeout" : "token-refresh", provider: PROVIDER },
-		);
-	}
-	if (!response.ok) {
-		const code = body?.error;
-		// Only authentication-status responses can revoke a grant. Transient
-		// proxy/rate-limit responses may carry stale OAuth-shaped error bodies.
-		const safeCode =
-			(response.status === 400 || response.status === 401) &&
-			(code === "invalid_grant" || code === "invalid_client" || code === "unauthorized_client")
-				? code
-				: undefined;
-		throw new AIError.OAuthError(
-			`Antigravity CLI credential refresh failed: HTTP ${response.status}${safeCode ? ` ${safeCode}` : ""}`,
-			{ kind: "token-refresh", provider: PROVIDER, status: response.status },
-		);
-	}
-	if (
-		!nonempty(body?.access_token) ||
-		typeof body?.expires_in !== "number" ||
-		!Number.isFinite(body.expires_in) ||
-		body.expires_in <= 0 ||
-		body.expires_in > 365 * 24 * 60 * 60 ||
-		(body.refresh_token !== undefined &&
-			(!nonempty(body.refresh_token) || body.refresh_token === REMOTE_REFRESH_SENTINEL))
-	) {
-		throw invalid("Antigravity CLI credential refresh returned an invalid token response");
-	}
-	const nextIdentity = identity(body.id_token);
-	if (credentials.accountId && nextIdentity.accountId && credentials.accountId !== nextIdentity.accountId) {
-		throw invalid("Antigravity CLI credential refresh changed account identity");
-	}
-	return {
-		...credentials,
-		access: body.access_token,
-		refresh: nonempty(body.refresh_token) ? body.refresh_token : credentials.refresh,
-		expires: Date.now() + body.expires_in * 1000 - Math.min(EXPIRY_SKEW_MS, body.expires_in * 100),
-		email: nextIdentity.email ?? credentials.email,
-		accountId: nextIdentity.accountId ?? credentials.accountId,
-	};
 }

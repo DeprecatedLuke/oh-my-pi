@@ -4,11 +4,13 @@ import * as path from "node:path";
 import type { Subprocess } from "bun";
 import * as AIError from "../../error";
 import { agyGeminiDir, resolveAgyBinary } from "../../providers/antigravity-cli/binary";
+import { REMOTE_REFRESH_SENTINEL } from "../../auth/types";
 import {
 	AGY_OAUTH_CLIENT_ID,
 	agyCredentialEnv,
+	agyCredentialKey,
 	exportAgyCredentials,
-	refreshAgyCredentials,
+	stageAgyGrant,
 } from "../../providers/antigravity-cli/credentials";
 import type { OAuthController, OAuthCredentials } from "./types";
 
@@ -16,6 +18,7 @@ const PROVIDER = "antigravity-cli";
 const START_TIMEOUT_MS = 60_000;
 const LOGIN_TIMEOUT_MS = 10 * 60_000;
 const FINISH_TIMEOUT_MS = 60_000;
+const REFRESH_TIMEOUT_MS = 60_000;
 
 /** Per-stream buffering: a URL is complete only at a delimiter or EOF. */
 export class AgyAuthUrlParser {
@@ -275,4 +278,79 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 	}
 }
 
-export const refreshAntigravityCli = refreshAgyCredentials;
+/**
+ * Renew a grant through agy itself: omp never calls Google's token endpoint. The grant is staged
+ * with an already-expired access token into the account's refresh directory, and `agy -p /usage`
+ * (a quota read that starts no agent turn) makes agy renew it and save the renewed token to its
+ * token file, which is read back. Only the grant's owner (the broker, or a local login) holds the
+ * refresh token this needs.
+ */
+export async function refreshAntigravityCli(
+	credentials: OAuthCredentials,
+	signal?: AbortSignal,
+): Promise<OAuthCredentials> {
+	if (!credentials.refresh || credentials.refresh === REMOTE_REFRESH_SENTINEL) {
+		throw new AIError.OAuthError("Antigravity CLI refresh must be performed by the credential owner", {
+			kind: "validation",
+			provider: PROVIDER,
+		});
+	}
+	if (signal?.aborted) throw new AIError.LoginCancelledError("Antigravity CLI credential refresh cancelled");
+	// The registry's structured key envelope names the account exactly as inference does.
+	const account = agyCredentialKey(
+		JSON.stringify({
+			token: credentials.access,
+			refreshToken: credentials.refresh,
+			expiresAt: credentials.expires,
+			email: credentials.email,
+			accountId: credentials.accountId,
+		}),
+	);
+	const directory = path.join(agyGeminiDir(), "refresh", account);
+	const binary = await resolveAgyBinary();
+	await stageAgyGrant({ ...credentials, expires: Date.now() - 1000 }, directory);
+	const deadline = AbortSignal.timeout(REFRESH_TIMEOUT_MS);
+	const child = Bun.spawn([binary, "--gemini_dir", directory, "-p", "/usage"], {
+		cwd: directory,
+		stdin: "ignore",
+		stdout: "ignore",
+		stderr: "pipe",
+		signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+		env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+	});
+	const [stderr, exitCode] = await Promise.all([new Response(child.stderr).text(), child.exited]);
+	if (signal?.aborted) throw new AIError.LoginCancelledError("Antigravity CLI credential refresh cancelled");
+	if (deadline.aborted) {
+		throw new AIError.OAuthError("Antigravity CLI credential refresh timed out", {
+			kind: "timeout",
+			provider: PROVIDER,
+		});
+	}
+	// agy saves a renewed token even when the quota read itself fails, so the file decides.
+	let renewed: OAuthCredentials | undefined;
+	try {
+		renewed = await exportAgyCredentials(directory);
+	} catch {}
+	if (!renewed || renewed.access === credentials.access || renewed.expires <= Date.now()) {
+		// The first line only: agy follows eligibility errors with a sign-in URL.
+		const reason = stderr.trim().split("\n")[0]?.slice(0, 200);
+		throw new AIError.OAuthError(
+			`Antigravity CLI did not renew its token (exit ${exitCode})${reason ? `: ${reason}` : ""}`,
+			{ kind: "token-refresh", provider: PROVIDER },
+		);
+	}
+	if (credentials.accountId && renewed.accountId && credentials.accountId !== renewed.accountId) {
+		throw new AIError.OAuthError("Antigravity CLI credential refresh changed account identity", {
+			kind: "validation",
+			provider: PROVIDER,
+		});
+	}
+	return {
+		...credentials,
+		access: renewed.access,
+		refresh: renewed.refresh,
+		expires: renewed.expires,
+		email: credentials.email ?? renewed.email,
+		accountId: credentials.accountId ?? renewed.accountId,
+	};
+}

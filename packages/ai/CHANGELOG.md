@@ -9,12 +9,14 @@
 - Added OpenCode Go usage for Console sign-ins, shown per account.
 - Added Mistral Vibe and API monthly budgets to usage reports.
 - Added `exclusive` to auth-gateway client entries, reserving a client's bound accounts from every other requester.
+- Antigravity CLI quota in `/usage`, read through the official agy binary.
 
 ### Changed
 
 - Strict tools on Claude Opus 5.6 and Sonnet 5.6 are no longer held to the optional and union parameter limits of earlier models.
 - Private-use glyphs (such as nerd font icons) are now encoded for every model, not only Anthropic ones.
 - `/login opencode-go` and `/login opencode-zen` now sign in to OpenCode Console with a device code; existing API keys keep working.
+- Antigravity CLI tokens are renewed through agy itself.
 
 ### Fixed
 
