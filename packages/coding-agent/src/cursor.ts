@@ -53,6 +53,7 @@ import {
 } from "./tools/approval";
 import { approvalTargetKey } from "./tools/approval-targets";
 import { getApprovalGrants } from "./tools/approval-cache";
+import { normalizeToolName } from "./tools/builtin-names";
 import {
 	confineToWorkspace,
 	isInternalUrlPath,
@@ -359,7 +360,11 @@ async function executeTool(
 	args: Record<string, unknown>,
 	overrideTool?: CursorBridgeTool,
 ): Promise<ToolResultMessage> {
-	const tool = overrideTool ?? options.getExecutableTool?.(toolName) ?? options.tools.get(toolName);
+	const tool =
+		overrideTool ??
+		options.getExecutableTool?.(toolName) ??
+		options.tools.get(normalizeToolName(toolName)) ??
+		options.tools.get(toolName);
 	if (!tool) {
 		return buildUnavailableToolResult(options, toolCallId, toolName);
 	}
@@ -676,7 +681,9 @@ function resolveMcpTool(
 	const preferReplace = cursorMcpPrefersReplaceEdit(toolName, args);
 	const tool = preferReplace
 		? options.getEditReplaceTool?.()
-		: (options.getExecutableTool?.(toolName) ?? options.tools.get(toolName));
+		: (options.getExecutableTool?.(toolName) ??
+			options.tools.get(normalizeToolName(toolName)) ??
+			options.tools.get(toolName));
 	return { tool, preferReplace };
 }
 

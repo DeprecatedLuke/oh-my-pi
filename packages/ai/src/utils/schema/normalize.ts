@@ -704,6 +704,23 @@ function mergeObjectCombinerVariants(schema: JsonObject, combiner: SchemaCombine
 	return nextSchema;
 }
 
+/** Whether a schema's root carries an `anyOf`/`oneOf`. */
+export function hasRootUnion(schema: JsonObject): boolean {
+	return JSON_SCHEMA_COMBINERS.some(combiner => Array.isArray(schema[combiner]));
+}
+
+/**
+ * Merge a root `anyOf`/`oneOf` of objects into one object schema: every branch's
+ * properties, requiring only what every branch requires. A discriminator survives
+ * as a nested union of `const`s; the tool's own validation still enforces the
+ * per-branch contract. A union with a non-object branch is left in place.
+ */
+export function mergeRootObjectUnion(schema: JsonObject): JsonObject {
+	let current = schema;
+	for (const combiner of JSON_SCHEMA_COMBINERS) current = mergeObjectCombinerVariants(current, combiner);
+	return current;
+}
+
 /**
  * True when a JSON Schema subtree carries any composition keyword (`anyOf`,
  * `oneOf`, `allOf`) in a schema position. Property *names* that happen to equal

@@ -680,6 +680,50 @@ describe("Zod root extras preserved through normalize", () => {
 	});
 });
 
+describe("adaptSchemaForStrict — root unions", () => {
+	it("merges a bare root union of objects into a single object in strict mode", () => {
+		const { schema, strict } = adaptSchemaForStrict(
+			{
+				anyOf: [
+					{ type: "object", properties: { op: { const: "a" }, x: { type: "string" } }, required: ["op", "x"] },
+					{ type: "object", properties: { op: { const: "b" }, y: { type: "number" } }, required: ["op"] },
+				],
+			},
+			true,
+		);
+		// OpenAI strict structured outputs reject a root-level union.
+		expect(strict).toBe(true);
+		expect(schema.type).toBe("object");
+		expect(schema.anyOf).toBeUndefined();
+		expect(schema.oneOf).toBeUndefined();
+		expect(Object.keys(schema.properties as Record<string, unknown>).sort()).toEqual(["op", "x", "y"]);
+	});
+
+	it("keeps a union that constrains an object root and gives up strict mode instead", () => {
+		const input = {
+			type: "object",
+			properties: { kind: { type: "string" } },
+			anyOf: [
+				{ type: "object", properties: { a: { type: "string" } } },
+				{ type: "object", properties: { b: { type: "number" } } },
+			],
+		};
+		expect(adaptSchemaForStrict(input, true)).toEqual({ schema: input, strict: false });
+	});
+
+	it("leaves a root-level union untouched in non-strict mode", () => {
+		const input = {
+			anyOf: [
+				{ type: "object", properties: { x: { type: "string" } } },
+				{ type: "object", properties: { y: { type: "number" } } },
+			],
+		};
+		const { schema, strict } = adaptSchemaForStrict(input, false);
+		expect(strict).toBe(false);
+		expect(Array.isArray(schema.anyOf)).toBe(true);
+	});
+});
+
 describe("adaptSchemaForStrict — unrepresentable open branches fall back to non-strict", () => {
 	const strictObject = (properties: Schema) => ({
 		type: "object",

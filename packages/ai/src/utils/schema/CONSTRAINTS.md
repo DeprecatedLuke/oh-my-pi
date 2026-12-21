@@ -16,6 +16,9 @@ This document is the operational contract for schema normalization/strictness in
 
 When strict mode is requested (`strict=true` at call site), the schema MUST satisfy all of the following after adaptation:
 
+0. **The root is an object, not a union**
+   - OpenAI strict structured outputs reject a root-level union: "the root level object of a schema must be an object, and not use anyOf". When the enforced schema still has a root `anyOf`/`oneOf`, `adaptSchemaForStrict` merges a bare union of objects into one object (every branch's properties, requiring only what all branches require) and enforces that. A discriminator survives as a nested union, which is allowed below the root. A union on an object root (`type`/`properties` beside it) constrains that object, so it is kept and the tool goes out non-strict; so does a union with a non-object branch.
+
 1. **Non-structural keywords are removed before strict enforcement**
    - Sanitization uses `sanitizeSchemaForStrictMode`.
    - Removed keys include formatting/validation/decorative keywords and unsupported structural extras:

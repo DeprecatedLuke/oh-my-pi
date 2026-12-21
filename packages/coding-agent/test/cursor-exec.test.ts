@@ -844,6 +844,55 @@ describe("CursorExecHandlers mounted tools", () => {
 		expect(result.isError).toBe(false);
 		expect(result.content).toEqual([{ type: "text", text: "ok" }]);
 	});
+	it("resolves legacy built-in aliases while preserving the requested Cursor call identity", async () => {
+		const events: AgentEvent[] = [];
+		const canonicalTool: AgentTool = {
+			name: "grep",
+			label: "Grep",
+			description: "canonical grep fixture",
+			parameters: type({}),
+			async execute() {
+				return { content: [{ type: "text", text: "canonical grep executed" }], details: {} };
+			},
+		};
+		const handlers = new CursorExecHandlers({
+			cwd: ".",
+			tools: new Map([[canonicalTool.name, canonicalTool]]),
+			emitEvent: event => events.push(event),
+		});
+
+		const result = await handlers.mcp({
+			name: "search",
+			providerIdentifier: "pi-agent",
+			toolName: "search",
+			toolCallId: "call-legacy-search",
+			args: { pattern: "needle" },
+			rawArgs: {},
+		});
+
+		expect(result).toMatchObject({
+			role: "toolResult",
+			toolCallId: "call-legacy-search",
+			toolName: "search",
+			content: [{ type: "text", text: "canonical grep executed" }],
+			isError: false,
+		});
+		const starts = events.filter(event => event.type === "tool_execution_start");
+		expect(starts).toHaveLength(1);
+		expect(starts[0]).toMatchObject({
+			toolCallId: "call-legacy-search",
+			toolName: "search",
+			args: { pattern: "needle" },
+		});
+		const ends = events.filter(event => event.type === "tool_execution_end");
+		expect(ends).toHaveLength(1);
+		expect(ends[0]).toMatchObject({
+			toolCallId: "call-legacy-search",
+			toolName: "search",
+			isError: false,
+			result: { content: [{ type: "text", text: "canonical grep executed" }] },
+		});
+	});
 
 	it("routes wrapped mounted tools through the approval gate", async () => {
 		let executed = false;

@@ -1,6 +1,6 @@
 import { $flag } from "@oh-my-pi/pi-utils";
 import { upgradeJsonSchemaTo202012 } from "./draft";
-import { tryEnforceStrictSchema } from "./normalize";
+import { hasRootUnion, mergeRootObjectUnion, tryEnforceStrictSchema } from "./normalize";
 
 /**
  * Set when callers want to globally bypass OpenAI strict-mode enforcement
@@ -22,6 +22,9 @@ export const NO_STRICT = $flag("PI_NO_STRICT");
  * - If `strict` is false, passes the upgraded schema through unchanged.
  * - If `strict` is true, attempts to enforce strict mode; falls back to
  *   non-strict if the schema isn't representable.
+ * - Strict mode rejects a root union, so a bare union of objects is merged into
+ *   one object. A union on an object root constrains that object: it is kept,
+ *   and the tool goes out non-strict.
  */
 export function adaptSchemaForStrict(
 	schema: Record<string, unknown>,
@@ -32,5 +35,11 @@ export function adaptSchemaForStrict(
 		return { schema: upgraded, strict: false };
 	}
 
-	return tryEnforceStrictSchema(upgraded);
+	const enforced = tryEnforceStrictSchema(upgraded);
+	if (!enforced.strict || !hasRootUnion(enforced.schema)) return enforced;
+	if (upgraded.type === undefined && upgraded.properties === undefined) {
+		const merged = tryEnforceStrictSchema(mergeRootObjectUnion(upgraded));
+		if (merged.strict && !hasRootUnion(merged.schema)) return merged;
+	}
+	return { schema: upgraded, strict: false };
 }
