@@ -227,6 +227,11 @@ export interface IsolatedRunOptions {
 	buildFailureResult: (err: unknown) => SingleResult;
 	/** Observe the real child result before post-run isolation work. */
 	onSubprocessResult?: (result: SingleResult) => void;
+	/**
+	 * Stores the settled run's changes from its worktree in place of the patch or
+	 * branch the runner would write (`patch-tool`); also called for failed runs.
+	 */
+	storeChanges?: (worktree: string, result: SingleResult) => Promise<SingleResult>;
 }
 
 /**
@@ -630,6 +635,17 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		// so their cleanup remains asynchronous.
 		if (deferredCleanup && result.exitCode === 0) {
 			await deferredCleanup;
+		}
+		if (opts.storeChanges) {
+			const stored = await opts.storeChanges(isolationDir, result);
+			// Unreadable changes leave no fingerprint: release then writes them out again rather than losing any.
+			if (opts.baseOptions.keepAlive !== false) {
+				handedOff = await runChanges.delta().then(
+					delta => deltaFingerprint(delta.rootPatch, delta.nestedPatches),
+					() => undefined,
+				);
+			}
+			return rememberAgentArtifacts(stored);
 		}
 		if (opts.mergeMode === "branch" && result.exitCode === 0) {
 			let commitResult: CommitToBranchResult | null;

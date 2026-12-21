@@ -29,6 +29,7 @@ import { MemoryProtocolHandler } from "./memory-protocol";
 import { MrProtocolHandler } from "./mr-protocol";
 import { OmpProtocolHandler } from "./omp-protocol";
 import { extractUriScheme, parseInternalUrl } from "./parse";
+import { PatchProtocolHandler } from "./patch-protocol";
 import { ProcProtocolHandler } from "./proc-protocol";
 import { RuleProtocolHandler } from "./rule-protocol";
 import { SecurityProtocolHandler } from "./security-protocol";
@@ -110,6 +111,7 @@ export class InternalUrlRouter {
 		this.register(new MemoryProtocolHandler());
 		this.register(new AgentProtocolHandler());
 		this.register(new HistoryProtocolHandler());
+		this.register(new PatchProtocolHandler());
 		this.register(new SessionProtocolHandler());
 		this.register(new LocalProtocolHandler());
 		this.register(new ProcProtocolHandler());

@@ -66,12 +66,13 @@ import {
 	renderIsolationSummary,
 	runIsolatedSubprocess,
 } from "./isolation-runner";
+import { NativePatchIsolation } from "./native-patches";
 import { AgentOutputManager } from "./output-manager";
 import type { PromptCacheFanoutMember } from "./prompt-cache-fanout";
 import { ovnfsWorkspace } from "./ovnfs";
 import { spawnRootSessionId } from "./root-session";
 import { resolveSpawnPolicy, spawnDenial } from "./spawn-policy";
-import type { AgentDefinition } from "./types";
+import type { AgentDefinition, TaskPatchResultMetadata } from "./types";
 import type {
 	AgentProgress,
 	SingleResult,
@@ -111,10 +112,12 @@ export interface StructuredSubagentSchemaResolution {
 	outputSchemaOverridesAgent: boolean;
 }
 
+export type StructuredSubagentMergeMode = "patch" | "branch" | "patch-tool";
+
 /** Isolation controls shared by the task and eval surfaces. */
 export interface StructuredSubagentIsolationControls {
 	requested?: boolean;
-	merge?: "patch" | "branch";
+	merge?: StructuredSubagentMergeMode;
 	apply?: boolean;
 }
 
@@ -233,7 +236,7 @@ export interface EffectiveSubagentPolicy {
 	schema: StructuredSubagentSchemaResolution;
 	planMode: boolean;
 	isIsolated: boolean;
-	mergeMode: "patch" | "branch";
+	mergeMode: StructuredSubagentMergeMode;
 	applyChanges: boolean;
 	enableLsp: boolean;
 	enableIrc: boolean;
@@ -249,6 +252,10 @@ export interface StructuredSubagentResult {
 	policy: EffectiveSubagentPolicy;
 	mergeSummary: string;
 	changesApplied: boolean | null;
+	/** Native patches of a `patch-tool` run. */
+	patches?: TaskPatchResultMetadata["patches"];
+	recoveryCaptureStatus?: TaskPatchResultMetadata["recoveryCaptureStatus"];
+	recoveryCaptureError?: string;
 	artifactsDir: string;
 	temporaryArtifacts: boolean;
 }
@@ -1120,6 +1127,20 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				);
 			}
 		}
+		const nativePatches =
+			isolationContext && policy.mergeMode === "patch-tool"
+				? new NativePatchIsolation({
+						session: request.session,
+						agentId: id,
+						repoRoot: isolationContext.repoRoot,
+						description:
+							request.assignment.trim() ||
+							trimToUndefined(request.identity?.label) ||
+							`changes from isolated task ${id}`,
+						apply: policy.applyChanges,
+					})
+				: undefined;
+		const mergeMode = policy.mergeMode === "patch-tool" ? "patch" : policy.mergeMode;
 		// An inline (`detached: false`) spawn keeps its parent's tool call open
 		// until the child finishes: no message to the parent lands before then.
 		const releaseHold =
@@ -1139,14 +1160,15 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				result = await runIsolatedSubprocess({
 					baseOptions,
 					context: isolationContext,
-					openWorkspace: openIsolatedWorkspace(request.session),
+					openWorkspace: nativePatches?.openWorkspace ?? openIsolatedWorkspace(request.session),
 					agentId: id,
-					mergeMode: policy.mergeMode,
+					mergeMode,
 					artifactsDir: lease.artifactsDir,
 					description: trimToUndefined(request.identity?.label),
 					buildCommitMessage: makeIsolationCommitMessage(request.session),
 					buildFailureResult: buildFailureResult(request, policy, id, Date.now()),
 					onSubprocessResult,
+					storeChanges: nativePatches?.store,
 				});
 			}
 		} finally {
@@ -1160,7 +1182,10 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			(result.exitCode !== 0 || result.error !== undefined || result.aborted === true) &&
 			(result.patchPath !== undefined || result.branchName !== undefined || (result.nestedPatches?.length ?? 0) > 0);
 
-		if (
+		if (nativePatches) {
+			changesApplied = nativePatches.changesApplied;
+			mergeSummary = nativePatches.summary(result);
+		} else if (
 			policy.isIsolated &&
 			isolationContext &&
 			policy.applyChanges &&
@@ -1171,7 +1196,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			const outcome = await mergeIsolatedChanges({
 				result,
 				repoRoot: isolationContext.repoRoot,
-				mergeMode: policy.mergeMode,
+				mergeMode,
 				recordFileChange: change => request.session.recordFileChange?.(change),
 				parentAgentId: request.session.getAgentId?.() ?? MAIN_AGENT_ID,
 			});
@@ -1181,7 +1206,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 				const nestedPatchSummary = await applyEligibleNestedPatches({
 					result,
 					repoRoot: isolationContext.repoRoot,
-					mergeMode: policy.mergeMode,
+					mergeMode,
 					changesApplied: outcome.changesApplied,
 					mergedBranchForNestedPatches: outcome.mergedBranchForNestedPatches,
 					commitMessage: makeIsolationCommitMessage(request.session)(),
@@ -1211,6 +1236,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			policy,
 			mergeSummary,
 			changesApplied,
+			...nativePatches?.metadata,
 			artifactsDir: lease.artifactsDir,
 			temporaryArtifacts: lease.temporary,
 		};

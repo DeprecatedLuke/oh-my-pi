@@ -16,6 +16,8 @@
 - Added `/find-refusal` and `/find-refusal-stacking` to list redaction patterns for whatever made the model refuse.
 - Added `/rewrite` to edit the current context with the `uncensored` model and continue in a new session.
 - Added `retry.cyberFallbackModels` to choose which model takes over when a provider refuses a subagent or advisor turn.
+- Added the `patch` tool, `patch://` URLs, and the `patch-tool` value of `task.isolation.merge`, which store isolated subagent edits as durable patches and apply them to clean repositories.
+- Edits of an aborted or failed isolated task are kept as a recovery patch.
 
 ### Changed
 

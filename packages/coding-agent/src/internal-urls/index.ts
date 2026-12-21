@@ -23,6 +23,7 @@ export * from "./memory-protocol";
 export * from "./omp-protocol";
 export * from "./omp-scope";
 export * from "./parse";
+export * from "./patch-protocol";
 export * from "./remote-edit";
 export * from "./router";
 export * from "./rule-protocol";

@@ -15,6 +15,7 @@ export const BUILTIN_TOOL_NAMES = [
 	"grep",
 	"find",
 	"lsp",
+	"patch",
 	"checkpoint",
 	"rewind",
 	"context_notes",
@@ -75,6 +76,7 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	memory_edit: { summary: "Edit or forget long-term memories", defaultState: "off" },
 	learn: { summary: "Capture reusable lessons in long-term memory", defaultState: "off" },
 	manage_skill: { summary: "Create, update, or delete managed skills", defaultState: "off" },
+	patch: { summary: "List, apply, reapply, or drop durable task patches", defaultState: "on" },
 	security_scan: { summary: "Run security scans", defaultState: "off" },
 };
 

@@ -1,4 +1,4 @@
-import type { AgentSource } from "./task-details";
+import type { AgentSource, SingleResult } from "./task-details";
 export { TASK_SUBAGENT_PROGRESS_CHANNEL, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "./session-observer-registry";
 export type { SubagentProgressPayload, SubagentLifecyclePayload, SubagentRunEnd } from "./session-observer-registry";
 import { type BaseType, type FluentType, type } from "@oh-my-pi/omptype";
@@ -329,3 +329,42 @@ export interface AgentDefinition {
 	source: AgentSource;
 	filePath?: string;
 }
+
+/** Status of a native patch captured/applied for an isolated task. */
+export type TaskPatchStatus = "pending" | "applied" | "conflicted" | "failed";
+
+/** A per-file conflict surfaced when a native patch could not be applied. */
+export interface TaskPatchConflict {
+	path: string;
+	reason: string;
+	expectedHash?: string;
+	actualHash?: string;
+}
+
+/** Summary of a native patch produced by the `patch-tool` merge strategy. */
+export interface TaskPatchSummary {
+	patchId: string;
+	status: TaskPatchStatus;
+	repoPath: string;
+	repoLabel: string;
+	uri: string;
+	message?: string;
+	commit?: string;
+	error?: string;
+	conflicts?: TaskPatchConflict[];
+	/** Set when this summary records edits captured from an aborted task (preserved, not applied). */
+	recovery?: boolean;
+}
+
+/** Metadata attached to a task result by the native patch merge adapter. */
+export interface TaskPatchResultMetadata {
+	patches?: TaskPatchSummary[];
+	recoveryCaptureStatus?: "preserved" | "empty" | "failed";
+	recoveryCaptureError?: string;
+}
+
+/**
+ * Upstream task result plus native patch metadata kept at the coding-agent
+ * boundary. The shared TUI result schema remains unchanged.
+ */
+export type TaskResult = SingleResult & TaskPatchResultMetadata;
