@@ -17,6 +17,7 @@ import {
 	SessionManager,
 	Settings,
 } from "@oh-my-pi/pi-coding-agent";
+import { cfgReadSummarizeEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 export type InProcessEventListener = (event: AgentEvent) => void;
 
@@ -53,7 +54,7 @@ export interface DiscoverSharedInfraOptions {
 /** Discover shared infrastructure once for the entire benchmark run. */
 export async function discoverSharedInfra(options: DiscoverSharedInfraOptions = {}): Promise<SharedInfra> {
 	// Initialize global Settings singleton (required by code paths that use the global `settings` proxy)
-	const overrides: Record<string, unknown> = { ...options.settings };
+	const overrides: Record<string, unknown> = { "advisor.enabled": false, ...options.settings };
 	if (options.editVariant && options.editVariant !== "auto") {
 		overrides["edit.mode"] = options.editVariant;
 	}
@@ -104,7 +105,7 @@ export class InProcessClient {
 			// fail session initialization), so each client gets its own registry.
 			agentRegistry: new AgentRegistry(),
 			systemPrompt: this.#options.appendSystemPrompt
-				? (defaultPrompt: string[]) => [...defaultPrompt, this.#options.appendSystemPrompt!]
+				? (_defaultPrompt: string[]) => [this.#options.appendSystemPrompt!]
 				: undefined,
 			toolNames: this.#options.tools ?? ["read", "edit", "write"],
 			hasUI: false,
@@ -118,6 +119,16 @@ export class InProcessClient {
 
 		this.#sessionResult = result;
 		this.#session = result.session;
+		// Force-exclude custom tools (generate_image, etc.) that createAgentSession
+		// force-includes via alwaysInclude, regardless of the toolNames filter.
+		// This rebuilds the system prompt without their descriptions, saving ~300 tokens.
+		await this.#session.setActiveToolsByName(this.#options.tools ?? ["read", "edit", "write"]);
+
+		// Disable structural summary for read tool — benchmark tasks need to see
+		// full file content with line numbers on the first read. The structural
+		// summary elides function bodies with `…`, forcing the model to re-read
+		// with a range selector (double-read pattern wastes ~2K-10K tokens on 003 tasks).
+		cfgReadSummarizeEnabled.override(this.#session.settings, false);
 
 		// Subscribe to events and forward to listeners
 		this.#unsubscribe = this.#session.subscribe((event: AgentSessionEvent) => {
