@@ -535,6 +535,46 @@ export class SecretObfuscator {
 	}
 
 	/**
+	 * Add plain secrets discovered after construction (values of a dotenv file
+	 * read during the session). Every value is reserved before the first mint, as
+	 * in the constructor. Values that already have a placeholder or replacement
+	 * keep it. No-op while outbound obfuscation is switched off.
+	 */
+	registerPlainSecrets(entries: readonly SecretEntry[]): void {
+		if (!this.#obfuscating) return;
+		this.#registerOwnPlainSecrets(entries);
+	}
+
+	#registerOwnPlainSecrets(entries: readonly SecretEntry[]): void {
+		for (const entry of entries) {
+			if (entry.type === "plain") this.#configuredSecretValues.add(entry.content);
+		}
+		for (const { type, mode, content, friendlyName, replacement } of entries) {
+			if (type !== "plain") continue;
+			if (mode === "replace") {
+				if (!this.#replaceMappings.has(content)) {
+					this.#replaceMappings.set(content, replacement ?? this.#generateSecretReplacement(content));
+				}
+			} else {
+				if (content.length < MIN_OBFUSCATE_SECRET_LEN) continue;
+				const named = this.#namedPlainOrigins.get(content);
+				if (named !== undefined) {
+					// The named token stays in use; removing the name must fall back to a plain one.
+					named.configured = true;
+					named.placeholder ??= this.#createPlaceholder(content, friendlyName);
+				} else if (!this.#plainMappings.has(content)) {
+					// A regex may have minted this value only in its match context; the bare value reuses that token.
+					this.#plainMappings.set(
+						content,
+						this.#regexPlaceholders.get(content) ?? this.#createPlaceholder(content, friendlyName),
+					);
+				}
+			}
+			this.#hasConfiguredSecrets = true;
+		}
+	}
+
+	/**
 	 * The keyed-hash key makes obfuscate-mode placeholder bases un-dictionaryable,
 	 * but it can be persisted in a user-readable file (`secret-placeholder.key`).
 	 * A prompt-injected tool read (read/bash) could otherwise surface it to the

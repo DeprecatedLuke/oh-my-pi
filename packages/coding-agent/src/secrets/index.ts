@@ -1,6 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { parseEnv } from "node:util";
 import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { YAML } from "bun";
@@ -210,8 +211,75 @@ const MIN_ENV_VALUE_LENGTH = 8;
 /** Collect environment variable values that look like secrets. */
 export function collectEnvSecrets(): SecretEntry[] {
 	const entries: SecretEntry[] = [];
+	collectSecretsFromEnvRecord(process.env, entries, new Set());
+	return entries;
+}
+
+/** Dotenv templates hold placeholder values, never real secrets. */
+const DOTENV_TEMPLATE_RE = /\.(?:example|sample|template|dist|defaults?)$/i;
+
+/**
+ * Whether a file's base name is dotenv-shaped, so its values may be secrets:
+ * `.env`, `.env.<mode>` (`.env.local`, `.env.production`, …), or `<name>.env`.
+ */
+export function isDotenvSecretsFile(name: string): boolean {
+	if (name !== ".env" && !name.startsWith(".env.") && !name.endsWith(".env")) return false;
+	return !DOTENV_TEMPLATE_RE.test(name);
+}
+
+/**
+ * Collect secret-looking values from the dotenv files directly inside `cwd`
+ * (non-recursive): `.env`, `.env.*`, and `*.env`, skipping templates such as
+ * `.env.example`. Values pass the same filter as process environment
+ * variables — secret-shaped names plus connection-URL passwords — so ordinary
+ * config (`NODE_ENV=development`, `PORT=3000`) is never obfuscated.
+ */
+export async function collectDotenvFileSecrets(cwd: string): Promise<SecretEntry[]> {
+	let names: string[];
+	try {
+		const dirents = await fs.promises.readdir(cwd, { withFileTypes: true });
+		names = dirents.filter(d => d.isFile() && isDotenvSecretsFile(d.name)).map(d => d.name);
+	} catch (err) {
+		if (isEnoent(err)) return [];
+		logger.warn("Failed to scan cwd for dotenv files", { cwd, error: String(err) });
+		return [];
+	}
+	names.sort();
+	const records = await Promise.all(
+		names.map(async name => {
+			const filePath = path.join(cwd, name);
+			try {
+				return parseEnv(await Bun.file(filePath).text());
+			} catch (err) {
+				logger.warn("Failed to read dotenv file for secrets", { path: filePath, error: String(err) });
+				return {};
+			}
+		}),
+	);
+	const entries: SecretEntry[] = [];
 	const seen = new Set<string>();
-	for (const [name, value] of Object.entries(process.env)) {
+	for (const record of records) collectSecretsFromEnvRecord(record, entries, seen);
+	return entries;
+}
+
+/**
+ * Secret entries for already-read dotenv text, using the same selection as the
+ * startup dotenv scan. Callers that read a dotenv file during a session pass
+ * the full raw text here and register the result with the live obfuscator.
+ */
+export function collectDotenvSecrets(text: string): SecretEntry[] {
+	const entries: SecretEntry[] = [];
+	collectSecretsFromEnvRecord(parseEnv(text), entries, new Set());
+	return entries;
+}
+
+/** Append secret-looking values from `env` to `entries`, skipping values already in `seen`. */
+function collectSecretsFromEnvRecord(
+	env: Record<string, string | undefined>,
+	entries: SecretEntry[],
+	seen: Set<string>,
+): void {
+	for (const [name, value] of Object.entries(env)) {
 		if (!value || value.length < MIN_ENV_VALUE_LENGTH) continue;
 		if (!SECRET_ENV_PATTERNS.test(name)) continue;
 		if (seen.has(value)) continue;
@@ -220,7 +288,7 @@ export function collectEnvSecrets(): SecretEntry[] {
 	}
 	// Second pass: extract passwords embedded in connection-URL values
 	// (e.g. scheme://user:password@host) regardless of the variable name.
-	for (const [, value] of Object.entries(process.env)) {
+	for (const value of Object.values(env)) {
 		const match = CONNECTION_URL_PASSWORD_RE.exec(value ?? "");
 		if (!match) continue;
 		const password = match[1];
@@ -238,7 +306,6 @@ export function collectEnvSecrets(): SecretEntry[] {
 			// Malformed percent-encoding — the raw password is already registered.
 		}
 	}
-	return entries;
 }
 
 /**
@@ -279,7 +346,8 @@ export interface BuildSecretObfuscatorOptions {
 /**
  * Build a session's obfuscator without loading any other named secrets. Explicit
  * entries that need stable tokens force key creation; built-in patterns resolve
- * the key lazily.
+ * the key lazily. The scanner also reads secret-shaped values from dotenv files in
+ * `cwd`.
  */
 export async function buildSecretObfuscator({
 	cwd,
@@ -288,8 +356,17 @@ export async function buildSecretObfuscator({
 	includeScanner,
 	namedSecrets,
 }: BuildSecretObfuscatorOptions): Promise<SecretObfuscator | undefined> {
-	const entries = includeScanner ? collectEnvSecrets() : [];
-	if (includeScanner) entries.push(...(await logger.time("loadSecrets", loadSecrets, cwd, agentDir)));
+	const entries: SecretEntry[] = [];
+	if (includeScanner) {
+		const [fileEntries, dotenvEntries] = await Promise.all([
+			logger.time("loadSecrets", loadSecrets, cwd, agentDir),
+			collectDotenvFileSecrets(cwd),
+		]);
+		const envEntries = collectEnvSecrets();
+		// Bun autoloads `.env` into the process environment, so drop values already collected there.
+		const envValues = new Set(envEntries.map(entry => entry.content));
+		entries.push(...envEntries, ...dotenvEntries.filter(entry => !envValues.has(entry.content)), ...fileEntries);
+	}
 	const placeholderKey =
 		namedSecrets?.length || secretEntriesNeedPlaceholderKey(entries)
 			? await getSecretPlaceholderKey(keyDir)

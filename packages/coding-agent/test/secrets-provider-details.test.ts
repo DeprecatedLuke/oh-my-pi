@@ -164,6 +164,14 @@ describe("tool-result details across requests", () => {
 		expect(detailsOf(second)).toBe(detailsOf(first));
 	});
 
+	it("redacts a value registered after the details were found clean", () => {
+		const secrets = redactor();
+		const messages = [toolResult({ text: "found-later-0c55" })];
+		obfuscateProviderContext(secrets, { messages });
+		secrets.registerPlainSecrets([{ type: "plain", content: "found-later-0c55" }]);
+		expect(JSON.stringify(obfuscateProviderContext(secrets, { messages }))).not.toContain("found-later-0c55");
+	});
+
 	it("walks details again once their owner edits them and invalidates the message", () => {
 		const secrets = redactor();
 		const details = { text: "clean" };
