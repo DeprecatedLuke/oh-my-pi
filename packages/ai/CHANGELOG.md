@@ -8,6 +8,7 @@
 - Image generation and editing now work through Stencil with `xai/grok-imagine-image-2.0` and `xai/grok-imagine-image`, with up to five reference images.
 - Added OpenCode Go usage for Console sign-ins, shown per account.
 - Added Mistral Vibe and API monthly budgets to usage reports.
+- Added `exclusive` to auth-gateway client entries, reserving a client's bound accounts from every other requester.
 
 ### Changed
 

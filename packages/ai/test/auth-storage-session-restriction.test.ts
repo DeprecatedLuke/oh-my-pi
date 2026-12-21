@@ -128,6 +128,36 @@ describe("AuthStorage session account restrictions", () => {
 		expect(fixture.auth.sessions.permits(PROVIDER, "session", accountB.credentialId)).toBe(true);
 	});
 
+	test("reserves an exclusive restriction's accounts from every other session until it is lifted", async () => {
+		// Reserved account first, so an ignored reservation would be the natural pick.
+		await fixture.auth.credentials.set(PROVIDER, [account("b"), account("a")]);
+		const [accountB, accountA] = fixture.auth.oauth.accounts(PROVIDER);
+		if (!accountA || !accountB) throw new Error("expected stored accounts");
+		const listed = (sessionId?: string) =>
+			fixture.auth.oauth.accounts(PROVIDER, sessionId).map(account => account.accountId);
+		expect(fixture.auth.sessions.pin(PROVIDER, "parent", accountB.credentialId)).toBe(true);
+
+		const lease = fixture.auth.sessions.restrict(PROVIDER, "owner", ["account:acc-b"], { exclusive: true });
+		// A restriction of its own wins over another session's reservation.
+		fixture.auth.sessions.restrict(PROVIDER, "peer", ["account:acc-b"]);
+
+		// A pin taken before the reservation is neither inherited nor reused.
+		expect(fixture.auth.sessions.inherit("parent", "child")).toBe(0);
+		expect(await fixture.auth.keys.get(PROVIDER, "parent")).toBe("access-a");
+		expect(fixture.auth.sessions.pin(PROVIDER, "other", accountB.credentialId)).toBe(false);
+		for (let request = 0; request < 3; request++) expect(await fixture.auth.keys.get(PROVIDER)).toBe("access-a");
+		expect(listed("other")).toEqual(["acc-a"]);
+		expect(listed()).toEqual(["acc-a"]);
+		expect(await fixture.auth.keys.get(PROVIDER, "owner")).toBe("access-b");
+		expect(await fixture.auth.keys.get(PROVIDER, "peer")).toBe("access-b");
+		expect(listed("peer")).toEqual(["acc-b", "acc-a"]);
+
+		fixture.auth.sessions.unrestrict(PROVIDER, "owner", lease);
+		expect(listed("other")).toEqual(["acc-b", "acc-a"]);
+		expect(fixture.auth.sessions.pin(PROVIDER, "other", accountB.credentialId)).toBe(true);
+		expect(await fixture.auth.keys.get(PROVIDER, "other")).toBe("access-b");
+	});
+
 	test("keeps restrictions across a credential store replacement", async () => {
 		fixture.auth.sessions.restrict(PROVIDER, "session", ["account:acc-b"]);
 		const replacement = await SqliteAuthCredentialStore.open(
