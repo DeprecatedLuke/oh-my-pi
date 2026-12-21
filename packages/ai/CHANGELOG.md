@@ -10,6 +10,7 @@
 ### Changed
 
 - Strict tools on Claude Opus 5.6 and Sonnet 5.6 are no longer held to the optional and union parameter limits of earlier models.
+- Private-use glyphs (such as nerd font icons) are now encoded for every model, not only Anthropic ones.
 
 ### Fixed
 

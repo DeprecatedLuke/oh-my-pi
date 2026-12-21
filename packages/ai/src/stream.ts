@@ -563,7 +563,8 @@ function streamWire<TApi extends Api>(
 	context: Context,
 	options: OptionsForApi<TApi> | undefined,
 ): AssistantMessageEventStream {
-	if (!model.requiresGlyphTokenization) {
+	// A pi-native gateway runs this codec against the provider itself; encoding here too double-escapes every token.
+	if (model.transport === "pi-native") {
 		return withProviderInFlightLimit(model, context, options, limited =>
 			streamDispatch(model, context, options, limited),
 		);
@@ -910,9 +911,7 @@ function streamSimpleAttempt<TApi extends Api>(
 	// Requests without an effort keep unknown thinking controls off the wire.
 	const effortRequested = options.reasoning !== undefined && !options.disableReasoning && !options.forceReasoningOff;
 	if (!effortRequested) model = withoutUnverifiedThinking(model);
-	if (!model.requiresGlyphTokenization) {
-		return streamSimpleRequest(model, context, options);
-	}
+	if (model.transport === "pi-native") return streamSimpleRequest(model, context, options);
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options.cursorExecHandlers ?? options.execHandlers;
 	const wrappedExecHandlers = execHandlers === undefined ? undefined : codec.wrapCursorExecHandlers(execHandlers);

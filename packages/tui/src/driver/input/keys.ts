@@ -235,6 +235,14 @@ const KEYPAD: Readonly<Record<number, { readonly text?: string; readonly nav?: s
 	57427: { nav: "clear" },
 };
 
+/**
+ * Whether `cp` is one of kitty's functional-key codepoints (57344–57454, the start of the private use area).
+ * The rest of the private use area is text: icon glyphs (Nerd Fonts) a user types or a keymap sends.
+ */
+export function isKittyFunctionalCodepoint(cp: number): boolean {
+	return cp >= 57344 && cp <= 57454;
+}
+
 /** Name of a non-keypad codepoint, or null when it has none (modifier keys, media keys, lock keys). */
 function codepointName(cp: number): string | null {
 	switch (cp) {
@@ -252,7 +260,7 @@ function codepointName(cp: number): string | null {
 	}
 	// F13–F35 live in the private use area.
 	if (cp >= 57376 && cp <= 57398) return `f${cp - 57376 + 13}`;
-	if (cp >= 57344 && cp <= 63743) return null;
+	if (isKittyFunctionalCodepoint(cp)) return null;
 	if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0) || cp > 0x10ffff) return null;
 	return String.fromCodePoint(cp);
 }

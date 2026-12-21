@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+
+### Fixed
+
+- Fixed typed private-use glyphs such as Nerd Font icons being dropped in kitty keyboard mode.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

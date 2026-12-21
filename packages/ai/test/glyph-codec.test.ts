@@ -271,9 +271,10 @@ describe("glyph stream decode", () => {
 	});
 });
 describe("streamSimple glyph boundary", () => {
-	it("leaves mock requests and responses untouched", async () => {
+	it("encodes non-Anthropic requests and decodes tokens in their responses", async () => {
 		registerMockApi();
 		const glyph = "\ue0a0";
+		const token = "\u27e6Ue0a0\u27e7";
 		const context: Context = {
 			messages: [
 				{
@@ -292,16 +293,16 @@ describe("streamSimple glyph boundary", () => {
 				if (message?.role !== "toolResult") throw new Error("expected provider-visible tool result");
 				const block = message.content[0];
 				if (block?.type !== "text") throw new Error("expected provider-visible text");
-				expect(block.text).toBe(`icon: ${glyph}`);
+				expect(block.text).toStartWith(`icon: ${token}`);
 				return {
-					content: [{ type: "toolCall", name: "write", arguments: { content: "left ⟦Ue0a0⟧ right" } }],
+					content: [{ type: "toolCall", name: "write", arguments: { content: `left ${token} right` } }],
 				};
 			},
 		});
 		const result = await streamSimple(mock.model, context).result();
 		const call = result.content[0];
 		if (call?.type !== "toolCall") throw new Error("expected resolved tool call");
-		expect(call.arguments).toEqual({ content: "left ⟦Ue0a0⟧ right" });
+		expect(call.arguments).toEqual({ content: `left ${glyph} right` });
 		const stored = context.messages[0];
 		if (stored?.role !== "toolResult" || stored.content[0]?.type !== "text") {
 			throw new Error("expected stored tool result");
