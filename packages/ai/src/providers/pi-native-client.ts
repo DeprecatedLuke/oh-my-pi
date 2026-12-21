@@ -16,15 +16,17 @@
  * itself stays credential-free.
  */
 import * as os from "node:os";
-import { getAppName, getInstallId, readSseJson } from "@oh-my-pi/pi-utils";
+import { getAppName, getInstallId, readSseJson, type ServerSentEvent } from "@oh-my-pi/pi-utils";
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import * as AIError from "../error";
+import { summarizeHtmlErrorBody } from "../error/html-body";
 import type {
 	Api,
 	AssistantMessageEvent,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
 	Context,
 	Model,
+	RawSseEvent,
 	SimpleStreamOptions,
 } from "../types";
 import { createAbortSourceTracker } from "../utils/abort";
@@ -36,6 +38,9 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { appendRetryAfterHint } from "../utils/retry-after";
+import { toolWireSchema } from "../utils/schema";
+import { notifyRawSseEvent } from "../utils/sse-debug";
 import { createInitialAssistantMessage } from "./assistant-stream";
 
 const PI_NATIVE_STREAM_IDLE_TIMEOUT_ERROR = "pi-native stream stalled while waiting for the next event";
@@ -44,6 +49,29 @@ const PI_NATIVE_STREAM_FIRST_EVENT_TIMEOUT_ERROR = "pi-native stream timed out w
 function isPiNativeProgressEvent(event: unknown): boolean {
 	if (typeof event !== "object" || event === null || !("type" in event)) return true;
 	return event.type !== "start";
+}
+
+const WIRE_TYPE_PREFIX = '{"type":"';
+
+/**
+ * Report each gateway frame to `onSseEvent`, `: keepalive` comments included, so request
+ * monitors see the stream move. The wire's `data:` frames carry no `event:` line; they are
+ * named after the serialized event's leading `type` without parsing the (often large) payload.
+ */
+function piNativeSseObserver(
+	onSseEvent: SimpleStreamOptions["onSseEvent"],
+	model: Model<Api>,
+	requestId: string | null,
+): ((event: ServerSentEvent) => void) | undefined {
+	if (!onSseEvent) return undefined;
+	const observer = (event: RawSseEvent): void => onSseEvent(event, model);
+	return event => {
+		if (event.event === null && event.data.startsWith(WIRE_TYPE_PREFIX)) {
+			const end = event.data.indexOf('"', WIRE_TYPE_PREFIX.length);
+			if (end > 0) event.event = event.data.slice(WIRE_TYPE_PREFIX.length, end);
+		}
+		notifyRawSseEvent(observer, event, requestId);
+	};
 }
 
 /**
@@ -63,30 +91,37 @@ function buildWireOptions(options: SimpleStreamOptions | undefined): Record<stri
 	return wire;
 }
 
+/**
+ * The gateway's `{ error: { type, message } }` body, or — for a failure of the gateway itself or of
+ * the proxy in front of it — `auth-gateway <status>: <body>`. The body is read once: an ingress's
+ * plain-text or HTML 503 page is not JSON. Retry-After rides along as the `retry-after-ms=` hint,
+ * since only the message reaches the session's retry policy.
+ */
 async function decodeGatewayError(response: Response): Promise<AIError.AuthGatewayError> {
 	const status = response.status;
+	const text = await response.text().catch(() => "");
 	let body: unknown;
 	try {
-		body = await response.json();
+		body = JSON.parse(text);
 	} catch {
-		body = await response.text().catch(() => "");
+		body = undefined;
 	}
-	if (typeof body === "object" && body !== null && "error" in body) {
-		const err = (body as { error: unknown }).error;
-		if (typeof err === "object" && err !== null) {
-			const message = (err as { message?: unknown }).message;
-			const type = (err as { type?: unknown }).type;
-			return new AIError.AuthGatewayError(
-				typeof message === "string" ? message : `auth-gateway ${status}`,
-				status,
-				response.headers,
-				typeof type === "string" ? type : undefined,
-			);
-		}
+	const err = typeof body === "object" && body !== null && "error" in body ? body.error : undefined;
+	if (typeof err === "object" && err !== null) {
+		const message = "message" in err && typeof err.message === "string" ? err.message : `auth-gateway ${status}`;
+		const type = "type" in err && typeof err.type === "string" ? err.type : undefined;
+		return new AIError.AuthGatewayError(
+			appendRetryAfterHint(message, response.headers),
+			status,
+			response.headers,
+			type,
+		);
 	}
-	const text = typeof body === "string" ? body : JSON.stringify(body);
+	const detail =
+		summarizeHtmlErrorBody(text, status, response.headers.get("content-type")) ??
+		(text.trim() || response.statusText);
 	return new AIError.AuthGatewayError(
-		`auth-gateway ${status}: ${text || response.statusText}`,
+		appendRetryAfterHint(`auth-gateway ${status}: ${detail}`, response.headers),
 		status,
 		response.headers,
 	);
@@ -191,7 +226,10 @@ export function streamPiNative<TApi extends Api>(
 			);
 			const body = JSON.stringify({
 				modelId: `${model.provider}/${model.id}`,
-				context,
+				// ArkType and zod-facade schemas are functions, which JSON drops: send their JSON Schema.
+				context: context.tools
+					? { ...context, tools: context.tools.map(tool => ({ ...tool, parameters: toolWireSchema(tool) })) }
+					: context,
 				options: buildWireOptions(options),
 				stream: true,
 			});
@@ -223,12 +261,8 @@ export function streamPiNative<TApi extends Api>(
 			}
 			// Callers can truthfully inspect the gateway HTTP response, but its
 			// request body is opaque here; callbacks themselves never cross the wire.
-			await notifyProviderResponse(
-				options,
-				response,
-				model,
-				response.headers.get("x-request-id") ?? response.headers.get("request-id"),
-			);
+			const requestId = response.headers.get("x-request-id") ?? response.headers.get("request-id");
+			await notifyProviderResponse(options, response, model, requestId);
 			if (!response.body) {
 				stream.fail(
 					new AIError.AuthGatewayError("auth-gateway returned empty body", response.status, response.headers),
@@ -239,6 +273,7 @@ export function streamPiNative<TApi extends Api>(
 			const source = readSseJson<PiNativeWireEvent>(
 				response.body as ReadableStream<Uint8Array>,
 				abortTracker.requestSignal,
+				piNativeSseObserver(options?.onSseEvent, model as Model<Api>, requestId),
 			);
 			const watchedSource = iterateWithIdleTimeout(source, {
 				idleTimeoutMs,

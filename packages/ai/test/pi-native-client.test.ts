@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, mock } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
 import type { BodyInit } from "bun";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
@@ -129,6 +130,25 @@ function fakeBedrockModel(overrides: Partial<Model<"bedrock-converse-stream">> =
 		...overrides,
 	} as ModelSpec<"bedrock-converse-stream">);
 }
+
+it("sends live tool schemas to the gateway as JSON Schema", async () => {
+	const { promise, resolve } = Promise.withResolvers<string>();
+	const fetchImpl: FetchImpl = async (_url, init) => {
+		resolve(String(init?.body));
+		return fakeResponse([{ type: "done", reason: "stop", message: baseAssistant() }]);
+	};
+	const context: Context = {
+		messages: [{ role: "user", content: "go", timestamp: 0 }],
+		tools: [
+			{ name: "ark", description: "", parameters: type({ n: "number" }) },
+			{ name: "union", description: "", parameters: type({ op: "'a'" }).or({ op: "'b'", n: "number" }) },
+		],
+	};
+	await streamPiNative(getBundledModel("anthropic", "claude-opus-4-8"), context, { fetch: fetchImpl }).result();
+	const { context: sent } = JSON.parse(await promise);
+	expect(sent.tools[0].parameters).toMatchObject({ properties: { n: { type: "number" } }, required: ["n"] });
+	expect(sent.tools[1].parameters.anyOf).toHaveLength(2);
+});
 
 const baseContext: Context = {
 	systemPrompt: ["you are helpful"],
@@ -303,6 +323,17 @@ describe("streamPiNative event flow", () => {
 		[502, "bad gateway", /502/],
 	] as const)("maps HTTP %i gateway errors", async (status, body, message) => {
 		await expect(native(async () => new Response(body, { status })).result()).rejects.toThrow(message);
+	});
+
+	it("names an ingress 503 page as a gateway outage and carries its Retry-After", async () => {
+		const page = "<html><head><title>503 Service Temporarily Unavailable</title></head><body>nginx</body></html>";
+		const response = new Response(page, {
+			status: 503,
+			headers: { "content-type": "text/html", "retry-after": "7" },
+		});
+		const message = "auth-gateway 503: 503 Service Temporarily Unavailable retry-after-ms=7000";
+		await expect(native(async () => response).result()).rejects.toThrow(message);
+		expect(AIError.isAuthGatewayOutage(message)).toBe(true);
 	});
 
 	it("rejects when SSE headers arrive without a first event", async () => {
