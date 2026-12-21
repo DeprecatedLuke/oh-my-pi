@@ -20,6 +20,8 @@
 - Edits of an aborted or failed isolated task are kept as a recovery patch.
 - Added the `async:jobs:changed` extension event with the number of running background jobs.
 - Extension URL schemes can let `edit` patch their files in place (`fileEdits`) and hide YAML frontmatter from reads (`hideFrontmatter`).
+- Added the `ultrasolve` magic keyword for maximum thinking with a self-contained solver handoff.
+- Added the `solver` model role for agents that take on hard problems. It uses the `slow` model until you assign one.
 
 ### Changed
 

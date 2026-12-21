@@ -758,7 +758,10 @@ export class ModelControls {
 		if (minimumSupportedEffort(model) === undefined) return;
 
 		let resolved: Effort | undefined;
-		if (this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink")) {
+		if (
+			(this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink")) ||
+			(this.#host.magicKeywordEnabled("ultrasolve") && containsMagicKeyword(promptText, "ultrasolve"))
+		) {
 			// The user explicitly asked for maximum thinking; bypass the classifier
 			// (and the `providers.autoThinkingMaxEffort` ceiling) and jump straight
 			// to the highest supported level for this model.

@@ -1342,10 +1342,12 @@ function shouldInheritDefaultBeforePriority(role: ModelRole): boolean {
  * `smol` so it picks the same configured, inherited, or built-in fast model.
  * The `memory` role first reuses a configured/effective `tiny` role, then the
  * same `smol` priority list. The `widget` role — the author of background-job
- * widget specs — resolves exactly like `smol` until configured on its own.
+ * widget specs — resolves exactly like `smol` until configured on its own, and
+ * `solver` exactly like `slow`.
  */
 const ROLE_PRIORITY_ALIAS: Partial<Record<ModelRole, string>> = {
 	advisor: "slow",
+	solver: "slow",
 	memory: "smol",
 	tiny: "smol",
 	widget: "smol",
@@ -1359,6 +1361,7 @@ interface ConfiguredRoleFallback {
 
 const ROLE_CONFIGURED_FALLBACK: Partial<Record<ModelRole, ConfiguredRoleFallback>> = {
 	advisor: { role: "slow", configuredOnly: true },
+	solver: { role: "slow", configuredOnly: false },
 	memory: { role: "tiny", configuredOnly: false },
 	tiny: { role: "smol", configuredOnly: false },
 	widget: { role: "smol", configuredOnly: false },

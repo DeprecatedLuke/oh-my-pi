@@ -11136,8 +11136,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const turnBudget = parseTurnBudget(text);
 		this.sessionManager.beginTurnBudget(turnBudget?.total ?? null, turnBudget?.hard ?? false);
 		const keywordNotices: CustomMessage[] = [];
+		// Ultrasolve carries ultrathink's maximum-thinking request, so its own notice stands in for ultrathink's.
+		const ultrasolveActive = this.#magicKeywordEnabled("ultrasolve") && containsMagicKeyword(text, "ultrasolve");
 		let context: MagicKeywordContext | undefined;
 		for (const keyword of MAGIC_KEYWORDS) {
+			if (ultrasolveActive && keyword.id === "ultrathink") continue;
 			if (!this.#magicKeywordEnabled(keyword.id) || !containsMagicKeyword(text, keyword.word)) continue;
 			context ??= {
 				tools: this.getEnabledToolNames(),

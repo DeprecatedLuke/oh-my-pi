@@ -546,6 +546,14 @@ describe("resolveAgentModelPatterns", () => {
 		// Unconfigured roles inherit default / smol / slow before priority defaults.
 		["@smol", undefined, { default: "local/llama" }, ["local/llama"]],
 		["@slow", undefined, { default: "local/llama" }, ["local/llama"]],
+		// Solver is slow until assigned, default inheritance included.
+		[
+			"@solver",
+			undefined,
+			{ default: "local/default", slow: "baseten/custom-slow:max" },
+			["baseten/custom-slow:max"],
+		],
+		["@solver", undefined, { default: "local/llama" }, ["local/llama"]],
 		["@tiny", undefined, { default: "local/default", smol: "baseten/custom-smol:max" }, ["baseten/custom-smol:max"]],
 		[
 			"@advisor",
@@ -563,6 +571,8 @@ describe("resolveAgentModelPatterns", () => {
 		const builtin = (agentModel: string) => resolveAgentModelPatterns({ agentModel, settings: Settings.isolated() });
 		const patterns = (agentModel: string, modelRoles: Roles) =>
 			resolveAgentModelPatterns({ agentModel, settings: roles(modelRoles) });
+		expect(builtin("@slow").length).toBeGreaterThan(0);
+		expect(builtin("@solver")).toEqual(builtin("@slow"));
 		// Advisor stays on the built-in slow chain instead of inheriting default.
 		expect(patterns("@advisor", { default: "local/default" })).toEqual(builtin("@advisor"));
 		// default: @tiny would cycle tiny → smol → default → tiny; the cycle breaks onto the built-in chain.
