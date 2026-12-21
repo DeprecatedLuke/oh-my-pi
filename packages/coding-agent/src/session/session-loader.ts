@@ -694,14 +694,23 @@ function containsBlobRef(value: unknown): boolean {
 }
 
 /**
- * Older persistence versions truncated oversized frame base64 in place. Recover
- * those archives from their retained source text so an already-wedged session
- * resumes as text instead of sending malformed image data to the provider.
+ * Older versions truncated oversized frame base64 in place, or spliced a secret
+ * placeholder (`#…#`, `$$…$$`) into it. Neither `#` nor `$` occurs in base64 or
+ * in a blob reference.
  */
-function repairTruncatedSnapcompactFrames(entry: FileEntry): void {
+function isDamagedFrameData(data: string): boolean {
+	return isPersistenceTruncatedString(data) || /[#$]/.test(data);
+}
+
+/**
+ * Recover archives with damaged frames from their retained source text so an
+ * already-wedged session resumes as text instead of sending malformed image
+ * data to the provider.
+ */
+function repairDamagedSnapcompactFrames(entry: FileEntry): void {
 	if (entry.type !== "compaction") return;
 	const archive = snapcompact.getPreservedArchive(entry.preserveData);
-	if (!archive?.frames.some(frame => isPersistenceTruncatedString(frame.data))) return;
+	if (!archive?.frames.some(frame => isDamagedFrameData(frame.data))) return;
 	const slot = entry.preserveData?.[snapcompact.PRESERVE_KEY];
 	if (typeof slot !== "object" || slot === null) return;
 
@@ -710,7 +719,7 @@ function repairTruncatedSnapcompactFrames(entry: FileEntry): void {
 		return;
 	}
 	Object.assign(slot, {
-		frames: archive.frames.filter(frame => !isPersistenceTruncatedString(frame.data)),
+		frames: archive.frames.filter(frame => !isDamagedFrameData(frame.data)),
 	});
 }
 
@@ -751,10 +760,10 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 	);
 }
 
-/** The non-header entries, with legacy truncated snapcompact frames repaired before their blobs resolve. */
+/** The non-header entries, with legacy damaged snapcompact frames repaired before their blobs resolve. */
 function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 	const sessionEntries = entries.filter(entry => entry.type !== "session");
-	for (const entry of sessionEntries) repairTruncatedSnapcompactFrames(entry);
+	for (const entry of sessionEntries) repairDamagedSnapcompactFrames(entry);
 	return sessionEntries;
 }
 
@@ -829,6 +838,6 @@ async function loadSessionEntriesReadOnly(filePath: string, storage?: SessionSto
 	const entries = await loadEntriesFromFile(filePath, storage);
 	if (entries.length === 0) return [];
 	migrateToCurrentVersion(entries);
-	for (const entry of entries) repairTruncatedSnapcompactFrames(entry);
+	for (const entry of entries) repairDamagedSnapcompactFrames(entry);
 	return entries.filter((e): e is SessionEntry => e.type !== "session");
 }

@@ -226,4 +226,21 @@ describe("snapcompact frame persistence", () => {
 		const blocks = snapcompact.historyBlocks(recovered, { maxFrameDataBytes: BUDGET });
 		expect(blocks).toEqual([{ type: "text", text }]);
 	});
+
+	it("recovers a frame with a secret placeholder spliced into its data as retained source text", async () => {
+		const text = "complete normalized archived source";
+		const intact = frame(b64(40, 3));
+		for (const token of ["#AB12#", `$${"$AB12CD34EF56:L$"}$`]) {
+			const data = `${b64(40, 7).slice(0, 20)}${token}${b64(40, 7).slice(20)}`;
+			const withText = compaction({ frames: [frame(data, 5000)], totalChars: 5000, truncatedChars: 0, text });
+			const withoutText = compaction({ frames: [frame(data), intact], totalChars: 100, truncatedChars: 0 });
+
+			await resolveBlobRefsInEntries([withText, withoutText], newStore());
+
+			const recovered = snapcompact.getPreservedArchive(withText.preserveData)!;
+			expect(snapcompact.historyBlocks(recovered, { maxFrameDataBytes: BUDGET })).toEqual([{ type: "text", text }]);
+			const kept = snapcompact.getPreservedArchive(withoutText.preserveData)!.frames;
+			expect(kept.map(({ data: keptData }) => keptData)).toEqual([intact.data]);
+		}
+	});
 });

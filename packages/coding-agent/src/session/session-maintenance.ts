@@ -1148,6 +1148,22 @@ export class SessionMaintenance {
 		return { removed: result.imagesDropped ?? 0, tokensFreed: result.tokensFreed };
 	}
 
+	/** Reuses `/shake images` after a snapcompact rewrite without failing compaction. */
+	async #autoShakeImagesAfterSnapcompact(): Promise<void> {
+		try {
+			const { removed } = await this.#host.dropImages();
+			if (removed > 0) {
+				logger.info("Snapcompact automatically shook attached images", {
+					removed,
+				});
+			}
+		} catch (error) {
+			logger.warn("Snapcompact automatic image shake failed", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
 	/** Publish the model-only edits before rebasing the live provider and advisor runtimes. */
 	async #commitShake(
 		delta: ShakeDelta,
@@ -2220,6 +2236,7 @@ export class SessionMaintenance {
 			};
 			if (background) await this.#waitForCompactionBoundary(commit, compactionSignal);
 			else await commit();
+			if (snapcompactResult) await this.#autoShakeImagesAfterSnapcompact();
 
 			const compactionResult: CompactionResult = {
 				summary,
@@ -7775,6 +7792,7 @@ export class SessionMaintenance {
 				onCommitted: () => {
 					compactionCommitted = true;
 				},
+				runAutoShakeImages: snapcompactResult !== undefined,
 			});
 		} catch (error) {
 			if (autoCompactionSignal.aborted) {
@@ -7865,6 +7883,8 @@ export class SessionMaintenance {
 		detachPostCommit: boolean;
 		autoCompactionSignal: AbortSignal;
 		onCommitted: () => void;
+		/** Fork-specific: after a snapcompact rewrite, reuse `/shake images` to drop attached images from the branch. */
+		runAutoShakeImages?: boolean;
 		/** A pre-prompt pass's prompt, not yet in the session. */
 		pendingContextTokens?: number;
 	}): Promise<CompactionCheckResult> {
@@ -7903,6 +7923,10 @@ export class SessionMaintenance {
 			advisorResetReason: "auto-compaction",
 			detachExtensionEmit: detachPostCommit,
 		});
+		// Fork-specific: after a snapcompact rewrite, reuse `/shake images` to
+		// drop attached images from the branch before the post-commit progress
+		// checks measure the rebuilt context.
+		if (args.runAutoShakeImages) await this.#autoShakeImagesAfterSnapcompact();
 
 		const result: CompactionResult = {
 			summary: args.summary,

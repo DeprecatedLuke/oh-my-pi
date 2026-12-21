@@ -14,6 +14,7 @@
 ### Changed
 
 - Claude Opus 5.6 and Sonnet 5.6 turns that fail schema enforcement are now discarded and retried at most three times.
+- Attached images are dropped automatically after a snapcompact compaction.
 
 ### Fixed
 
@@ -22,6 +23,7 @@
 - In Tern, a `/btw` question asked after a mid-turn aside now appears below it instead of above
 - Fixed a long-running auth gateway staying on an old Codex client version and hiding newer models.
 - Titles, summaries and other side requests on Antigravity CLI no longer disturb the main conversation, and handoffs reuse its prompt cache.
+- Fixed sessions failing on every request when a saved snapcompact image held a secret placeholder; its archived text is used instead.
 
 ## [19.8.8] - 2026-12-21
 
