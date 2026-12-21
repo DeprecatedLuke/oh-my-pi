@@ -218,6 +218,17 @@ function primaryArgText(name: string, args: Record<string, unknown> | undefined)
 		const pattern = primaryArgValue(args.pat);
 		if (pattern) return pattern;
 	}
+	if (name === "ast_edit") {
+		const ops = args.ops;
+		if (Array.isArray(ops) && ops.length > 0) {
+			const first = ops[0];
+			const pattern =
+				typeof first === "object" && first !== null && "pat" in first && typeof first.pat === "string"
+					? first.pat
+					: "";
+			if (pattern) return pattern;
+		}
+	}
 	for (const key of PRIMARY_ARG_KEYS) {
 		const value = args[key];
 		const summary = primaryArgValue(value);

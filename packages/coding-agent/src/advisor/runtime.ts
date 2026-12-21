@@ -57,6 +57,8 @@ export interface AdvisorRuntimeHost {
 	snapshotMessages(): AgentMessage[];
 	/** Redact primary transcript bytes before they reach the advisor model. */
 	obfuscator?: SecretObfuscator;
+	/** Returns the current primary-session obfuscator when it can change live. */
+	getObfuscator?(): SecretObfuscator | undefined;
 	/**
 	 * Describe the images of `messages` when the advisor model cannot see them, for
 	 * {@link withImageDescriptions}. Best effort: never rejects.
@@ -320,6 +322,29 @@ export class AdvisorRuntime {
 	#renderRevision = 0;
 	/** Regex secret values observed in primary deltas and retained until advisor context resets. */
 	#advisorRegexSecretValues = new SecretValueSet();
+	// The preview and dispatch use the same raw markdown when preparation did
+	// not change it. Fingerprints catch pruning's in-place content rewrites.
+	#probeMarkdown: { fingerprints: bigint[]; includeThinking: boolean; text: string } | undefined;
+
+	#formatProbeMarkdown(messages: AgentMessage[], includeThinking: boolean): string {
+		const fingerprints = messages.map(fingerprintMessage);
+		const cached = this.#probeMarkdown;
+		if (
+			cached?.includeThinking === includeThinking &&
+			fingerprints.length === cached.fingerprints.length &&
+			fingerprints.every((value, index) => value !== undefined && value === cached.fingerprints[index])
+		)
+			return cached.text;
+		const text = formatSessionHistoryMarkdown(messages, {
+			...ADVISOR_RENDER_OPTIONS,
+			includeThinking,
+		});
+		this.#probeMarkdown = fingerprints.every((value): value is bigint => value !== undefined)
+			? { fingerprints, includeThinking, text }
+			: undefined;
+		return text;
+	}
+
 	#pending: PendingDelta[] = [];
 	/**
 	 * Deltas captured at boundaries the review cadence skipped. Their cursor
@@ -982,13 +1007,24 @@ export class AdvisorRuntime {
 		wip = false,
 		includeThinking = this.#includeThinking,
 	): AgentMessage[] | null {
+		const secrets = this.host.getObfuscator?.() ?? this.host.obfuscator;
+		return secrets?.hasSecrets()
+			? secrets.batch(() => this.#formatRawDeltaMessageChunksNow(preparedMessages, wip, includeThinking))
+			: this.#formatRawDeltaMessageChunksNow(preparedMessages, wip, includeThinking);
+	}
+
+	#formatRawDeltaMessageChunksNow(
+		preparedMessages: AgentMessage[],
+		wip = false,
+		includeThinking = this.#includeThinking,
+	): AgentMessage[] | null {
 		// Consumes the ALREADY-prepared view from #prepareBatch: advisor custom
 		// messages are filtered and primary-context dedup is applied there, so
 		// splitting here never double-folds or leaks hidden messages.
 		const delta = preparedMessages;
 		if (delta.length === 0) return null;
 
-		const obfuscator = this.host.obfuscator;
+		const obfuscator = this.host.getObfuscator?.() ?? this.host.obfuscator;
 		const secrets = obfuscator?.hasSecrets() ? obfuscator : undefined;
 		// Side effects the pure renderer cannot own: collect secrets, scrub the
 		// advisor's own history and refresh pending placeholder prefixes (shared
@@ -996,7 +1032,7 @@ export class AdvisorRuntime {
 		// collection site; the single-block text is rendered only on fallback or
 		// requeue, where a repeat collection over the same list is idempotent.
 		if (secrets) {
-			const probeMd = formatSessionHistoryMarkdown(delta, { ...ADVISOR_RENDER_OPTIONS, includeThinking });
+			const probeMd = this.#formatProbeMarkdown(delta, includeThinking);
 			this.#collectAdvisorSecrets(secrets, delta, probeMd);
 		}
 
@@ -1053,13 +1089,21 @@ export class AdvisorRuntime {
 		wip = false,
 		includeThinking = this.#includeThinking,
 	): string | null {
+		const secrets = this.host.getObfuscator?.() ?? this.host.obfuscator;
+		return secrets?.hasSecrets()
+			? secrets.batch(() => this.#renderPreparedDeltaNow(preparedMessages, wip, includeThinking))
+			: this.#renderPreparedDeltaNow(preparedMessages, wip, includeThinking);
+	}
+
+	#renderPreparedDeltaNow(
+		preparedMessages: AgentMessage[],
+		wip = false,
+		includeThinking = this.#includeThinking,
+	): string | null {
 		const delta = preparedMessages;
 		if (delta.length === 0) return null;
-		const obfuscator = this.host.obfuscator;
-		let md = formatSessionHistoryMarkdown(delta, {
-			...ADVISOR_RENDER_OPTIONS,
-			includeThinking,
-		});
+		const obfuscator = this.host.getObfuscator?.() ?? this.host.obfuscator;
+		let md = this.#formatProbeMarkdown(delta, includeThinking);
 		if (!md.trim()) return null;
 		if (obfuscator?.hasSecrets()) {
 			this.#collectAdvisorSecrets(obfuscator, delta, md);
@@ -1121,7 +1165,9 @@ export class AdvisorRuntime {
 			logger.debug("advisor context reset", { reason: "delivered-prefix-changed", lastCount: this.#lastCount });
 			this.#resetAdvisorContext(true, true);
 		}
-		const rawMessages = all.slice(this.#lastCount);
+		const rawMessages = all
+			.slice(this.#lastCount)
+			.filter(message => !(message.role === "assistant" && message.stopReason === "error"));
 		for (let i = this.#lastCount; i < all.length; i++) {
 			const message = all[i];
 			if (message === undefined) continue;
@@ -1276,9 +1322,13 @@ export class AdvisorRuntime {
 				// Maintenance can commit unseen native plaintext or a snapshot predating
 				// concurrent collisions. Collect before scrubbing and refresh both queues
 				// before another round can send history or the popped batch to compaction.
-				const obfuscator = this.host.obfuscator;
+				const obfuscator = this.host.getObfuscator?.() ?? this.host.obfuscator;
 				if (obfuscator?.hasSecrets()) {
-					if (scrubAdvisorHistory(obfuscator, this.agent.state.messages, this.#advisorRegexSecretValues)) {
+					if (
+						obfuscator.batch(() =>
+							scrubAdvisorHistory(obfuscator, this.agent.state.messages, this.#advisorRegexSecretValues),
+						)
+					) {
 						this.#refreshPendingSecretPrefixes(obfuscator);
 					}
 					batchText = obfuscator.stripUnsafeFriendlyPlaceholderPrefixes(batchText, this.#advisorRegexSecretValues);
@@ -2043,35 +2093,73 @@ function obfuscateAdvisorMessage(
 	}
 }
 
+interface AdvisorHistoryScrub {
+	secrets: SecretObfuscator;
+	revision: number;
+	sharedKey: string;
+	messages: AgentMessage[];
+	content: unknown[];
+}
+
+// History arrays can be replaced by maintenance/rollback; weak ownership keeps
+// old contexts collectible. Registry writes invalidate earlier fixed points.
+const advisorHistoryScrubs = new WeakMap<AgentMessage[], AdvisorHistoryScrub>();
+
 function scrubAdvisorHistory(
-	obfuscator: SecretObfuscator,
+	secrets: SecretObfuscator,
 	messages: AgentMessage[],
-	sharedRegexSecretValues: Set<string>,
+	sharedRegexSecretValues: SecretValueSet,
 ): boolean {
 	const previousSize = sharedRegexSecretValues.size;
-	// Collect across the entire history first: redacting a search-only regex
-	// value would otherwise erase the evidence needed to scrub an earlier prefix.
-	for (const message of messages) {
+	const previous = advisorHistoryScrubs.get(messages);
+	const revision = secrets.revision;
+	const sharedKey = sharedRegexSecretValues.contentKey;
+	let start = 0;
+	if (previous?.secrets === secrets && previous.revision === revision && previous.sharedKey === sharedKey) {
+		while (start < messages.length && previous.messages[start] === messages[start]) {
+			const message = messages[start]!;
+			if (previous.content[start] !== ("content" in message ? message.content : undefined)) break;
+			start++;
+		}
+	}
+	// Collect ALL unverified native evidence before redacting anything. The
+	// verified prefix's evidence remains in the shared set under this exact key.
+	for (let index = start; index < messages.length; index++) {
+		const message = messages[index]!;
 		if (
 			message.role === "user" ||
 			message.role === "developer" ||
 			message.role === "assistant" ||
 			message.role === "compactionSummary"
 		) {
-			collectNativeReplayRegexSecretValues(obfuscator, message, sharedRegexSecretValues);
+			collectNativeReplayRegexSecretValues(secrets, message, sharedRegexSecretValues);
 		}
 	}
-	for (let index = 0; index < messages.length; index++) {
+	// New values can invalidate friendly prefixes anywhere, even when the raw
+	// value isn't literally present. Let the batch's per-string dependency memo
+	// decide which earlier strings actually require rescanning.
+	if (sharedRegexSecretValues.contentKey !== sharedKey || secrets.revision !== revision) start = 0;
+	const scrubRevision = secrets.revision;
+	for (let index = start; index < messages.length; index++) {
 		const message = messages[index]!;
 		const replay =
 			message.role === "user" ||
 			message.role === "developer" ||
 			message.role === "assistant" ||
 			message.role === "compactionSummary"
-				? obfuscateNativeReplay(obfuscator, message, sharedRegexSecretValues)
+				? obfuscateNativeReplay(secrets, message, sharedRegexSecretValues)
 				: message;
-		const next = obfuscateAdvisorMessage(obfuscator, replay, sharedRegexSecretValues);
+		const next = obfuscateAdvisorMessage(secrets, replay, sharedRegexSecretValues);
 		if (next !== message) messages[index] = next;
 	}
+	// Stamp BEFORE redaction: a mint during this pass must invalidate the prefix
+	// next time, just as the former unconditional second pass did.
+	advisorHistoryScrubs.set(messages, {
+		secrets,
+		revision: scrubRevision,
+		sharedKey: sharedRegexSecretValues.contentKey,
+		messages: messages.slice(),
+		content: messages.map(message => ("content" in message ? message.content : undefined)),
+	});
 	return sharedRegexSecretValues.size !== previousSize;
 }

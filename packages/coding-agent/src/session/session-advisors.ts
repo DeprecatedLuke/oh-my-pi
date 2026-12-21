@@ -410,6 +410,7 @@ interface ActiveAdvisor {
 	 */
 	cyberWalkTried: Set<string>;
 	signature: string;
+	reviewInProgress: boolean | undefined;
 }
 /** First index whose provider usage may anchor the advisor's context estimate. */
 function advisorAnchorSearchStart(messages: readonly AgentMessage[]): number {
@@ -909,6 +910,7 @@ export class SessionAdvisors {
 	 * detach only after any active prompt has settled.
 	 */
 	async drainAndDetachRecorders(): Promise<void> {
+		for (const advisor of this.#advisors) advisor.reviewInProgress = undefined;
 		await Promise.all(this.#advisors.map(advisor => advisor.runtime.pauseForSessionTransition()));
 		await this.detachAndCloseRecorders();
 	}
@@ -1193,6 +1195,7 @@ export class SessionAdvisors {
 			a.agentUnsubscribe?.();
 			a.agentUnsubscribe = undefined;
 			a.runtime.reset("conversation-boundary");
+			a.reviewInProgress = undefined;
 			// A reset aborts any pending provider-block wait; clear its budget so the new
 			// conversation starts with a fresh retry allowance (issue #11947).
 			this.#resetRecoveryBudgets(a);
@@ -1790,7 +1793,7 @@ export class SessionAdvisors {
 			const runtime = new AdvisorRuntime(advisorAgentFacade, {
 				snapshotMessages: () => this.#host.agent.state.messages,
 				maintainContext: (incoming, signal) => this.#maintainAdvisorContext(advisorRef, incoming, signal),
-				obfuscator: this.#host.obfuscator(),
+				getObfuscator: () => this.#host.obfuscator(),
 				// The advisor reads the transcript as text, where an image is only `[image]`: any description is
 				// better, so made ones always stand in, and new ones are made when the advisor or the primary
 				// cannot see images (the primary's requests carry them then anyway).
@@ -1812,6 +1815,7 @@ export class SessionAdvisors {
 				includeReasoning: descriptor.config.includeReasoning,
 				getModelIdentity: () => formatModelString(advisorRef.agent.requireModel()),
 				beginAdvisorUpdate: inProgress => {
+					advisorRef.reviewInProgress = inProgress;
 					advisorRef.recorder.beginTurn();
 					// Flushes the deferred backlog on the in-progress→completed
 					// transition (notes already cleared admission when reserved) and
@@ -1828,23 +1832,32 @@ export class SessionAdvisors {
 					const parsed = parseRetryFallbackSelector(identity, this.#host.modelRegistry);
 					return parsed ? this.#isClassifierRefusalMapped(parsed) : false;
 				},
-				onTurnError: (error, failedMessages, signal) =>
-					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
+				onTurnError: async (error, failedMessages, signal) => {
+					try {
+						return await this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal);
+					} finally {
+						advisorRef.reviewInProgress = undefined;
+					}
+				},
 				onTurnSuccess: async () => {
-					// Commit the delivered batch so retries of a failed turn stay deduped
-					// while this successful turn's context is persisted once (issue #9553).
-					advisorRef.recorder.commitTurn();
-					// A completed turn ended the provider-block episode — start the next
-					// block's bounded wait budget fresh.
-					this.#resetRecoveryBudgets(advisorRef);
-					const fallback = advisorRef.retryFallback;
-					if (!advisorRef.retryFallbackPendingSuccess || !fallback) return;
-					advisorRef.retryFallbackPendingSuccess = false;
-					await this.#host.emitSessionEvent({
-						type: "retry_fallback_succeeded",
-						model: formatRetryFallbackSelector(advisorRef.agent.requireModel(), advisorRef.thinkingLevel),
-						role: fallback.role,
-					});
+					try {
+						// Commit the delivered batch so retries of a failed turn stay deduped
+						// while this successful turn's context is persisted once (issue #9553).
+						advisorRef.recorder.commitTurn();
+						// A completed turn ended the provider-block episode — start the next
+						// block's bounded wait budget fresh.
+						this.#resetRecoveryBudgets(advisorRef);
+						const fallback = advisorRef.retryFallback;
+						if (!advisorRef.retryFallbackPendingSuccess || !fallback) return;
+						advisorRef.retryFallbackPendingSuccess = false;
+						await this.#host.emitSessionEvent({
+							type: "retry_fallback_succeeded",
+							model: formatRetryFallbackSelector(advisorRef.agent.requireModel(), advisorRef.thinkingLevel),
+							role: fallback.role,
+						});
+					} finally {
+						advisorRef.reviewInProgress = undefined;
+					}
 				},
 				onTurnAbandoned: () => {
 					advisorRef.recorder.abandonTurn();
@@ -1907,6 +1920,7 @@ export class SessionAdvisors {
 				credentialSwitches: undefined,
 				cyberWalkTried: new Set(),
 				signature,
+				reviewInProgress: undefined,
 			};
 			this.#refreshAdvisorProviderIdentity(advisorRef);
 			this.#attachAdvisorRecorderFeed(advisorRef);
@@ -2004,10 +2018,16 @@ export class SessionAdvisors {
 			continueSeverity: cfgAdvisorContinueSeverity.get(this.#host.settings),
 			autoResumeSuppressed: this.#advisorAutoResumeSuppressed,
 			preserveOnly: this.#preserveAdvisorAdvice,
+			// Agent-core invokes onTurnEnd before it clears state.isStreaming. The
+			// advisor batch carries whether it reviews a final turn, so this
+			// decision stays correct while the advisor drains asynchronously.
 			// Key on the live agent-core loop, not session `isStreaming` (which also
 			// counts `#promptInFlightCount` during post-turn unwind). Only a running
 			// loop consumes a steer at its next boundary.
-			streaming: this.#host.agent.state.isStreaming && !this.#preserveTerminalYieldAdvice,
+			streaming:
+				advisor.reviewInProgress === false
+					? false
+					: this.#host.agent.state.isStreaming && !this.#preserveTerminalYieldAdvice,
 			aborting: this.#host.abortInProgress(),
 			terminalAnswerNoQueuedWork,
 			interruptImmuneTurnActive: this.#isAdvisorInterruptImmuneTurnActive(),
@@ -2140,6 +2160,7 @@ export class SessionAdvisors {
 	#resetAllAdvisorRuntimes(reason: string | undefined, compacted: boolean): void {
 		for (const a of this.#advisors) {
 			a.runtime.reset(reason);
+			a.reviewInProgress = undefined;
 			// Match the conversation-boundary re-prime: a reset must not carry a
 			// pending wait's provider-block budget into the reset conversation.
 			this.#resetRecoveryBudgets(a);
@@ -3193,6 +3214,10 @@ export class SessionAdvisors {
 	/** Restore normal advisor routing when the primary starts or continues work. */
 	onPrimaryTurnStart(): void {
 		this.#terminalUnwindActive = false;
+		// A final-turn review verdict is stale once the primary continues the run.
+		for (const advisor of this.#advisors) {
+			if (advisor.reviewInProgress === false) advisor.reviewInProgress = undefined;
+		}
 		if (!this.#preserveTerminalYieldAdvice) return;
 		this.#preserveTerminalYieldAdvice = false;
 		this.#preserveAdvisorAdvice = false;

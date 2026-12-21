@@ -48,6 +48,10 @@
 - Fixed auth-gateway outages switching models or ending the turn early; the same model is retried for up to 5 minutes.
 - Fixed turns ending on a long usage limit when the only fallback models were cooling down.
 - Fixed empty turns that fail with `Error: Request was aborted` not being retried.
+- Fixed UI stalls while the advisor re-redacted long sessions.
+- Fixed failed assistant turns being sent to the advisor.
+- Fixed advice on a final turn being treated as if the agent were still running.
+- Fixed the advisor objecting to what a project is for, and reporting edits as missing from an outdated transcript.
 
 ## [19.8.8] - 2026-12-21
 
