@@ -12,45 +12,58 @@ import { labelEchoesHandle } from "./task-details";
 
 const TASK_LABEL_SYSTEM_PROMPT = prompt.render(taskLabelSystemPrompt);
 
-/** Compresses a delegated assignment into a one-sentence UI label via the tiny title model — fired by the executor spawn path because the task wire schema no longer carries a `description`; null on empty input or failure. `onUsage` receives every request that ran, for the spawning session's usage journal. */
+/** Session accessors the label request needs; both redactors are absent when the session has no configured secrets. */
+export interface TaskLabelOptions {
+	/** Spawn handle, used to reject labels that merely repeat the id. */
+	sessionId?: string;
+	signal?: AbortSignal;
+	/** Redacts configured secrets from the assignment before the label model sees it. */
+	obfuscate?: (text: string) => string;
+	/** Restores placeholders the label model echoed, so the UI shows real values instead of tokens. */
+	deobfuscate?: (text: string) => string;
+	/** Parent's active model selector; offline mode labels with it. */
+	parentActiveModelPattern?: string;
+	/** Parent's active provider; the offline label model must share it. */
+	parentActiveProvider?: string;
+	/** Receives every request that ran, for the spawning session's usage journal. */
+	onUsage?: TitleUsageReporter;
+}
+
+/** Compresses a delegated assignment into a one-sentence UI label via the tiny title model — fired by the executor spawn path because the task wire schema no longer carries a `description`; null on empty input or failure. */
 export async function generateTaskLabel(
 	assignment: string,
 	registry: ModelRegistry,
 	settings: Settings,
-	sessionId?: string,
-	signal?: AbortSignal,
-	parentActiveModelPattern?: string,
-	parentActiveProvider?: string,
-	onUsage?: TitleUsageReporter,
+	options: TaskLabelOptions = {},
 ): Promise<string | null> {
 	const text = assignment.trim();
 	if (!text) return null;
 	try {
 		const resolvedModel =
-			cfgOffline.get(settings) && parentActiveModelPattern
-				? resolveModelOverride([parentActiveModelPattern], registry, settings, { exactOnly: true }).model
+			cfgOffline.get(settings) && options.parentActiveModelPattern
+				? resolveModelOverride([options.parentActiveModelPattern], registry, settings, { exactOnly: true }).model
 				: undefined;
 		const currentModel =
-			resolvedModel && (!parentActiveProvider || resolvedModel.provider === parentActiveProvider)
+			resolvedModel && (!options.parentActiveProvider || resolvedModel.provider === options.parentActiveProvider)
 				? resolvedModel
 				: undefined;
 		const label = await generateSessionTitle(
-			text,
+			options.obfuscate?.(text) ?? text,
 			registry,
 			settings,
-			sessionId,
+			options.sessionId,
 			currentModel,
 			undefined,
 			TASK_LABEL_SYSTEM_PROMPT,
-			signal,
+			options.signal,
 			undefined,
-			onUsage,
+			options.onUsage,
 		);
-		if (!label || labelEchoesHandle(sessionId, label)) return null;
-		return label;
+		if (!label || labelEchoesHandle(options.sessionId, label)) return null;
+		return options.deobfuscate?.(label) ?? label;
 	} catch (err) {
 		logger.debug("task-label: generation failed", {
-			titleSessionId: sessionId,
+			titleSessionId: options.sessionId,
 			error: err instanceof Error ? err.message : String(err),
 		});
 		return null;

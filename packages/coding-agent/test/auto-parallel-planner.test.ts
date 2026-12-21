@@ -1,6 +1,15 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import type { Answer } from "@oh-my-pi/pi-ai";
-import { COUPLED_AT, planFromAnswers, segmentRequest } from "@oh-my-pi/pi-coding-agent/auto-parallel/planner";
+import {
+	COUPLED_AT,
+	type PlanParallelDeps,
+	planFromAnswers,
+	planParallel,
+	segmentRequest,
+} from "@oh-my-pi/pi-coding-agent/auto-parallel/planner";
+import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
+
+afterEach(() => mock.restore());
 
 type Role = "context" | "task" | "wrapup";
 
@@ -69,5 +78,23 @@ describe("planFromAnswers", () => {
 		delete missing.coupled_1_2;
 		expect(() => planFromAnswers(["a", "b"], missing)).toThrow("coupled_1_2");
 		expect(() => planFromAnswers(["a", "b"], answers(["task", "task"], { "1_2": 1.5 }))).toThrow("coupled_1_2");
+	});
+});
+
+describe("planParallel", () => {
+	it("redacts secrets from the judged request, even across the item cut, and keeps the plan's own text", async () => {
+		const secret = ["north", "gateway", "phrase"].join("-");
+		spyOn(judgment, "hasNativeJudge").mockReturnValue(true);
+		const judge = spyOn(judgment, "judgeNatively").mockResolvedValue({ answers: answers(["task", "task"]) } as never);
+		const straddling = `${"word ".repeat(117)}${secret} tail`;
+		const plan = await planParallel(`- deploy with ${secret}\n- ${straddling}`, {
+			obfuscate: text => text.replaceAll(secret, "[hidden]"),
+		} as PlanParallelDeps);
+
+		const sent = JSON.stringify(judge.mock.calls[0]?.[1].state);
+		expect(sent).toContain("deploy with [hidden]");
+		expect(sent).not.toContain(secret.slice(0, 8));
+		expect(plan?.items[0]).toBe(`deploy with ${secret}`);
+		expect(plan?.subtasks).toEqual([[0], [1]]);
 	});
 });

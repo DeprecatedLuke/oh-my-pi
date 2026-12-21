@@ -376,6 +376,8 @@ export interface TurnRecoveryHost {
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
 	sessionId(): string;
+	/** Redact configured secrets from text bound for a model; identity when none are configured. */
+	obfuscateTextForProvider(text: string): string;
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	scheduleAgentContinue(
 		options: AgentContinueOptions & {
@@ -1543,6 +1545,7 @@ export class TurnRecovery {
 					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
 					onUsage: journalJudgmentUsage(this.#host.sessionManager),
 					telemetry: this.#host.agent.telemetry,
+					obfuscate: text => this.#host.obfuscateTextForProvider(text),
 					signal: controller.signal,
 				});
 			} finally {

@@ -146,6 +146,8 @@ export interface ModelControlsHost {
 	assertDispatchModel?: (model: Model) => void;
 	model(): Model | undefined;
 	sessionId(): string;
+	/** Redact configured secrets from text bound for a model; identity when none are configured. */
+	obfuscateTextForProvider(text: string): string;
 	promptGeneration(): number;
 	/** Makes the new model's request head current after a switch (see `SessionTools.reconcileHead`). */
 	reconcileHead(): Promise<void>;
@@ -783,6 +785,7 @@ export class ModelControls {
 							if (entryId) usageOwner.parentId = entryId;
 						},
 						telemetry: this.#host.agent.telemetry,
+						obfuscate: text => this.#host.obfuscateTextForProvider(text),
 					},
 				);
 			} catch (error) {

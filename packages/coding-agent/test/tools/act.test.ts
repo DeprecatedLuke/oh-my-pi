@@ -15,6 +15,7 @@ import {
 import {
 	assertActEnabled,
 	isActEnabled,
+	judgeCondition,
 	type PickScreen,
 	pickTarget,
 } from "@oh-my-pi/pi-coding-agent/tools/act/decide";
@@ -290,6 +291,49 @@ describe("win.act candidates", () => {
 			label: 'first line second column "quoted" C:\\dir\u0007',
 			states: ["focused"],
 		});
+	});
+});
+
+describe("act and expect secret redaction", () => {
+	afterEach(() => mock.restore());
+
+	it("redacts secrets from everything the judge reads and keeps refs and the decision usable", async () => {
+		const secret = ["north", "gateway", "phrase"].join("-");
+		const session = {
+			settings: Settings.isolated(),
+			obfuscateText: (text: string) => text.replaceAll(secret, "[hidden]"),
+		} as unknown as ToolSession;
+		const states: unknown[] = [];
+		spyOn(judgmentBridge, "sessionJudge").mockReturnValue({
+			judge: async ({ state, questions }: { state: unknown; questions: object }) => {
+				states.push(state);
+				return "holds" in questions
+					? { answers: { holds: { type: "noul", noul: 0.9 } } }
+					: { answers: { target: { type: "choice", probabilities: { e1: 0.95, none: 0.05 } } } };
+			},
+		} as unknown as ChainJudge);
+		const page = { url: `https://example.test/?key=${secret}`, title: secret };
+		const candidates: ActCandidate[] = [
+			{ ref: "e1", role: "textbox", label: `Key ${secret}`, value: secret, states: [`value=${secret}`] },
+		];
+
+		const decision = await pickTarget(session, {
+			intent: `the field holding ${secret}`,
+			page,
+			candidates,
+			handle: "tab",
+			verb: "click",
+		});
+		await judgeCondition(session, {
+			condition: `shows ${secret}`,
+			page,
+			image: { type: "image", data: "", mimeType: "image/png" },
+		});
+
+		expect(decision).toMatchObject({ ref: "e1", label: `Key ${secret}` });
+		expect(states).toHaveLength(2);
+		expect(JSON.stringify(states)).not.toContain(secret);
+		expect(states[0]).toMatchObject({ candidates: { e1: { value: "[hidden]" } } });
 	});
 });
 

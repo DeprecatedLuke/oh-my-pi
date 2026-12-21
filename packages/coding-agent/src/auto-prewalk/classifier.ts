@@ -45,6 +45,11 @@ export interface AutoPrewalkDecision {
 	arm: boolean;
 }
 
+export interface ClassifyAutoPrewalkDeps extends NativeJudgmentDeps {
+	/** Redacts configured secrets from the judged turn text before the judge sees it. */
+	obfuscate?: (text: string) => string;
+}
+
 /** Text of a user-authored request: a typed prompt or a user-invoked skill, never an injected or agent-attributed one. */
 function userRequestText(message: AgentMessage): string | undefined {
 	if (message.role === "user") {
@@ -57,19 +62,23 @@ function userRequestText(message: AgentMessage): string | undefined {
  * The judge state: `request` leads and is authoritative; the newest substantive earlier request (acknowledgements
  * like "ok" are skipped) and the agent's newest reply after it follow when the transcript has them.
  */
-function buildState(input: AutoPrewalkInput): Record<string, string> {
-	const state: Record<string, string> = { request: preprocessTinyMessage(input.request) };
+function buildState(input: AutoPrewalkInput, obfuscate?: (text: string) => string): Record<string, string> {
+	const prepare = (text: string): string => {
+		const processed = preprocessTinyMessage(text);
+		return obfuscate?.(processed) ?? processed;
+	};
+	const state: Record<string, string> = { request: prepare(input.request) };
 	let response: string | undefined;
 	for (let index = input.history.length - 1; index >= 0; index--) {
 		const message = input.history[index]!;
 		response ??= assistantText(message);
 		const request = userRequestText(message);
 		if (request && !isLowSignalTitleInput(request)) {
-			state.previous_request = preprocessTinyMessage(request);
+			state.previous_request = prepare(request);
 			break;
 		}
 	}
-	if (response) state.previous_response = preprocessTinyMessage(response);
+	if (response) state.previous_response = prepare(response);
 	return state;
 }
 
@@ -100,14 +109,14 @@ function toDecision({ choice, probabilities, confidence }: ChoiceAnswer<PrewalkR
  */
 export async function classifyAutoPrewalk(
 	input: AutoPrewalkInput,
-	deps: NativeJudgmentDeps,
+	deps: ClassifyAutoPrewalkDeps,
 	timeoutMs = AUTO_PREWALK_TIMEOUT_MS,
 ): Promise<AutoPrewalkDecision | undefined> {
 	if (isLowSignalTitleInput(input.request) || !hasNativeJudge(deps.settings, deps.registry, deps.sessionModel))
 		return undefined;
 	const { answers } = await judgeNatively(
 		"auto-prewalk",
-		{ state: buildState(input), questions: QUESTIONS },
+		{ state: buildState(input, deps.obfuscate), questions: QUESTIONS },
 		deps,
 		timeoutMs,
 	);

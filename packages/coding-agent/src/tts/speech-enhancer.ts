@@ -43,6 +43,10 @@ export interface SpeechEnhancerDeps {
 	registry: ModelRegistry;
 	sessionId: string;
 	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
+	/** Redacts configured secrets from the block before the rewriter sees it. */
+	obfuscate?: (text: string) => string;
+	/** Restores placeholders the rewriter echoed, so speech reads real values instead of tokens. */
+	deobfuscate?: (text: string) => string;
 	getSessionProvider?: () => string | undefined;
 	/** The session being spoken; each rewrite request is journaled there as `speech-rewrite`. */
 	usageLedger?: Partial<ModelUsageLedger>;
@@ -92,7 +96,7 @@ export class SpeechEnhancer {
 			if (!apiKey) return null;
 			// Resolve metadata after getApiKey so the session-sticky credential is recorded first.
 			const metadata = this.#deps.metadataResolver?.(model.provider);
-			const bounded = boundBlock(block);
+			const bounded = boundBlock(this.#deps.obfuscate?.(block) ?? block);
 			const journal = journalCompletion(this.#deps.usageLedger, { purpose: "speech-rewrite", role: "tiny" });
 			const response = await retryTransientCompletion(
 				async () => {
@@ -127,7 +131,8 @@ export class SpeechEnhancer {
 				logger.debug("speech-enhancer: rewrite errored", { error: response.errorMessage });
 				return null;
 			}
-			return extractText(response.content);
+			const spoken = extractText(response.content);
+			return this.#deps.deobfuscate?.(spoken) ?? spoken;
 		} catch (error) {
 			if (!signal?.aborted) {
 				logger.debug("speech-enhancer: rewrite failed", {

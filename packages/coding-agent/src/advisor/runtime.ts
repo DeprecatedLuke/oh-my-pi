@@ -4,6 +4,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { extractRetryHint, logger } from "@oh-my-pi/pi-utils";
+import { richTextToLlmText } from "../atoms";
 import { isEvalStateContext } from "../eval/state";
 import {
 	collectNativeReplayRegexSecretValues,
@@ -940,15 +941,25 @@ export class AdvisorRuntime {
 	}
 
 	/**
-	 * Map primary-context custom messages through the obfuscator. Shared by
-	 * both render paths so the byte-equivalence contract lives in one place.
+	 * Map primary-context custom messages through the obfuscator, and rebuild
+	 * prompts holding secret atoms with their placeholders: the stored text omits
+	 * them. Shared by both render paths so the byte-equivalence contract lives in
+	 * one place.
 	 */
 	#obfuscatePrimaryContextMessages(obfuscator: SecretObfuscator, delta: AgentMessage[]): AgentMessage[] {
-		return delta.map(message =>
-			message.role === "custom" && PRIMARY_CONTEXT_CUSTOM_TYPES.has(message.customType)
+		return delta.map(message => {
+			if (message.role === "user" && message.richText) {
+				const text = richTextToLlmText(message.richText, { obfuscator });
+				if (typeof message.content === "string") return { ...message, content: text };
+				return {
+					...message,
+					content: [{ type: "text", text }, ...message.content.filter(block => block.type !== "text")],
+				};
+			}
+			return message.role === "custom" && PRIMARY_CONTEXT_CUSTOM_TYPES.has(message.customType)
 				? obfuscateAdvisorMessage(obfuscator, message, this.#advisorRegexSecretValues)
-				: message,
-		);
+				: message;
+		});
 	}
 
 	// Each source message is rendered INDEPENDENTLY via

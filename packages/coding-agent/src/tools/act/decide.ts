@@ -41,6 +41,14 @@ const QUESTIONS = judgeQuestions(questionFile);
  */
 export const ACT_THRESHOLD = 0.85;
 
+/** `fields` with configured secrets redacted from its text: labels, URLs, titles and field values can hold them. */
+function redactFields<T extends object>(fields: T, redact: ((text: string) => string) | undefined): T {
+	if (!redact) return fields;
+	const redactValue = (value: unknown): unknown =>
+		typeof value === "string" ? redact(value) : Array.isArray(value) ? value.map(redactValue) : value;
+	return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, redactValue(value)])) as T;
+}
+
 /** Most candidates one judge choice carries. */
 export const ACT_SHORTLIST = 30;
 
@@ -210,14 +218,15 @@ export async function pickTarget(
 	const pool = withinParent(candidates, intent);
 	const shortlist = shortlistCandidates(pool, intent, ACT_SHORTLIST);
 	const byRef = new Map(shortlist.map(candidate => [candidate.ref, candidate]));
+	const redact = session.obfuscateText;
 	const criteria: ChoiceQuestion["criteria"] = { ...QUESTIONS.target.criteria };
 	const listed: Record<string, Omit<ActCandidate, "ref" | "box" | "hidden">> = {};
 	for (const { ref, box: _box, hidden: _hidden, ...fields } of shortlist) {
 		criteria[ref] = null;
-		listed[ref] = fields;
+		listed[ref] = redactFields(fields, redact);
 	}
 	const target: ChoiceQuestion = { ...QUESTIONS.target, criteria };
-	const state = { intent, page: request.page, candidates: listed };
+	const state = { ...redactFields({ intent }, redact), page: redactFields(request.page, redact), candidates: listed };
 	const threshold = request.threshold ?? ACT_THRESHOLD;
 	const judge = sessionJudge({ session }, "act");
 	const weigh = (answer: ChoiceAnswer): Weighed => {
@@ -357,7 +366,10 @@ export async function judgeCondition(
 ): Promise<ExpectVerdict> {
 	const result = await sessionJudge({ session }, "expect").judge(
 		{
-			state: { condition: request.condition, page: request.page },
+			state: {
+				...redactFields({ condition: request.condition }, session.obfuscateText),
+				page: redactFields(request.page, session.obfuscateText),
+			},
 			questions: { holds: QUESTIONS.holds },
 			images: [request.image],
 		},

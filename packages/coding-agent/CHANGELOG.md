@@ -28,6 +28,10 @@
 - Fixed short regex entries in secrets files being ignored.
 - Fixed long sessions re-scanning the whole history for secrets after side requests or newly found secrets.
 - Fixed secrets in tool-result metadata, error text and inactive tool descriptions being sent unredacted to an auth gateway.
+- Fixed subagents, task labels, and generated isolation commit messages sending configured secrets of the parent session to models.
+- Fixed configured secrets reaching models through side requests such as commit messages, memory, judges, and speech.
+- Fixed configured secrets being saved to memory unredacted.
+- Fixed secret words in user prompts disappearing from advisor reviews instead of showing as placeholders.
 
 ## [19.8.8] - 2026-12-21
 

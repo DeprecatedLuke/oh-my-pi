@@ -2580,6 +2580,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
 	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
 	startupCleanup.defer(() => secrets.dispose());
+	// The session's transformer for its active model (a `secrets.modelFiles` group member).
+	const liveObfuscator = (): SecretObfuscator | undefined => (hasSession ? session.obfuscator : secrets.obfuscator);
 
 	// An abnormal process exit after a non-terminal message tail is durable
 	// evidence that the old process can no longer finish that turn. Preserve the
@@ -2933,8 +2935,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			telemetry: () => agent?.telemetry,
 			getSessionProvider: () => (agent?.state.model ?? model)?.provider,
 			obfuscate: () => {
-				const obfuscator = secrets.obfuscator;
-				return obfuscator?.obfuscates() ? text => obfuscator.obfuscate(text) : undefined;
+				const current = liveObfuscator();
+				return current?.obfuscates() ? text => current.obfuscate(text) : undefined;
 			},
 		};
 		// Unset, only a UI renders job widgets and captions, so headless sessions
@@ -3024,6 +3026,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setActiveToolNames,
 			toolRegistry,
 			hasUI: options.hasUI ?? false,
+			obfuscateText: text => {
+				const current = liveObfuscator();
+				return current?.obfuscates() ? current.obfuscate(text) : text;
+			},
+			deobfuscateText: text => {
+				const current = liveObfuscator();
+				return current?.hasSecrets() ? current.deobfuscate(text) : text;
+			},
+			getObfuscator: liveObfuscator,
 			canPromptUser: options.interactivePrompts ?? options.hasUI ?? false,
 			advertiseHeadlessAsk: options.advertiseHeadlessAsk,
 			advertiseVibeTools: options.advertiseVibeTools === true && isSubagentSession,
@@ -4871,6 +4882,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				agent
 					? resolveTelemetry(agent.telemetry, agent.sessionId)
 					: resolveTelemetry(options.telemetry, providerSessionId),
+			// Skill and MCP text can carry configured secrets; read the session's current
+			// secret redactor so a live switch-on reaches progressive compression too.
+			redaction: {
+				obfuscate: (text: string) => liveObfuscator()?.obfuscate(text) ?? text,
+				deobfuscate: (text: string) => liveObfuscator()?.deobfuscate(text) ?? text,
+			},
 		};
 		// One omp process asks the model for a hint; the others wait on the daemon and read its answer.
 		const hintLock = (job: string) => daemonMutex("routing-hints").lock(job);

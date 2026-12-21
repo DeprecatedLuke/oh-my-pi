@@ -88,6 +88,7 @@ export const sharpshooterBackend: MemoryBackend = {
 				settings,
 				modelRegistry,
 				sessionId: session.sessionId,
+				obfuscate: text => session.obfuscateTextForProvider?.(text) ?? text,
 				getSessionProvider: () => session.model?.provider,
 				usageLedger: session.sessionManager,
 			});
@@ -152,6 +153,7 @@ export const sharpshooterBackend: MemoryBackend = {
 			sessionId: session.sessionId,
 			getSessionProvider: () => session.model?.provider,
 			force: true,
+			obfuscate: text => session.obfuscateTextForProvider?.(text) ?? text,
 			usageLedger: session.sessionManager,
 		});
 	},

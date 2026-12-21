@@ -146,7 +146,7 @@ export class HindsightRetainQueue {
 		if (items.some(item => item.scope === "global")) state.assertGlobalRetainAvailable();
 		this.#pending += await this.#getOutbox().enqueue(
 			{ sessionId: state.sessionId, toolCallId, context: state.config.retainContext, tags: state.retainTags },
-			items,
+			items.map(item => ({ ...item, content: state.obfuscateTextForService(item.content) })),
 		);
 		if (this.#pending >= RETAIN_FLUSH_BATCH_SIZE) {
 			void this.flush();
@@ -421,6 +421,15 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		await this.retainQueue.enqueue(toolCallId, items);
 	}
 
+	/**
+	 * Redact configured secrets from text bound for the Hindsight service. Transcripts and
+	 * recall queries are composed from raw user turns, and the service is remote. LIVE:
+	 * reads the session's current obfuscator so a live secrets switch-on applies immediately.
+	 */
+	obfuscateTextForService(text: string): string {
+		return this.session.obfuscateTextForProvider?.(text) ?? text;
+	}
+
 	async flushRetainQueue(): Promise<void> {
 		await this.retainQueue.flush();
 	}
@@ -428,7 +437,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 	async recallForContext(query: string, signal?: AbortSignal): Promise<RecallOutcome> {
 		const generation = this.#recallGeneration;
 		try {
-			const response = await this.client.recall(this.bankId, query, {
+			const response = await this.client.recall(this.bankId, this.obfuscateTextForService(query), {
 				budget: this.config.recallBudget,
 				maxTokens: this.config.recallMaxTokens,
 				types: this.config.recallTypes.length > 0 ? this.config.recallTypes : undefined,
@@ -560,7 +569,7 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		await ensureBankExists(this.client, this.bankId, this.config, this.banksSet);
 		const send = async () => {
 			options.signal?.throwIfAborted();
-			await this.client.retain(this.bankId, transcript, {
+			await this.client.retain(this.bankId, this.obfuscateTextForService(transcript), {
 				documentId,
 				context: this.config.retainContext,
 				metadata: { session_id: this.sessionId },
@@ -736,7 +745,9 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 
 		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
 
-		const latestPrompt = promptText.trim();
+		// Redact before composing/truncating: a cut through a secret would leave a
+		// prefix the obfuscator can no longer match.
+		const latestPrompt = this.obfuscateTextForService(promptText.trim());
 		if (!latestPrompt) return undefined;
 		const generation = ++this.#recallGeneration;
 		// Reuse this transcript's recall so a resumed session sends the same prompt. Hindsight
@@ -798,10 +809,11 @@ export class HindsightSessionState implements HindsightSessionStateApi {
 		const lastUser = messages.findLast(m => m.role === "user");
 		if (!lastUser) return undefined;
 
-		const query = composeRecallQuery(lastUser.content, messages, this.config.recallContextTurns);
+		const latest = this.obfuscateTextForService(lastUser.content);
+		const query = composeRecallQuery(latest, messages, this.config.recallContextTurns);
 		const truncated = truncateRecallQuery(
 			query,
-			lastUser.content,
+			latest,
 			this.config.recallMaxQueryChars,
 			HINDSIGHT_RECALL_MAX_QUERY_TOKENS,
 		);

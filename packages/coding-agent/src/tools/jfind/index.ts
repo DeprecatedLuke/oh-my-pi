@@ -166,6 +166,7 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				spotlight: experiment ? { client: experiment.client, thinking: experiment.thinking } : undefined,
 				slots: ((this.session as SessionWithJudgeSlots)[kJudgeSlots] ??= new Semaphore(PARALLEL)),
 				includeHidden: false,
+				obfuscate: this.session.obfuscateText,
 				signal,
 				deadline,
 				deadlineAt: started + timeoutMs,

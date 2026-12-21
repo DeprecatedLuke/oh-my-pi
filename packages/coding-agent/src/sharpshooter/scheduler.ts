@@ -24,6 +24,8 @@ export function startSharpshooterScheduler(options: {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	sessionId: string;
+	/** Live session secret redactor applied to consolidation model input. */
+	obfuscate?: (text: string) => string;
 	getSessionProvider?: () => string | undefined;
 	/** Session journal scheduled passes bill; like `sessionId`, the first session to start the bank's scheduler. */
 	usageLedger?: Partial<ModelUsageLedger>;

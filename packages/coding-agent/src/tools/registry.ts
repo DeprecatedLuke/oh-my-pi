@@ -34,6 +34,7 @@ import type { PlanModeState } from "../plan-mode/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { PromptCacheEntry } from "../session/cache-warmer";
@@ -459,6 +460,21 @@ export interface ToolSession {
 	 * the tool reports text outside the session.
 	 */
 	obfuscate?: (text: string) => string;
+	/**
+	 * Redact session-derived text before forwarding it to another model. Identity when
+	 * no secrets are configured; live, so replacements apply immediately.
+	 */
+	obfuscateText?: (text: string) => string;
+	/**
+	 * Reverse {@link obfuscateText} for model output shown to the user (titles, commit
+	 * messages). Identity when no secrets are configured; live like `obfuscateText`.
+	 */
+	deobfuscateText?: (text: string) => string;
+	/**
+	 * Current session secret obfuscator, for children that need their own redaction boundary
+	 * (subagent/sca sessions). Read live so replacements are inherited.
+	 */
+	getObfuscator?: () => SecretObfuscator | undefined;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
 	/** The session's effective thinking level (the resolved level under `auto`); subagent spawns never exceed it. */

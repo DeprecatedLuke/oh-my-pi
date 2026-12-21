@@ -183,6 +183,7 @@ export function makeIsolationCommitMessage(session: ToolSession): BuildCommitMes
 		const registry = session.modelRegistry;
 		const settings = session.settings;
 		const sessionId = session.getSessionId?.() ?? undefined;
+		const redaction = { obfuscate: session.obfuscateText, deobfuscate: session.deobfuscateText };
 		return async (diff: string) =>
 			generateCommitMessage(
 				diff,
@@ -191,6 +192,7 @@ export function makeIsolationCommitMessage(session: ToolSession): BuildCommitMes
 				sessionId,
 				session.getActiveModel?.()?.provider,
 				session.sessionManager,
+				redaction,
 			);
 	};
 }

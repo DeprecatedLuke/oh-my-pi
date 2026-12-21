@@ -19,6 +19,11 @@ import questionFile from "../prompts/judge/auto-parallel.json" with { type: "jso
 import { cleanTinyMessage } from "../tiny/message-preproc";
 import guide from "./judge-guide.md" with { type: "text" };
 
+export interface PlanParallelDeps extends NativeJudgmentDeps {
+	/** Redacts configured secrets from the request's items before the judge sees them. */
+	obfuscate?: (text: string) => string;
+}
+
 const QUESTIONS = judgeQuestions(questionFile);
 
 /**
@@ -42,7 +47,7 @@ type ItemRole = (typeof ROLES)[number];
 
 /** How a request splits; item indices are 0-based into {@link ParallelPlan.items}. */
 export interface ParallelPlan {
-	/** The request's items in order, cleaned and bounded as the judge saw them. */
+	/** The request's items in order, cleaned and bounded; the judge saw them with configured secrets redacted. */
 	items: string[];
 	/** Items every subtask needs and none owns: background, goals, lead-ins of a list. */
 	context: number[];
@@ -168,17 +173,21 @@ export function planFromAnswers(items: string[], answers: Readonly<Record<string
  * {@link MAX_ITEMS}, or when the `judge` role does not resolve first to a native backend.
  * @throws when the judge cannot answer within {@link AUTO_PARALLEL_TIMEOUT_MS} or answers malformed.
  */
-export async function planParallel(request: string, deps: NativeJudgmentDeps): Promise<ParallelPlan | undefined> {
-	const items = segmentRequest(request).map(item => truncate(cleanTinyMessage(item), MAX_ITEM_CHARS));
+export async function planParallel(request: string, deps: PlanParallelDeps): Promise<ParallelPlan | undefined> {
+	const cleaned = segmentRequest(request).map(item => cleanTinyMessage(item));
+	const items = cleaned.map(item => truncate(item, MAX_ITEM_CHARS));
 	if (items.length < 2 || items.length > MAX_ITEMS || !hasNativeJudge(deps.settings, deps.registry, deps.sessionModel))
 		return undefined;
+	// Redact before truncating, so a cut cannot leave part of a secret the redactor no longer matches.
+	const { obfuscate } = deps;
+	const judged = obfuscate ? cleaned.map(item => truncate(obfuscate(item), MAX_ITEM_CHARS)) : items;
 	const { answers } = await judgeNatively(
 		"auto-parallel",
 		{
 			state: {
 				guide,
 				// `[n]` before each item, its continuation lines indented under it.
-				request: items.map((item, n) => `[${n + 1}] ${item.replaceAll("\n", "\n    ")}`).join("\n"),
+				request: judged.map((item, n) => `[${n + 1}] ${item.replaceAll("\n", "\n    ")}`).join("\n"),
 			},
 			questions: buildQuestions(items.length),
 		},

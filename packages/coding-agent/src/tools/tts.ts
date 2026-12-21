@@ -21,6 +21,8 @@ import { roleCandidatePool } from "../config/model-roles";
 import { settings, type Settings } from "../config/settings";
 import type { CustomTool } from "../extensibility/custom-tools/types";
 import ttsDescription from "../prompts/tools/tts.md" with { type: "text" };
+import { buildSecretObfuscator } from "../secrets";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_VOICES } from "../tts/models";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
 import { ttsClient } from "../tts/tts-client";
@@ -163,10 +165,15 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 		const synthesizeCloud = async (model: Model, modelCodec: TtsCodec, api: SpeechApi): Promise<TtsResult> => {
 			const cloudPath = modelCodec === codec ? outputPath : resolveCodecPath(outputPath, modelCodec);
 			const xai = model.api === "xai-tts";
+			// Spoken text leaves the machine only on cloud backends; local inference stays as-is.
+			// A heard placeholder is a smaller loss than shipping a configured secret to a provider.
+			const obfuscator = isSecretsScannerEnabled(cfgSecretsEnabled.get(settingsInstance))
+				? await buildSecretObfuscator({ cwd, agentDir: settingsInstance.getAgentDir(), includeScanner: true })
+				: undefined;
 			const result = await synthesizeSpeech(
 				model,
 				{
-					text: params.text,
+					text: obfuscator ? obfuscator.obfuscate(params.text) : params.text,
 					format: modelCodec,
 					...(params.voice_id !== undefined ? { voice: params.voice_id } : {}),
 					...(params.language !== undefined ? { language: params.language } : {}),

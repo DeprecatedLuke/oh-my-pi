@@ -2070,7 +2070,8 @@ export class SessionMaintenance {
 					snapcompactResult = await this.#renderSnapcompactArchive(
 						preparation,
 						{
-							convertToLlm,
+							convertToLlm: messages =>
+								this.#host.convertToLlmForSideRequest(messages, this.#host.agent.requireModel()),
 							model: this.#model,
 							shape,
 							maxFrames,
@@ -2167,12 +2168,13 @@ export class SessionMaintenance {
 						compactionSignal,
 						{
 							promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-							extraContext: compactionPrep.hookContext,
-							loadExtraContext: compactionPrep.loadMemoryContext,
+							extraContext: this.#obfuscateContextBlocks(compactionPrep.hookContext),
+							loadExtraContext: () =>
+								compactionPrep.loadMemoryContext().then(blocks => this.#obfuscateContextBlocks(blocks)),
 							// The prompt the live turn actually sent — a per-turn
 							// `before_agent_start` override included — so a provider-native
 							// compaction shares the live request's cached prefix.
-							remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+							remoteSystemPrompt: this.#obfuscateContextBlocks(this.#host.agent.state.systemPrompt),
 							codexCompaction,
 						},
 						compactionCandidates,
@@ -2705,6 +2707,15 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Redacts configured secrets from provider-bound context blocks — extension
+	 * `session.compacting` extra context and the live system prompt that a
+	 * provider-native compaction replays verbatim. Identity when none are configured.
+	 */
+	#obfuscateContextBlocks(blocks: string[] | undefined): string[] | undefined {
+		return blocks?.map(block => this.#host.obfuscateTextForProvider(block) ?? block);
+	}
+
+	/**
 	 * Ask the active memory backend for context when a compaction summary
 	 * consumes it. Native OpenAI compaction uses the live prompt instead.
 	 *
@@ -3231,9 +3242,10 @@ export class SessionMaintenance {
 				signal,
 				{
 					promptOverride: this.#host.obfuscateTextForProvider(compactionPrep.hookPrompt),
-					extraContext: compactionPrep.hookContext,
-					loadExtraContext: compactionPrep.loadMemoryContext,
-					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
+					extraContext: this.#obfuscateContextBlocks(compactionPrep.hookContext),
+					loadExtraContext: () =>
+						compactionPrep.loadMemoryContext().then(blocks => this.#obfuscateContextBlocks(blocks)),
+					remoteSystemPrompt: this.#obfuscateContextBlocks(this.#host.agent.state.systemPrompt),
 					codexCompaction,
 				},
 				candidates,
@@ -5174,7 +5186,10 @@ export class SessionMaintenance {
 	): Promise<snapcompact.ShapeScan> {
 		const probeText = withLoopPhase("compaction.snapcompact", () => {
 			const text = snapcompact.serializeConversation(
-				convertToLlm(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
+				this.#host.convertToLlmForSideRequest(
+					preparation.messagesToSummarize.concat(preparation.turnPrefixMessages),
+					this.#host.agent.requireModel(),
+				),
 				{ includeThinking },
 			);
 			return snapcompact.renderabilityProbeText(
@@ -6173,7 +6188,7 @@ export class SessionMaintenance {
 				fileOps,
 			},
 			{
-				convertToLlm,
+				convertToLlm: messages => this.#host.convertToLlmForSideRequest(messages, model),
 				model,
 				...(shapeSetting === "auto" ? {} : { shape: snapcompact.resolveShape(model, shapeSetting) }),
 				maxFrames,
@@ -7317,7 +7332,8 @@ export class SessionMaintenance {
 						snapcompactResult = await this.#renderSnapcompactArchive(
 							preparation,
 							{
-								convertToLlm,
+								convertToLlm: messages =>
+									this.#host.convertToLlmForSideRequest(messages, this.#host.agent.requireModel()),
 								model: this.#model,
 								shape,
 								maxFrames,

@@ -56,8 +56,9 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 		const state = requireHindsight(this.session);
 		return logFailure("reflect", { bankId: state.bankId }, async () => {
 			await ensureBankExists(state.client, state.bankId, state.config, state.banksSet);
-			const response = await state.client.reflect(state.bankId, query, {
-				context,
+			// Tool args arrive deobfuscated; reflect sends to the remote Hindsight service.
+			const response = await state.client.reflect(state.bankId, state.obfuscateTextForService(query), {
+				context: context === undefined ? undefined : state.obfuscateTextForService(context),
 				budget: state.config.recallBudget,
 				tags: state.recallTags,
 				tagsMatch: state.recallTagsMatch,

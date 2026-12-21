@@ -18,7 +18,7 @@
  * a bounded-parallel dispatcher and drains fully before the next begins.
  */
 import * as path from "node:path";
-import type { Judge, JudgmentResult, NoulQuestion } from "@oh-my-pi/pi-ai";
+import type { Judge, JudgmentResult, JsonValue, NoulQuestion } from "@oh-my-pi/pi-ai";
 import type { FindCoverage, FindHit, FindLexicalMatch, FindStats, FindTimeout } from "../details/find";
 import { formatBytes, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
@@ -107,6 +107,19 @@ export interface CascadeRanking {
 	judgeRequestsSaved: number;
 }
 
+/** Redact every string in a judge request's JSON state, descending into arrays and objects. */
+function obfuscateJsonStrings(value: JsonValue, redact: (text: string) => string): JsonValue {
+	if (typeof value === "string") return redact(value);
+	if (Array.isArray(value)) return value.map(item => obfuscateJsonStrings(item, redact));
+	if (value !== null && typeof value === "object") {
+		const source = value as { readonly [key: string]: JsonValue };
+		const out: { [key: string]: JsonValue } = {};
+		for (const key in source) out[redact(key)] = obfuscateJsonStrings(source[key], redact);
+		return out;
+	}
+	return value;
+}
+
 export interface CascadeOptions {
 	root: SearchRoot;
 	/** Filesystem the root is listed, scanned, and read through: host paths and internal URLs alike. */
@@ -138,6 +151,8 @@ export interface CascadeOptions {
 	/** Verified-passage probability at or above which a file is a hit and a range is listed; defaults to 0.2. */
 	threshold?: number;
 	onProgress?: (message: string) => void;
+	/** Masks configured secrets in file names/passages before they reach the judge. */
+	obfuscate?: (text: string) => string;
 }
 
 export interface CascadeResult {
@@ -269,7 +284,7 @@ class Cascade {
 	}
 
 	async #ask(judge: Judge, request: Request, signal: AbortSignal | undefined): Promise<Outcome> {
-		const { slots } = this.#options;
+		const { obfuscate, slots } = this.#options;
 		if (slots) {
 			try {
 				await slots.acquire(signal);
@@ -280,9 +295,12 @@ class Cascade {
 			}
 		}
 		const started = performance.now();
+		const masked: Request = obfuscate
+			? { state: obfuscateJsonStrings(request.state, obfuscate) as Request["state"], questions: request.questions }
+			: request;
 		try {
 			// A judge that settles after the abort is not waited for, so nothing reaches the stats once the call ended.
-			const result = await untilAborted(signal, () => judge.judge(request, { signal }));
+			const result = await untilAborted(signal, () => judge.judge(masked, { signal }));
 			this.stats.requests++;
 			this.stats.apiMs += performance.now() - started;
 			this.stats.inputTokens += result.usage.input;

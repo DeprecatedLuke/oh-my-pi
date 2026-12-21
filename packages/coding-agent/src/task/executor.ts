@@ -700,6 +700,10 @@ export interface ExecutorOptions {
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
+	/** Parent session's secret redactor for inputs to out-of-band model calls (task labels). */
+	obfuscate?: (text: string) => string;
+	/** Reverses {@link obfuscate} for model output shown to the user (task labels). */
+	deobfuscate?: (text: string) => string;
 	/**
 	 * Parent session's live per-family service tiers, the source of truth for a
 	 * subagent whose `tier.subagent` is `"inherit"`. `null` = the parent
@@ -1599,6 +1603,10 @@ interface RunMonitorArgs {
 	modelRegistry?: ModelRegistry;
 	/** Parent settings for tiny-model label generation. */
 	settings?: Settings;
+	/** Parent session's secret redactor; absent → labels send the raw assignment. */
+	obfuscate?: (text: string) => string;
+	/** Reverses {@link obfuscate} for the returned label. */
+	deobfuscate?: (text: string) => string;
 	parentActiveModelPattern?: string;
 	parentActiveProvider?: string;
 	/** See {@link ExecutorOptions.journalTaskLabel}. */
@@ -2195,16 +2203,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// `started`.
 	const labelSource = assignment?.trim();
 	if (!args.description && args.modelRegistry && args.settings && labelSource) {
-		generateTaskLabel(
-			labelSource,
-			args.modelRegistry,
-			args.settings,
-			id,
-			abortSignal,
-			args.parentActiveModelPattern,
-			args.parentActiveProvider,
-			args.journalTaskLabel,
-		)
+		generateTaskLabel(labelSource, args.modelRegistry, args.settings, {
+			sessionId: id,
+			signal: abortSignal,
+			obfuscate: args.obfuscate,
+			deobfuscate: args.deobfuscate,
+			parentActiveModelPattern: args.parentActiveModelPattern,
+			parentActiveProvider: args.parentActiveProvider,
+			onUsage: args.journalTaskLabel,
+		})
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
 				progress.description = label;
@@ -5649,6 +5656,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		description: options.description,
 		modelRegistry: options.modelRegistry,
 		settings,
+		obfuscate: options.obfuscate,
+		deobfuscate: options.deobfuscate,
 		parentActiveModelPattern: options.parentActiveModelPattern,
 		parentActiveProvider: options.parentActiveProvider,
 		journalTaskLabel: options.journalTaskLabel,

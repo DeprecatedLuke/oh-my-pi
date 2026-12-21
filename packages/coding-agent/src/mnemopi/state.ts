@@ -26,7 +26,7 @@ import {
 	type RecalledMemory,
 } from "../memory-backend/recall-entry";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
-import { redactMemorySecrets, redactRememberWrite } from "../memory-backend/redact";
+import { obfuscateRememberWrite, redactMemorySecrets } from "../memory-backend/redact";
 import type { Settings } from "../config/settings";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -279,6 +279,12 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	/** Load of the retained-turn cursor from the retain bank; cleared when the conversation changes. */
 	#retentionCursor: Promise<void> | undefined;
 	#recallGeneration = 0;
+	/**
+	 * Redact configured secrets from everything this state hands to a memory model,
+	 * embedding endpoint, or remote store. LIVE: reads the session's current obfuscator
+	 * so a live secrets switch-on applies to later writes without rebuilding the state.
+	 */
+	readonly #obfuscateSecretText = (text: string): string => this.session.obfuscateTextForProvider?.(text) ?? text;
 	readonly #automaticRecallJudge?: Pick<ChainJudge, "withCandidate">;
 	readonly #automaticRecallTimeoutMs: number;
 
@@ -465,8 +471,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			}
 			if (op === "update") {
 				// `update` writes replacement content straight to the row, bypassing
-				// `rememberInScope`, so it needs the same redaction.
-				const content = options.content === undefined ? null : redactMemorySecrets(options.content);
+				// `rememberInScope`, so it needs the same redaction plus secret obfuscation.
+				const content =
+					options.content === undefined ? null : redactMemorySecrets(this.#obfuscateSecretText(options.content));
 				if (await target.memory.update(id, content, options.importance ?? null)) {
 					return { status: "updated", ...resultContext };
 				}
@@ -511,6 +518,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * another thread recalls without the deadline).
 	 */
 	async #collectRecall(query: string, embedDeadline?: AbortSignal): Promise<RecallResult[]> {
+		// The recall query is embedded (and possibly reranked/extracted) by the configured
+		// provider, and it is composed from raw user turns, so redact before it leaves.
+		query = this.#obfuscateSecretText(query);
 		const parent = this.#remoteParent();
 		if (parent) return await parent.collectScopedRecallResults(query);
 		const scoped = this.#local();
@@ -612,7 +622,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const parent = this.#remoteParent();
 		if (parent) return parent.rememberScoped(memory, options, target);
 		const store = this.#resolveTarget(target).memory;
-		const [scrubbed, scrubbedOptions] = withLoopPhase("mnemopi.retain", () => redactRememberWrite(memory, options));
+		const [scrubbed, scrubbedOptions] = withLoopPhase("mnemopi.retain", () =>
+			obfuscateRememberWrite(memory, options, this.#obfuscateSecretText),
+		);
 		return store.remember(scrubbed, scrubbedOptions);
 	}
 
@@ -791,7 +803,9 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		budget: (block: string) => string = block => this.budgetRecallBlock(block),
 	): Promise<MemoryPromptPreparation | undefined> {
 		if (!this.config.autoRecall || this.hasRecalledForFirstTurn) return undefined;
-		const latestPrompt = promptText.trim();
+		// Redact before composing/truncating: a cut through a secret would leave a
+		// prefix the obfuscator can no longer match.
+		const latestPrompt = this.#obfuscateSecretText(promptText.trim());
 		if (!latestPrompt) return undefined;
 		const generation = ++this.#recallGeneration;
 		// The transcript's recall is history: a resumed session sends it unchanged, so the
@@ -846,9 +860,10 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		const flat = withLoopPhase("mnemopi.recall", () => flattenAgentMessages(messages));
 		const lastUser = flat.findLast(message => message.role === "user");
 		if (!lastUser) return undefined;
+		const latest = this.#obfuscateSecretText(lastUser.content);
 		const truncated = withLoopPhase("mnemopi.recall", () => {
-			const query = composeRecallQuery(lastUser.content, flat, this.config.recallContextTurns);
-			return truncateRecallQuery(query, lastUser.content, this.config.recallMaxQueryChars);
+			const query = composeRecallQuery(latest, flat, this.config.recallContextTurns);
+			return truncateRecallQuery(query, latest, this.config.recallMaxQueryChars);
 		});
 		return await this.recallForContext(truncated, signal);
 	}

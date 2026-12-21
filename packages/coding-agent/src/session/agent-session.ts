@@ -2919,6 +2919,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						signal,
 						onUsage: journalJudgmentUsage(this.sessionManager),
 						telemetry: this.agent.telemetry,
+						obfuscate: text => this.obfuscateTextForProvider(text),
 					},
 					timeoutMs,
 				),
@@ -3020,6 +3021,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					signal,
 					onUsage: journalJudgmentUsage(this.sessionManager),
 					telemetry: this.agent.telemetry,
+					obfuscate: text => this.obfuscateTextForProvider(text),
 				}),
 		});
 		this.#modelMentions = new ModelMentionRegistry({
@@ -3039,6 +3041,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			assertDispatchModel: config.assertDispatchModel,
 			model: () => this.model,
 			sessionId: () => this.sessionId,
+			obfuscateTextForProvider: text => this.obfuscateTextForProvider(text),
 			promptGeneration: () => this.#promptGeneration,
 			reconcileHead: () => this.#tools.reconcileHead(),
 			setModelWithProviderSessionReset: async (model, selection = "explicit") => {
@@ -3112,6 +3115,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptSequence: () => this.#promptSequence,
 			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
 			sessionId: () => this.sessionId,
+			obfuscateTextForProvider: text => this.obfuscateTextForProvider(text),
 			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
@@ -10367,8 +10371,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#providerBoundary.buildTranscriptSessionContext(options);
 	}
 
+	/** Redact configured secrets from text bound for any model; identity when no secrets are configured. */
+	obfuscateTextForProvider(text: string): string {
+		return this.#providerBoundary.obfuscateText(text) ?? text;
+	}
+
 	#obfuscateTextForProvider(text: string | undefined): string | undefined {
-		return this.#providerBoundary.obfuscateText(text);
+		return text === undefined ? undefined : this.obfuscateTextForProvider(text);
 	}
 
 	#obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation {

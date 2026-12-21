@@ -874,6 +874,8 @@ function buildExecutorOptions(
 		authStorage: session.authStorage,
 		modelRegistry: session.modelRegistry,
 		settings: session.settings,
+		obfuscate: session.obfuscateText,
+		deobfuscate: session.deobfuscateText,
 		asyncJobManager: session.asyncJobManager,
 		backgroundLifecycle: session.backgroundLifecycle,
 		timedPromotion: session.timedPromotion,

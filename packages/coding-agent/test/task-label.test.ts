@@ -31,7 +31,7 @@ describe("task label generation", () => {
 			return response.promise;
 		});
 
-		const label = generateTaskLabel("Investigate shutdown", registry, settings, undefined, controller.signal);
+		const label = generateTaskLabel("Investigate shutdown", registry, settings, { signal: controller.signal });
 		await started.promise;
 		controller.abort();
 
@@ -44,9 +44,11 @@ describe("task label generation", () => {
 		["<title>Sleep then reply done</title>", "Sleep then reply done"],
 	])("rejects a generated label that only echoes the spawn handle (%s)", async (reply, expected) => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(titleReply(reply));
-		expect(await generateTaskLabel("Sleep forty seconds then reply done", registry, settings, "AuthLoader")).toBe(
-			expected,
-		);
+		expect(
+			await generateTaskLabel("Sleep forty seconds then reply done", registry, settings, {
+				sessionId: "AuthLoader",
+			}),
+		).toBe(expected);
 	});
 
 	it("treats a case-insensitive Name-N collision as an echoed handle", () => {
