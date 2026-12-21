@@ -567,6 +567,8 @@ export interface ProviderResponseMetadata {
 	headers: Record<string, string>;
 	requestId?: string | null;
 	metadata?: Record<string, unknown>;
+	/** Stored credential row that signed the request behind this response, when known. */
+	credentialId?: number;
 }
 
 export interface RawSseEvent {
@@ -1957,6 +1959,11 @@ export interface ToolResultMessage<TDetails = unknown> {
 	attribution?: MessageAttribution;
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
+	/**
+	 * Timestamp when output was structurally compacted (ms since epoch). Kept
+	 * separate from `prunedAt` so a tighter pass can still escalate it to full elision.
+	 */
+	compactedAt?: number;
 	/**
 	 * Timestamp when this tool result and its paired toolCall block were collapsed
 	 * out of LLM context together (ms since epoch). Persisted for transcript display,

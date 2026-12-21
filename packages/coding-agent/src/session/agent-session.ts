@@ -37,6 +37,7 @@ import {
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
+	extractIntent,
 	type QueuedMessagePreparation,
 	type QueuedMessageQueue,
 	resolveTelemetry,
@@ -7500,8 +7501,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleRunCheck();
 	}
 
+	/**
+	 * Opens a run unless one is open or the session is disposed: dispose abandons the open run
+	 * ({@link beginDispose}), and {@link #checkRun} never ends a disposed session's run, so the
+	 * `agent_end` of a loop the dispose cut off must not reopen it (#23596).
+	 */
 	#openRun(): void {
-		if (this.#runActive) return;
+		if (this.#runActive || this.#isDisposed) return;
 		this.#runActive = true;
 		this.#runEnded = Promise.withResolvers<void>();
 		this.#emitRunState("running");
@@ -9098,6 +9104,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.rawSseDebugBuffer.clear();
 		this.requests.dispose();
 		this.sessionManager.releaseRetainedEntries();
+		// Holds the released branch view and its entries.
+		this.#branchMessageIndex = undefined;
 		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
 		// Closed, and created closed when no call made one yet, so a call still in
@@ -11461,14 +11469,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const expandPromptTemplates = options?.expandPromptTemplates ?? true;
 		// Slash/custom-command handling below rewrites `text`; keep the original
 		// so a dropped prompt is handed back exactly as the user typed it.
-		const typedText = text;
+		const typedText = options?.typedText ?? text;
+		// Model-bound admission: the prompt's own turn or a queue. Local commands get only `onPromptAdmitted`.
+		const reachedAgent = options?.onPromptReachedAgent;
+		const onPromptReachedAdmitted = reachedAgent
+			? () => {
+					reachedAgent();
+					options?.onPromptAdmitted?.();
+				}
+			: options?.onPromptAdmitted;
 		// A prompt that lands on a queue reaches the agent there: its follow-ups queue right behind it.
 		const onPromptQueuedAdmitted = followUps
 			? () => {
 					followUps.release();
-					options?.onPromptAdmitted?.();
+					onPromptReachedAdmitted?.();
 				}
-			: options?.onPromptAdmitted;
+			: onPromptReachedAdmitted;
 		// A subagent owns a local command surface: a user-authored slash command runs
 		// against its own session (output lands in its transcript) instead of being
 		// sent to the model. Agent-attributed prompts (the task executor's assignment
@@ -11726,6 +11742,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			dispatchResult = await this.#promptWithMessage(message, input.display, {
 				...options,
+				onPromptAdmitted: onPromptReachedAdmitted,
 				followUpBatch: followUps,
 				clientOwned: true,
 				images: normalizedImages,
@@ -14567,6 +14584,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	commitTodoPhases(phases: TodoPhase[]): void {
 		this.#todo.setPhases(phases);
 		this.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+		this.#emit({ type: "todo_updated", phases });
 	}
 
 	/** `todo.backend` when this main session mirrors its list to an extension backend. */
@@ -17697,7 +17715,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const context = this.#sideToolContext?.(toolCall);
 			const result = await tool.execute(
 				call.id,
-				validateToolCall([tool], call),
+				// The side context declares main's tools, `i` included: a harness intent, not an argument.
+				validateToolCall([tool], { ...call, arguments: extractIntent(call.arguments, tool).strippedArgs }),
 				// The caller's cancel (Esc on a /btw answer) stops a running call too, not only the next round.
 				callerSignal ? AbortSignal.any([callerSignal, abort.signal]) : abort.signal,
 				undefined,

@@ -28,7 +28,7 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { getModelPricingStatus, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	getSupportedEfforts,
 	mapEffortToAnthropicAdaptiveEffort,
@@ -3023,7 +3023,8 @@ export class TurnRecovery {
 		currentSelector: string,
 		failedMessage: AssistantMessage,
 		options?: {
-			excludeProvider?: string;
+			/** Provider whose quota is spent: its priced models are skipped, its zero-rate models stay candidates. */
+			exhaustedQuotaProvider?: string;
 			pinFallback?: boolean;
 			preserveFailedTurn?: boolean;
 			wrapAround?: boolean;
@@ -3097,7 +3098,14 @@ export class TurnRecovery {
 				// sets `switchedModel`, and the retry budget is reset to 1 on every
 				// failure — an unbounded retry loop against a model that cannot work.
 				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
-				if (options?.excludeProvider === candidate.provider) continue;
+				// A provider quota bills only priced models; OpenCode Go's free models keep
+				// answering once its usage limit is reached (issue #23359).
+				if (
+					options?.exhaustedQuotaProvider === candidate.provider &&
+					getModelPricingStatus(candidate) === "fixed"
+				) {
+					continue;
+				}
 				// Redeeming Anthropic fallback credit replays the refused request's frozen
 				// body; the server validates thinking blocks across the boundary itself
 				// using the credit token.
@@ -3957,7 +3965,7 @@ export class TurnRecovery {
 				}
 				if (!switchedModel) {
 					switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-						excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
+						exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
 						pinFallback: classifierRefusal,
 						refusalWalk: classifierRefusal,
 						preserveFailedTurn,
@@ -4053,12 +4061,12 @@ export class TurnRecovery {
 			? `${terminalCause}\n\nUse /handoff --local to save your task and recorded tool activity for a fresh session without another model call.`
 			: terminalCause;
 
-		// Name the fallbacks the context guard skipped, so every saga exit below
-		// shows why no fallback was tried, not only its own reason.
+		// Log the skips even when recovery waits or succeeds without a final error.
 		const fitSkipped =
 			this.#contextFitRejections.length > 0
 				? `Fallback skipped for context fit: ${this.#contextFitRejections.join(", ")}.`
 				: undefined;
+		if (fitSkipped) logger.warn(fitSkipped, { sessionId });
 		const withFitSkipped = (error: string): string => (fitSkipped ? `${error}\n\n${fitSkipped}` : error);
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
