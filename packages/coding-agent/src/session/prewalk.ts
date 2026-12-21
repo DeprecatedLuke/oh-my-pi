@@ -31,9 +31,16 @@ import { TOOL_COMMAND_TRANSPORT_TOOLS, toolCommandDispatches } from "../tools/to
 import { ToolError } from "../tools/tool-errors";
 import type { PlanYolo, Prewalk } from "./agent-session-types";
 import { PREWALK_PLAN_MESSAGE_TYPE } from "./messages";
-import { PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
+import { matchRetryCyberFallbackModels } from "./retry-fallback-chains";
+import { CYBER_FALLBACK_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
-import { cfgPrewalkAuto, cfgPrewalkAutoTarget, cfgPrewalkEscalateTimeoutMs, PREWALK_INITIAL_TARGET } from "./settings";
+import {
+	cfgPrewalkAuto,
+	cfgPrewalkAutoTarget,
+	cfgPrewalkEscalateTimeoutMs,
+	cfgRetryCyberFallbackModels,
+	PREWALK_INITIAL_TARGET,
+} from "./settings";
 const PREWALK_CONTINUE_MESSAGE_TYPE = "prewalk-continue";
 const PREWALK_CHECKLIST_MESSAGE_TYPE = "prewalk-checklist";
 const MAX_PREWALK_CONTINUE_NUDGES = 2;
@@ -177,18 +184,31 @@ export class PrewalkCoordinator {
 		const prewalk = options.prewalk;
 		const handoff = prewalk ? host.sessionManager.getSessionLocalModelChange() : undefined;
 		// A revived session still on the target its recorded handoff switched to has spent this prewalk;
-		// one that starts elsewhere (an explicit startup model, a fallback) keeps the arm.
+		// one that starts elsewhere (an explicit startup model, a fallback) keeps the arm. A cyber-fallback
+		// hop after the handoff restores onto its replacement, which the spent prewalk must not override.
 		const target = prewalk?.target;
 		const current = host.model();
+		// Handoff entries record the routed selector; legacy ones omitted the upstream route.
+		const routedSelector = target && formatModelStringWithRouting(target);
+		const plainSelector = target && formatModelString(target);
 		const spent =
-			handoff?.role === PREWALK_MODEL_CHANGE_ROLE &&
-			target !== undefined &&
-			((handoff.model === formatModelStringWithRouting(target) && routedModelsAreEqual(current, target)) ||
-				// Legacy handoff entries omitted the upstream route, so they restore unpinned.
-				(handoff.model === formatModelString(target) &&
-					current !== undefined &&
-					modelsAreEqual(current, target) &&
-					getUpstreamPin(current) === undefined));
+			(handoff?.role === PREWALK_MODEL_CHANGE_ROLE &&
+				target !== undefined &&
+				((handoff.model === routedSelector && routedModelsAreEqual(current, target)) ||
+					// Legacy handoff entries omitted the upstream route, so they restore unpinned.
+					(handoff.model === plainSelector &&
+						current !== undefined &&
+						modelsAreEqual(current, target) &&
+						getUpstreamPin(current) === undefined))) ||
+			(handoff?.role === CYBER_FALLBACK_MODEL_CHANGE_ROLE &&
+				host.sessionManager
+					.getBranch()
+					.some(
+						entry =>
+							entry.type === "model_change" &&
+							entry.role === PREWALK_MODEL_CHANGE_ROLE &&
+							(entry.model === routedSelector || entry.model === plainSelector),
+					));
 		this.#prewalk = spent ? undefined : prewalk;
 		// A spent startup arm still owns the list its target works through.
 		this.#ownsTodo = prewalk !== undefined;
@@ -594,6 +614,18 @@ export class PrewalkCoordinator {
 			return;
 		}
 		const source = this.#host.model();
+		if (this.#cyberFallbackHolds(target)) {
+			// The context that got the source refused is still there, and the map says the
+			// target refuses too: handing off would only trade the replacement for a refusal.
+			this.#clearPrewalkState();
+			this.#host.emitNotice(
+				"info",
+				`Prewalk: staying on ${source?.provider}/${source?.id} (cyber fallback) instead of switching to ${target.provider}/${target.id}, which retry.cyberFallbackModels maps as refusing.`,
+				"prewalk",
+			);
+			this.#steerChecklist();
+			return;
+		}
 		const sourceThinkingLevel = this.#host.configuredThinkingLevel();
 		const auto = this.#autoArm === prewalk;
 		// The handoff of a task `escalate` moved to its planner keeps that move's receipt, so the next task returns to
@@ -659,6 +691,18 @@ export class PrewalkCoordinator {
 			display: false,
 			timestamp: Date.now(),
 		});
+	}
+
+	/**
+	 * Whether the session sits on a cyber-fallback hop's replacement (the newest
+	 * session-local model change, so a revived session counts too) and the
+	 * `retry.cyberFallbackModels` map covers `target`.
+	 */
+	#cyberFallbackHolds(target: Model): boolean {
+		if (this.#host.sessionManager.getSessionLocalModelChange()?.role !== CYBER_FALLBACK_MODEL_CHANGE_ROLE) {
+			return false;
+		}
+		return matchRetryCyberFallbackModels(cfgRetryCyberFallbackModels.get(this.#host.settings), target) !== undefined;
 	}
 
 	/**

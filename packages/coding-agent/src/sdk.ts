@@ -5759,6 +5759,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const conversationStreamFn: StreamFn = (streamModel, context, streamOptions) =>
 			settingsAwareStreamFn(streamModel, context, {
 				...streamOptions,
+				// Only subagents take `retry.cyberFallbackModels`; the main agent never
+				// switches models on a cyber refusal, so Codex `cyber_policy` keeps
+				// rotating through sibling accounts (e.g. Daybreak-eligible ones).
+				...(agentKind !== "sub" && streamOptions?.cyberPolicyRotatesCredentials === undefined
+					? { cyberPolicyRotatesCredentials: true }
+					: {}),
 				thinkingBudgets: streamOptions?.thinkingBudgets ?? cfgThinkingBudgets.get(settings),
 			});
 		const persistentThinking = new PersistentThinking({ root: !isSubagentSession, deadline: options.deadline });

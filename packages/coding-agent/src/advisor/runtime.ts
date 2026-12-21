@@ -100,6 +100,12 @@ export interface AdvisorRuntimeHost {
 	): Promise<boolean | undefined> | boolean | undefined;
 	/** Called after a successful advisor turn so the host can finish fallback lifecycle reporting. */
 	onTurnSuccess?(): Promise<void> | void;
+	/**
+	 * Whether `retry.cyberFallbackModels` maps `modelIdentity` to a replacement.
+	 * A mapped `cyber_policy` denial takes the refusal cascade instead of the
+	 * host's credential rotation.
+	 */
+	isClassifierRefusalMapped?(modelIdentity: string): boolean;
 	/** Called when a failed batch is permanently dropped so replay-only state can be discarded. */
 	onTurnAbandoned?(): void;
 	/** Surface a non-recovering advisor failure to the host UI without adding model-visible context. */
@@ -1585,10 +1591,25 @@ export class AdvisorRuntime {
 					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
+					// An account-scoped denial goes through the host's credential rotation
+					// first, so it keeps the generic recovery path; content-only refusals
+					// take the refusal cascade here. A `cyber_policy` denial the host maps
+					// in `retry.cyberFallbackModels` is the exception: the map owns it, so
+					// no sibling account is spent on it.
+					const accountScoped =
+						AIError.is(rawErrorId, AIError.Flag.AccountPolicy) ||
+						(terminalFailureId !== undefined && AIError.is(terminalFailureId, AIError.Flag.AccountPolicy));
+					const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
+					const classifierRefusalByIdentity =
+						terminalFailure !== undefined && AIError.isClassifierRefusal(terminalFailure);
+					const mappedCyberPolicy =
+						accountScoped &&
+						classifierRefusalByIdentity &&
+						this.host.isClassifierRefusalMapped?.(refusalModel) === true;
 					const classifierRefusal =
-						(terminalFailure !== undefined && isClassifierRefusal(terminalFailure)) ||
-						(!AIError.is(rawErrorId, AIError.Flag.AccountPolicy) &&
-							AIError.is(rawErrorId, AIError.Flag.ContentBlocked));
+						mappedCyberPolicy ||
+						(!accountScoped &&
+							(classifierRefusalByIdentity || AIError.is(rawErrorId, AIError.Flag.ContentBlocked)));
 					const contextOverflow =
 						(terminalFailureId !== undefined && AIError.is(terminalFailureId, AIError.Flag.ContextOverflow)) ||
 						AIError.is(rawErrorId, AIError.Flag.ContextOverflow);
@@ -1634,7 +1655,6 @@ export class AdvisorRuntime {
 						// exhaustion (the host returns false once candidates run out); the
 						// tried-set only stops a cyclic chain from revisiting a model. The
 						// primary turn-recovery path already allows fallback on refusals.
-						const refusalModel = this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "";
 						let refusalRecovered = false;
 						try {
 							if (!this.#refusalModelsTried.has(refusalModel)) {
@@ -1859,16 +1879,6 @@ export class AdvisorRuntime {
 			}
 		}
 	}
-}
-
-/** Mirrors turn recovery's refusal classification without treating account eligibility as a model refusal. */
-export function isClassifierRefusal(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error") return false;
-	const id = AIError.classifyMessage(message);
-	if (AIError.is(id, AIError.Flag.AccountPolicy)) return false;
-	const stopType = message.stopDetails?.type;
-	if (stopType === "refusal" || stopType === "sensitive") return true;
-	return AIError.is(id, AIError.Flag.ContentBlocked);
 }
 
 /**

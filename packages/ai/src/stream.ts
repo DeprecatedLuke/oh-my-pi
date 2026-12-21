@@ -787,10 +787,15 @@ function isRetryableUpstreamError(
 	error: unknown,
 	status: number | undefined,
 	message: string | undefined,
+	options?: { cyberPolicyRotatesCredentials?: boolean },
 ): boolean {
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
-	if (AIError.isAuthRetryableError(error)) return true;
+	// A caller that owns cyber refusals itself (`retry.cyberFallbackModels`) must
+	// not spend sibling accounts on a content denial; plan/entitlement denials,
+	// 401s, 403s, and usage limits keep rotating.
+	if (options?.cyberPolicyRotatesCredentials === false && AIError.isCyberPolicyError(error)) return false;
+	if (AIError.isAuthRetryableError(error, options)) return true;
 	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
 	if (AIError.isOpenCodeFreeTierGateMessage(message)) return false;
@@ -1012,6 +1017,7 @@ function streamSimpleRequest<TApi extends Api>(
 							event.error,
 							extractStatusFromAssistantError(event.error),
 							event.error.errorMessage,
+							requestOptions,
 						)
 					) {
 						return {
@@ -1040,6 +1046,7 @@ function streamSimpleRequest<TApi extends Api>(
 						error,
 						AIError.status(error),
 						error instanceof Error ? error.message : undefined,
+						requestOptions,
 					)
 				) {
 					return { error: contextualizeAuthRetryError(model, error), bufferedEvents };

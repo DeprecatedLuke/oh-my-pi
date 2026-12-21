@@ -72,7 +72,6 @@ import {
 	AdvisorOutputQuarantinedError,
 	AdvisorRuntime,
 	buildAdvisorQuarantineSourceText,
-	isClassifierRefusal,
 	quarantineAdvisorUnsafeOutput,
 } from "../advisor/runtime";
 import {
@@ -126,6 +125,7 @@ import {
 	calculateRetryBackoffDelayMs,
 	formatRetryFallbackSelector,
 	getRetryFallbackRevertPolicy,
+	matchRetryCyberFallbackModels,
 	parseRetryFallbackSelector,
 	type RetryFallbackSelector,
 	retryFallbackAdmits,
@@ -149,7 +149,13 @@ import {
 } from "../advisor/settings";
 import { cfgCompaction, cfgContextPromotionEnabled, cfgToolsTextToolCalls } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity, cfgTierAdvisor } from "./settings";
+import {
+	cfgProvidersOpenaiCodexDaybreak,
+	cfgRetry,
+	cfgRetryCyberFallbackModels,
+	cfgTextVerbosity,
+	cfgTierAdvisor,
+} from "./settings";
 
 const ADVISOR_CODEX_SSE_MAX_ATTEMPTS = 1;
 
@@ -397,6 +403,12 @@ interface ActiveAdvisor {
 	 * own budget. Reset with {@link providerWaitRetries}.
 	 */
 	credentialSwitches: { provider: string; count: number } | undefined;
+	/**
+	 * Models a refusal has already moved off in the current run; the map walk
+	 * visits any one model at most once, so entries pointing at each other
+	 * terminate. Cleared with {@link providerWaitRetries}.
+	 */
+	cyberWalkTried: Set<string>;
 	signature: string;
 }
 /** First index whose provider usage may anchor the advisor's context estimate. */
@@ -1812,6 +1824,10 @@ export class SessionAdvisors {
 						advisorRef.pendingCoveredTurn,
 					);
 				},
+				isClassifierRefusalMapped: identity => {
+					const parsed = parseRetryFallbackSelector(identity, this.#host.modelRegistry);
+					return parsed ? this.#isClassifierRefusalMapped(parsed) : false;
+				},
 				onTurnError: (error, failedMessages, signal) =>
 					this.#recoverAdvisorTurn(advisorRef, error, failedMessages, signal),
 				onTurnSuccess: async () => {
@@ -1889,6 +1905,7 @@ export class SessionAdvisors {
 				retryFallbackPendingSuccess: false,
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
+				cyberWalkTried: new Set(),
 				signature,
 			};
 			this.#refreshAdvisorProviderIdentity(advisorRef);
@@ -2329,7 +2346,13 @@ export class SessionAdvisors {
 		}
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
-		if (accountPolicyDenial) {
+		const classifierRefusal = assistantFailure !== undefined && AIError.isClassifierRefusal(assistantFailure);
+		// A `cyber_policy` denial the map covers is a content refusal the map owns:
+		// no sibling account is spent on it, and the runtime's refusal cascade
+		// already applied its same-model retries before calling this hook.
+		const mappedCyberPolicy =
+			accountPolicyDenial && classifierRefusal && this.#isClassifierRefusalMapped(currentModel);
+		if (accountPolicyDenial && !mappedCyberPolicy) {
 			const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
 				currentModel.provider,
 				advisor.providerSessionId,
@@ -2403,6 +2426,25 @@ export class SessionAdvisors {
 				: Promise.resolve(false);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return waitOrDecline();
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, usageLimit)) return waitOrDecline();
+		// A refusal by the advisor's primary judges this context, not the model's health:
+		// skip its cooldown and pin the switch. A refusing fallback gets the usual cooldown.
+		const primaryRefused =
+			assistantFailure !== undefined &&
+			AIError.isClassifierRefusal(assistantFailure) &&
+			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
+		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
+
+		// The refusal map is consulted before the chains, and re-consulted for every
+		// model a hop lands on, so an advisor chains through its own keys. Models
+		// already refused in this run are skipped; an exhausted map falls through to
+		// the chain walk below.
+		if (
+			classifierRefusal &&
+			(await this.#tryAdvisorCyberFallback(advisor, currentSelector, currentModel, primaryRefused, message, signal))
+		) {
+			return true;
+		}
+
 		// Same two-key walk the main loop uses: the chain that owns this advisor's
 		// active fallback, then the chain the current model owns. Without the
 		// second key an advisor that lands on the last entry of one chain never
@@ -2417,13 +2459,6 @@ export class SessionAdvisors {
 			return waitOrDecline();
 		}
 
-		// A refusal by the advisor's primary judges this context, not the model's health:
-		// skip its cooldown and pin the switch. A refusing fallback gets the usual cooldown.
-		const primaryRefused =
-			assistantFailure !== undefined &&
-			isClassifierRefusal(assistantFailure) &&
-			(advisor.retryFallback === undefined || advisor.retryFallback.originalSelector === currentSelector);
-		if (!primaryRefused) this.#host.noteRetryFallbackCooldown(currentSelector, retryAfterMs, message);
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2436,41 +2471,131 @@ export class SessionAdvisors {
 				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
 				if (!apiKey) continue;
 				signal.throwIfAborted();
-
-				const originalThinkingLevel = advisor.thinkingLevel;
-				// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
-				const requestedThinkingLevel =
-					selector.thinkingLevel === AUTO_THINKING
-						? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
-						: (selector.thinkingLevel ?? originalThinkingLevel);
-				const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
-				if (advisor.retryFallback) {
-					advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
-					advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
-					advisor.retryFallback.pinned ||= primaryRefused;
-				} else {
-					advisor.retryFallback = {
-						role,
-						originalSelector: currentSelector,
-						originalThinkingLevel,
-						lastAppliedThinkingLevel: nextThinkingLevel,
-						autoThinking: selector.thinkingLevel === AUTO_THINKING,
-						pinned: primaryRefused,
-					};
-				}
-				advisor.retryFallbackPendingSuccess = true;
-				this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
-				await this.#host.emitSessionEvent({
-					type: "retry_fallback_applied",
-					from: currentSelector,
-					to: selector.raw,
+				await this.#applyAdvisorFallbackCandidate({
+					advisor,
+					candidate,
+					selector,
 					role,
-					reason: `Advisor request failed: ${message}`,
+					currentSelector,
+					primaryRefused,
+					message,
 				});
 				return true;
 			}
 		}
 		return waitOrDecline();
+	}
+
+	/**
+	 * Walk the `retry.cyberFallbackModels` entry matched for the advisor's refused
+	 * model, visiting each model at most once per run. Entries resolve through the
+	 * same selector path a chain entry uses, so `@role` references and thinking
+	 * suffixes work. An entry that cannot take the request hands it to that
+	 * model's own map entry, as the main agent's walk does.
+	 */
+	async #tryAdvisorCyberFallback(
+		advisor: ActiveAdvisor,
+		currentSelector: string,
+		currentModel: Model,
+		primaryRefused: boolean,
+		message: string,
+		signal: AbortSignal,
+	): Promise<boolean> {
+		const cyberMap = cfgRetryCyberFallbackModels.get(this.#host.settings);
+		const match = matchRetryCyberFallbackModels(cyberMap, currentModel);
+		if (!match) return false;
+		const expandedKeys = new Set([match.key]);
+		const queue = match.selectors.map(entry => ({ entry, key: match.key }));
+		const handOff = (model: Model) => {
+			const next = matchRetryCyberFallbackModels(cyberMap, model);
+			if (!next || expandedKeys.has(next.key)) return;
+			expandedKeys.add(next.key);
+			for (const entry of next.selectors) queue.push({ entry, key: next.key });
+		};
+		for (let index = 0; index < queue.length; index++) {
+			const { entry, key } = queue[index];
+			const resolved = resolveModelOverride([entry], this.#host.modelRegistry, this.#host.settings);
+			const candidate = resolved.model;
+			if (!candidate) continue;
+			const selector: RetryFallbackSelector = {
+				raw: entry,
+				provider: candidate.provider,
+				id: candidate.id,
+				thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined,
+			};
+			// Bound by resolved model: two entries can name the same one.
+			const visitedKey = `${candidate.provider}/${candidate.id}`;
+			if (
+				advisor.cyberWalkTried.has(visitedKey) ||
+				modelsAreEqual(candidate, currentModel) ||
+				this.#host.isRetryFallbackSelectorSuppressed(selector) ||
+				!this.#canReplayAdvisorHistory(advisor, candidate)
+			) {
+				handOff(candidate);
+				continue;
+			}
+			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
+			if (!apiKey) {
+				handOff(candidate);
+				continue;
+			}
+			signal.throwIfAborted();
+			advisor.cyberWalkTried.add(visitedKey);
+			await this.#applyAdvisorFallbackCandidate({
+				advisor,
+				candidate,
+				selector,
+				role: key,
+				currentSelector,
+				primaryRefused,
+				message,
+			});
+			return true;
+		}
+		return false;
+	}
+
+	/** Switch the advisor onto a fallback candidate and record the pin/revert state. */
+	async #applyAdvisorFallbackCandidate(args: {
+		advisor: ActiveAdvisor;
+		candidate: Model;
+		selector: RetryFallbackSelector;
+		role: string;
+		currentSelector: string;
+		primaryRefused: boolean;
+		message: string;
+	}): Promise<void> {
+		const { advisor, candidate, selector, role, currentSelector, primaryRefused, message } = args;
+		const originalThinkingLevel = advisor.thinkingLevel;
+		// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
+		const requestedThinkingLevel =
+			selector.thinkingLevel === AUTO_THINKING
+				? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
+				: (selector.thinkingLevel ?? originalThinkingLevel);
+		const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
+		if (advisor.retryFallback) {
+			advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
+			advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
+			advisor.retryFallback.pinned ||= primaryRefused;
+		} else {
+			advisor.retryFallback = {
+				role,
+				originalSelector: currentSelector,
+				originalThinkingLevel,
+				lastAppliedThinkingLevel: nextThinkingLevel,
+				autoThinking: selector.thinkingLevel === AUTO_THINKING,
+				pinned: primaryRefused,
+			};
+		}
+		advisor.retryFallbackPendingSuccess = true;
+		this.#host.settings.getStorage()?.recordModelUsage(formatModelStringWithRouting(candidate));
+		await this.#host.emitSessionEvent({
+			type: "retry_fallback_applied",
+			from: currentSelector,
+			to: selector.raw,
+			role,
+			reason: `Advisor request failed: ${message}`,
+		});
 	}
 
 	/**
@@ -2491,6 +2616,12 @@ export class SessionAdvisors {
 	#resetRecoveryBudgets(advisor: ActiveAdvisor): void {
 		advisor.providerWaitRetries = 0;
 		advisor.credentialSwitches = undefined;
+		advisor.cyberWalkTried.clear();
+	}
+
+	/** Whether `retry.cyberFallbackModels` maps `model` to a replacement. */
+	#isClassifierRefusalMapped(model: { provider: string; id: string }): boolean {
+		return matchRetryCyberFallbackModels(cfgRetryCyberFallbackModels.get(this.#host.settings), model) !== undefined;
 	}
 
 	/** Resume only on a newly unblocked or newly added candidate for the paused request. */

@@ -1,6 +1,7 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
+import { matchModelGlob } from "../config/model-glob";
 import { cfgModelRoles } from "../config/model-settings";
 import { formatModelSelectorValue, parseModelString } from "../config/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
@@ -13,9 +14,15 @@ import {
 	resolveRoutedModelSelector,
 	revisionSpellingKey,
 } from "../config/model-resolver";
-import { getRoleInfo, isKindRole } from "../config/model-roles";
+import { getRoleInfo, isKindRole, MODEL_ROLE_ALIAS_PREFIX } from "../config/model-roles";
 
-import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
+import {
+	cfgRetryCyberFallbackModels,
+	cfgRetryFallbackChains,
+	cfgRetryFallbackRevertPolicy,
+	type RetryCyberFallbackModels,
+	type RetrySettings,
+} from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
 export type RetryFallbackChains = Record<string, string[]>;
@@ -378,6 +385,100 @@ export function validateRetryFallbackChains(
 /** Returns the configured fallback-primary restoration policy. */
 export function getRetryFallbackRevertPolicy(settings: Settings): RetryFallbackRevertPolicy {
 	return cfgRetryFallbackRevertPolicy.get(settings) === "never" ? "never" : "cooldown-expiry";
+}
+
+/** One matched `retry.cyberFallbackModels` entry: the configured key and its replacement selectors. */
+export interface RetryCyberFallbackMatch {
+	/** Configured key that matched the refused model. */
+	key: string;
+	/** Replacement selectors in configured order. */
+	selectors: readonly string[];
+}
+
+/** Ordered selector list configured for one cyber-fallback key. */
+function retryCyberFallbackSelectors(value: string | readonly string[] | undefined): string[] {
+	if (typeof value === "string") return value.trim() ? [value.trim()] : [];
+	if (!Array.isArray(value)) return [];
+	return value
+		.filter((entry): entry is string => typeof entry === "string")
+		.map(entry => entry.trim())
+		.filter(entry => entry.length > 0);
+}
+
+/**
+ * Match a refused model against `retry.cyberFallbackModels` (glob rules: {@link matchModelGlob}).
+ */
+export function matchRetryCyberFallbackModels(
+	models: RetryCyberFallbackModels,
+	model: { provider: string; id: string },
+): RetryCyberFallbackMatch | undefined {
+	const key = matchModelGlob(
+		Object.keys(models),
+		model,
+		candidate => retryCyberFallbackSelectors(models[candidate]).length > 0,
+	);
+	return key === undefined ? undefined : { key, selectors: retryCyberFallbackSelectors(models[key]) };
+}
+
+/**
+ * Validates `retry.cyberFallbackModels` and reports each warning via `warn`.
+ *
+ * Keys are globs over model ids, so only the replacement selectors are checked:
+ * each must parse like a `retry.fallbackChains` entry (or expand from an
+ * `@role` reference) and name a model the catalog knows. `isDiscoveryPending`
+ * suppresses "unknown model" warnings for providers whose discovery has not
+ * settled yet, exactly as {@link validateRetryFallbackChains} does.
+ */
+export function validateRetryCyberFallbackModels(
+	settings: Settings,
+	modelRegistry: Pick<ModelRegistry, "find" | "hasProvider">,
+	warn: (message: string) => void,
+	options: { isDiscoveryPending?: (provider: string) => boolean } = {},
+): void {
+	const configured = cfgRetryCyberFallbackModels.get(settings);
+	if (configured === undefined) return;
+	const isDiscoveryPending = options.isDiscoveryPending ?? (() => false);
+	if (!configured || typeof configured !== "object" || Array.isArray(configured)) {
+		warn("retry.cyberFallbackModels must be a mapping of model globs to selector strings or arrays.");
+		return;
+	}
+	for (const key in configured) {
+		if (!key.trim()) {
+			warn("retry.cyberFallbackModels contains an empty key.");
+			continue;
+		}
+		const selectors = retryCyberFallbackSelectors(configured[key]);
+		if (selectors.length === 0) {
+			warn(`retry.cyberFallbackModels entry '${key}' must be a selector string or an array of selector strings.`);
+			continue;
+		}
+		for (const selector of selectors) {
+			const rolePatterns = resolveConfiguredModelPatterns(selector, settings);
+			if (rolePatterns.length === 0 && selector.startsWith(MODEL_ROLE_ALIAS_PREFIX)) {
+				warn(`retry.cyberFallbackModels entry '${key}' references unknown role: ${selector}`);
+				continue;
+			}
+			for (const pattern of rolePatterns.length > 0 ? rolePatterns : [selector]) {
+				if (isRetryFallbackWildcardKey(pattern)) {
+					const { provider } = parseRetryFallbackWildcard(pattern, candidate =>
+						isKnownProvider(modelRegistry, candidate),
+					);
+					if (!isKnownProvider(modelRegistry, provider)) {
+						warn(`retry.cyberFallbackModels entry '${key}' references unknown provider: ${pattern}`);
+					}
+					continue;
+				}
+				const parsed = parseRetryFallbackSelector(pattern, modelRegistry);
+				if (!parsed) {
+					warn(`Invalid fallback selector in retry.cyberFallbackModels entry '${key}': ${pattern}`);
+					continue;
+				}
+				if (!resolveRoutedModelSelector(modelRegistry, parsed.raw) && !isDiscoveryPending(parsed.provider)) {
+					warn(`retry.cyberFallbackModels entry '${key}' references unknown model: ${pattern}`);
+				}
+			}
+		}
+	}
 }
 
 /** Whether `retry.fallbackOn` lets a failure walk the fallback chain. */

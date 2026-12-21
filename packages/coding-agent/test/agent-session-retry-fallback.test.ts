@@ -627,6 +627,7 @@ interface SagaWriteFailure {
 	responses: MockResponse[];
 	settings: Record<string, unknown>;
 	chains?: Record<string, string[]>;
+	agentKind?: "main" | "sub";
 	// "rewrite": the transcript rewrite annotating retried attempts. "error-turn": the append of an
 	// empty error turn. "error-turn-after-first-retry": that append, failing only once the saga
 	// announced its first retry, so the attempt before it still records.
@@ -661,7 +662,9 @@ const SAGA_WRITE_FAILURES: SagaWriteFailure[] = [
 				errorMessage: REFUSAL,
 			},
 		],
-		settings: { "retry.maxRetries": 2 },
+		// Only a mapped refusal whose walk finds no usable model ends without a same-model retry.
+		agentKind: "sub",
+		settings: { "retry.maxRetries": 2, "retry.cyberFallbackModels": { "*": MINI } },
 		failingWrite: "error-turn-after-first-retry",
 		end: { success: false, attempt: 1, finalError: REFUSAL },
 	},
@@ -2138,6 +2141,8 @@ describe("AgentSession retry fallback", () => {
 		failure: Reply | (() => Promise<AIError.FinalizeResult>);
 		settings?: Record<string, unknown>;
 		attempts: number;
+		/** Refusals switch models in subagents only. */
+		agentKind?: "main" | "sub";
 	}>([
 		{
 			name: "a transient error on a model that did not sign the replayed thinking",
@@ -2198,6 +2203,7 @@ describe("AgentSession retry fallback", () => {
 				errorMessage: "Refusal (cyber): Classifier declined this turn.",
 			},
 			attempts: 1,
+			agentKind: "sub",
 		},
 		{
 			name: "an account-policy denial and no sibling credential to rotate to",
@@ -2207,17 +2213,19 @@ describe("AgentSession retry fallback", () => {
 					"This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
 			},
 			attempts: 1,
+			agentKind: "sub",
 		},
 		{ name: "a non-retryable error", failure: HARD_ERROR, attempts: 1 },
 	])(
 		"reaches the Anthropic fallback after $attempts attempt(s) when the model replaying signed thinking fails with $name",
-		async ({ model = SONNET, failure, settings, attempts }) => {
+		async ({ model = SONNET, failure, settings, attempts, agentKind }) => {
 			const finalized = typeof failure === "function" ? await failure() : undefined;
 			const run = h.fallback({
 				model,
 				chains: { [model]: [OPUS] },
 				roles: {},
 				settings: { "retry.baseDelayMs": 1, "retry.maxRetries": 3, ...settings },
+				session: { agentKind },
 				respond: (target, { attempt }) => {
 					if (sel(target) !== model) return { content: ["Recovered on Opus"] };
 					if (attempt === 0) return SIGNED_SEED;
@@ -2301,9 +2309,39 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
+	it.each([
+		// An unmapped classifier refusal is retried on the same model within the budget.
+		{ name: "a classifier refusal", failure: cyberRefusal(), requests: 2 },
+		// `cyber_policy` only rotates credentials; with no sibling the turn ends.
+		{
+			name: "a cyber_policy denial",
+			failure: {
+				stopReason: "error",
+				errorMessage: "This content was flagged for possible cybersecurity risk. (code=cyber_policy)",
+			} satisfies MockResponse,
+			requests: 1,
+		},
+	])("keeps a main agent on its model after $name, with a chain and a map that would switch it", async setup => {
+		const { session, requested, events, sessionManager } = h.fallback({
+			chains: [MINI],
+			settings: { "retry.maxRetries": 1, "retry.cyberFallbackModels": { "*": MINI } },
+			session: { agentKind: "main" },
+			respond: { [SONNET]: setup.failure },
+		});
+
+		await turn(session, "Refused on the main agent");
+
+		expect(requested).toEqual(Array<string>(setup.requests).fill(SONNET));
+		expect(sel(session.model!)).toBe(SONNET);
+		expect(events("retry_fallback_applied")).toEqual([]);
+		expect(sessionManager.getEntries().filter(entry => entry.type === "model_change")).toEqual([]);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("error");
+	});
+
 	it("falls back on structured classifier refusals and pins the fallback", async () => {
 		const { session, requested, events } = h.fallback({
 			chains: [MINI],
+			session: { agentKind: "sub" },
 			settings: { "retry.maxRetries": 1, "retry.fallbackRevertPolicy": "cooldown-expiry" },
 			respond: {
 				[SONNET]: cyberRefusal("Classifier declined this turn.", {
@@ -2415,6 +2453,7 @@ describe("AgentSession retry fallback", () => {
 				prompts: 2,
 				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`, `${SONNET} omit=true`],
 				answer: "Claude answer",
+				agentKind: "main" as const,
 			},
 			{
 				name: "resamples a mid-stream refusal that carried no reasoning once, then walks the fallback chain",
@@ -2422,6 +2461,7 @@ describe("AgentSession retry fallback", () => {
 				prompts: 1,
 				requests: [`${SONNET} omit=false`, `${SONNET} omit=false`, `${MINI} omit=false`],
 				answer: "GPT answer",
+				agentKind: "sub" as const,
 			},
 			{
 				name: "walks the fallback chain when the refusal outlives the strip",
@@ -2429,11 +2469,13 @@ describe("AgentSession retry fallback", () => {
 				prompts: 1,
 				requests: [`${SONNET} omit=false`, `${SONNET} omit=true`, `${MINI} omit=false`],
 				answer: "GPT answer",
+				agentKind: "sub" as const,
 			},
-		])("$name", async ({ refusals, prompts, requests, answer }) => {
+		])("$name", async ({ refusals, prompts, requests, answer, agentKind }) => {
 			const omits: string[] = [];
 			const run: FallbackRun = h.fallback({
 				chains: [MINI],
+				session: { agentKind },
 				settings: { "retry.maxRetries": 1 },
 				respond: (model, { attempt }) => {
 					omits.push(`${sel(model)} omit=${run.session.omitsDemotedReasoning(model)}`);
@@ -2640,6 +2682,7 @@ describe("AgentSession retry fallback", () => {
 			const run: FallbackRun = h.fallback({
 				model: primary,
 				chains: [...(nonTargetFirst ? ["anthropic/claude-opus-5-5"] : []), fallback],
+				session: { agentKind: "sub" },
 				settings: { "retry.maxRetries": 1, "retry.fallbackRevertPolicy": "cooldown-expiry" },
 				respond: (model, { context }) => {
 					if (run.requested.length === 3) redemption = run.session.consumeActiveFallbackCreditRedemption(model);
@@ -2720,6 +2763,7 @@ describe("AgentSession retry fallback", () => {
 		const declined = "Classifier declined this fallback turn.";
 		const { session, requested, events } = h.fallback({
 			chains: [MINI, GPT4O],
+			session: { agentKind: "sub" },
 			settings: { "retry.maxRetries": 1 },
 			respond: {
 				[SONNET]: { throw: "overloaded_error: provider returned error 503" },
@@ -2754,7 +2798,7 @@ describe("AgentSession retry fallback", () => {
 			const { session, requested } = h.fallback({
 				chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
 				settings: { "retry.maxRetries": 0 },
-				session: { thinkingLevel },
+				session: { thinkingLevel, agentKind: "sub" },
 				respond: {
 					[SONNET]: [cyberRefusal(), { content: ["answered request 4"] }, cyberRefusal()],
 					[MINI]: [cyberRefusal(), cyberRefusal(), { content: ["answered request 6"] }],
@@ -2792,6 +2836,7 @@ describe("AgentSession retry fallback", () => {
 			model: codex,
 			chains: { [codex]: [opus55, opus5], [opus55]: ["anthropic/claude-opus-4-8"] },
 			settings: { "retry.maxRetries": 1 },
+			session: { agentKind: "sub" },
 			respond: {
 				[codex]: { throw: "503 overloaded_error: provider returned error" },
 				[opus55]: [
@@ -2828,6 +2873,7 @@ describe("AgentSession retry fallback", () => {
 		const run: FallbackRun = h.fallback({
 			chains: { [SONNET]: [MINI], [MINI]: [SONNET] },
 			settings: { "retry.maxRetries": 3 },
+			session: { agentKind: "sub" },
 			respond: () => {
 				const request = run.requested.length;
 				if (request === 2) {
@@ -2856,11 +2902,13 @@ describe("AgentSession retry fallback", () => {
 
 	it("emits auto_retry_end when a mid-saga classifier refusal has no fallback to switch to", async () => {
 		// Regression: the classifier-refusal branch returned without `auto_retry_end` when no fallback
-		// was available, latching open a saga an earlier attempt had announced. With maxRetries 2 and
-		// no chain, the second attempt's refusal hits that branch below the maxRetries-exceeded path.
+		// was available, latching open a saga an earlier attempt had announced. With maxRetries 2, no
+		// chain, and a map that only names the refusing model, the second attempt's refusal hits that
+		// branch below the maxRetries-exceeded path.
 		const finalError = "Refusal (cyber): Classifier declined.";
 		const { session, requested, events } = h.fallback({
-			settings: { "retry.maxRetries": 2 },
+			settings: { "retry.maxRetries": 2, "retry.cyberFallbackModels": { "*": SONNET } },
+			session: { agentKind: "sub" },
 			respond: {
 				[SONNET]: [
 					{ throw: "overloaded_error: provider returned error 503" },
@@ -3186,16 +3234,26 @@ describe("AgentSession retry fallback", () => {
 	});
 
 	it.each([
-		{ name: "returns to the primary at the first turn after its cooldown ends", failure: RATE_LIMITED, back: true },
-		{ name: "keeps a pinned fallback", failure: cyberRefusal("Classifier declined this turn."), back: false },
-	])("in one tool loop on a fallback, with no new prompt, $name", async ({ failure, back }) => {
+		{
+			name: "returns to the primary at the first turn after its cooldown ends",
+			failure: RATE_LIMITED,
+			back: true,
+			agentKind: "main" as const,
+		},
+		{
+			name: "keeps a pinned fallback",
+			failure: cyberRefusal("Classifier declined this turn."),
+			back: false,
+			agentKind: "sub" as const,
+		},
+	])("in one tool loop on a fallback, with no new prompt, $name", async ({ failure, back, agentKind }) => {
 		const advance = frozenClock();
 		const { tool, moves } = clockTool(advance);
 		const { session, requested, contexts, events } = h.fallback({
 			chains: [MINI],
 			settings: { ...COOLDOWN_REVERT, "retry.maxRetries": 1 },
 			agent: { state: { tools: [tool] } },
-			session: { toolRegistry: registryOf([tool]) },
+			session: { toolRegistry: registryOf([tool]), agentKind },
 			// The primary cools for 200ms: the first wait ends inside the cooldown, the second past it.
 			respond: { [SONNET]: [failure], [MINI]: [{ content: [waitCall(100)] }, { content: [waitCall(140)] }] },
 		});
@@ -4100,6 +4158,7 @@ describe("AgentSession retry fallback", () => {
 			const { session, sessionManager, requested, contexts, events } = h.fallback({
 				chains: scenario.chains,
 				settings: scenario.settings,
+				session: { agentKind: scenario.agentKind },
 				// The coding-agent converter turns the extension message into model input.
 				agent: { convertToLlm },
 				respond: { [SONNET]: scenario.responses },

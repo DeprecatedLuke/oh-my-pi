@@ -59,6 +59,7 @@ const OPTION_TIERS = {
 	serviceTier: "gateway",
 	openrouterVariant: "gateway",
 	codexAccessPrograms: "gateway",
+	cyberPolicyRotatesCredentials: "gateway",
 	cacheRetention: "gateway",
 	// Renewals spend the gateway owner's subscription.
 	anthropicCacheKeepalive: "gateway",

@@ -935,6 +935,8 @@ describe("AgentSession retry delay cap", () => {
 			stopReason: "error",
 		};
 		const { session, requested, events, waits } = await run({
+			// Refusals walk the chain in subagents only.
+			session: { agentKind: "sub" },
 			replies: [
 				{ throw: "503 service unavailable: overloaded_error retry-after-ms=60000" },
 				refusal,

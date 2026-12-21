@@ -93,7 +93,9 @@ import {
 	formatRetryFallbackSelector,
 	getRetryFallbackChains,
 	getRetryFallbackRevertPolicy,
+	matchRetryCyberFallbackModels,
 	parseRetryFallbackSelector,
+	type RetryCyberFallbackMatch,
 	type RetryFallbackChains,
 	type RetryFallbackResolutionContext,
 	type RetryFallbackRevertPolicy,
@@ -101,6 +103,7 @@ import {
 	resolveRetryFallbackChainKey,
 	retryFallbackAdmits,
 	type ServingModel,
+	validateRetryCyberFallbackModels,
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import {
@@ -110,7 +113,12 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
-import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
+import {
+	CYBER_FALLBACK_MODEL_CHANGE_ROLE,
+	type CustomMessageEntry,
+	EPHEMERAL_MODEL_CHANGE_ROLE,
+	type SessionEntry,
+} from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -120,6 +128,7 @@ import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-
 import {
 	cfgFeaturesUnexpectedStopDetection,
 	cfgRetry,
+	cfgRetryCyberFallbackModels,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
@@ -1791,6 +1800,15 @@ export class TurnRecovery {
 			this.#host.agent.replaceMessages(messages.toSpliced(start, index - start + 1));
 			return;
 		}
+		// A turn that emitted tool calls is followed by the results the agent loop
+		// paired with them — synthetic `executed: false` placeholders for calls that
+		// never ran. Dropping only the assistant would leave those results orphaned
+		// in active context, so a whole refused turn goes together.
+		const turn = this.#assistantTurnRange(assistantMessage);
+		if (turn !== undefined) {
+			this.#host.agent.replaceMessages([...messages.slice(0, turn.start), ...messages.slice(turn.end)]);
+			return;
+		}
 		// A miss means the failed turn is still in active context (or was never
 		// there); log just enough to explain why the identity check failed.
 		logger.debug("agent active context assistant removal missed", {
@@ -1801,6 +1819,38 @@ export class TurnRecovery {
 			candidateStopReason: assistantMessage.stopReason,
 			lastStopReason: lastAssistant?.stopReason,
 		});
+	}
+
+	/**
+	 * Locate an assistant turn together with the synthetic tool results that
+	 * directly follow it: `[start, end)` covers the assistant and every
+	 * unexecuted placeholder paired with one of its calls. `undefined` when the
+	 * turn is not in active context, or when a real result for one of its calls
+	 * follows — removing the assistant would orphan a completed side effect.
+	 */
+	#assistantTurnRange(assistantMessage: AssistantMessage): { start: number; end: number } | undefined {
+		const messages = this.#host.agent.state.messages;
+		let start = -1;
+		for (let index = messages.length - 1; index >= 0; index--) {
+			const candidate = messages[index];
+			if (candidate.role === "assistant" && this.#isSameAssistantMessage(candidate, assistantMessage)) {
+				start = index;
+				break;
+			}
+		}
+		if (start < 0) return undefined;
+		const emittedToolCallIds = new Set<string>();
+		for (const block of assistantMessage.content) {
+			if (block.type === "toolCall") emittedToolCallIds.add(block.id);
+		}
+		let end = start + 1;
+		while (end < messages.length) {
+			const next = messages[end];
+			if (next.role !== "toolResult" || !emittedToolCallIds.has(next.toolCallId)) break;
+			if (!isSyntheticToolResultMessage(next)) return undefined;
+			end++;
+		}
+		return { start, end };
 	}
 
 	/**
@@ -2330,8 +2380,17 @@ export class TurnRecovery {
 		);
 	}
 
-	/** Checks whether a provider error represents a classifier refusal. */
+	/**
+	 * Checks whether a provider error refused the turn for its content: a
+	 * classifier refusal, an OpenAI content filter, or Codex's `cyber_policy`
+	 * denial. Account-scoped denials another credential can clear are not
+	 * refusals and stay on rotation.
+	 */
 	isClassifierRefusal(message: AssistantMessage): boolean {
+		return AIError.isClassifierRefusal(message, this.#classifyRetryMessage(message));
+	}
+	/** A `stopDetails` classifier refusal, without the content-policy shapes. */
+	#isStopDetailsRefusal(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		const stopType = message.stopDetails?.type;
 		return stopType === "refusal" || stopType === "sensitive";
@@ -2356,22 +2415,20 @@ export class TurnRecovery {
 		if (this.#fallbackChainsValidated) return;
 		this.#fallbackChainsValidated = true;
 		let deferred = false;
-		validateRetryFallbackChains(
-			this.#host.settings,
-			this.#host.modelRegistry,
-			message => {
-				logger.warn(message);
-				this.#fallbackChainWarnings.add(message);
-				this.#host.configWarnings.push(message);
+		const report = (message: string): void => {
+			logger.warn(message);
+			this.#fallbackChainWarnings.add(message);
+			this.#host.configWarnings.push(message);
+		};
+		const validationOptions = {
+			isDiscoveryPending: (provider: string) => {
+				const pending = this.#host.modelRegistry.isProviderDiscoveryPending(provider);
+				if (pending) deferred = true;
+				return pending;
 			},
-			{
-				isDiscoveryPending: provider => {
-					const pending = this.#host.modelRegistry.isProviderDiscoveryPending(provider);
-					if (pending) deferred = true;
-					return pending;
-				},
-			},
-		);
+		};
+		validateRetryFallbackChains(this.#host.settings, this.#host.modelRegistry, report, validationOptions);
+		validateRetryCyberFallbackModels(this.#host.settings, this.#host.modelRegistry, report, validationOptions);
 		this.#pendingDiscoveryDeferredValidation = deferred;
 	}
 
@@ -2392,7 +2449,11 @@ export class TurnRecovery {
 	 */
 	revalidateRetryFallbackChainsAfterDiscovery(): boolean {
 		const definitive = new Set<string>();
-		validateRetryFallbackChains(this.#host.settings, this.#host.modelRegistry, message => definitive.add(message));
+		const collect = (message: string): void => {
+			definitive.add(message);
+		};
+		validateRetryFallbackChains(this.#host.settings, this.#host.modelRegistry, collect);
+		validateRetryCyberFallbackModels(this.#host.settings, this.#host.modelRegistry, collect);
 		this.#pendingDiscoveryDeferredValidation = false;
 		let changed = false;
 		for (const message of Array.from(this.#fallbackChainWarnings)) {
@@ -2765,7 +2826,14 @@ export class TurnRecovery {
 		role: string,
 		selector: RetryFallbackSelector,
 		currentSelector: string,
-		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
+		options: {
+			pinFallback?: boolean;
+			apiKey?: string;
+			signal?: AbortSignal;
+			cause: RetryFallbackCause;
+			/** Session-entry role recording the hop; defaults to the ephemeral fallback role. */
+			modelChangeRole?: string;
+		},
 	): Promise<boolean> {
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
@@ -2825,9 +2893,11 @@ export class TurnRecovery {
 			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
 			return false;
 		}
-		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, {
-			fallback: { from: currentSelector, ...options.cause },
-		});
+		this.#host.sessionManager.appendModelChange(
+			candidateSelector,
+			options.modelChangeRole ?? EPHEMERAL_MODEL_CHANGE_ROLE,
+			{ fallback: { from: currentSelector, ...options.cause } },
+		);
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
 		this.#host.setThinkingLevel(nextThinkingLevel);
 		if (!this.#activeRetryFallback) {
@@ -2851,6 +2921,96 @@ export class TurnRecovery {
 			reason: describeFallbackCause(options.cause),
 		});
 		return true;
+	}
+
+	/**
+	 * Walk the `retry.cyberFallbackModels` entry matched for the refused model.
+	 *
+	 * Each entry is resolved through the same selector path a chain entry uses
+	 * (`@role` references and thinking suffixes included), and a model the walk
+	 * has already been refused on this turn is skipped, so a map whose entries
+	 * point back at each other terminates. An entry that cannot take the turn
+	 * (its window cannot hold the context, no credential, cooling down) hands it
+	 * to that model's own map entry, as a refusal on it would: `*opus*: astra`,
+	 * `*astra*: @cyber` reaches `@cyber` when the context outgrew astra. The hop
+	 * is recorded under {@link CYBER_FALLBACK_MODEL_CHANGE_ROLE}, so resume and
+	 * revive keep the session off the refusing model. Returns true when the
+	 * active model switched.
+	 */
+	async #tryCyberFallback(
+		currentSelector: string,
+		failedMessage: AssistantMessage,
+		match: RetryCyberFallbackMatch,
+		options?: { preserveFailedTurn?: boolean },
+	): Promise<boolean> {
+		const cyberMap = cfgRetryCyberFallbackModels.get(this.#host.settings);
+		const skipped: Array<{ entry: string; reason: string }> = [];
+		const expandedKeys = new Set([match.key]);
+		const queue = match.selectors.map(entry => ({ entry, key: match.key }));
+		const handOff = (model: Model) => {
+			const next = matchRetryCyberFallbackModels(cyberMap, model);
+			if (!next || expandedKeys.has(next.key)) return;
+			expandedKeys.add(next.key);
+			for (const entry of next.selectors) queue.push({ entry, key: next.key });
+		};
+		for (let index = 0; index < queue.length; index++) {
+			const { entry, key } = queue[index];
+			const resolved = resolveModelOverride([entry], this.#host.modelRegistry, this.#host.settings);
+			const candidate = resolved.model;
+			if (!candidate) {
+				skipped.push({ entry, reason: "unresolved" });
+				continue;
+			}
+			const selector: RetryFallbackSelector = {
+				raw: entry,
+				provider: candidate.provider,
+				id: candidate.id,
+				thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined,
+			};
+			// The walk is bounded by resolved model, not by the configured entry: two
+			// entries (`@cyber`, `mistral/deepseek-v4-1-flash-1017`) can name one model.
+			const visitedKey = formatRetryFallbackBaseSelector(selector);
+			let reason: string | undefined;
+			const ceiling = this.#host.thinkingLevelCeiling(candidate);
+			if (this.#refusalWalkTried.has(visitedKey)) reason = "already refused this turn";
+			else if (this.isRetryFallbackSelectorSuppressed(selector)) reason = "cooling down";
+			else if (this.#isNoOpRetryFallback(candidate, selector)) reason = "same as current model";
+			else if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) reason = "effort ceiling";
+			else if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
+				reason = "context does not fit";
+			}
+			if (reason) {
+				skipped.push({ entry, reason });
+				handOff(candidate);
+				continue;
+			}
+			let apiKey: string | undefined;
+			try {
+				apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+			} catch (error) {
+				if (!(error instanceof AIError.MissingApiKeyError)) throw error;
+			}
+			if (!apiKey) {
+				skipped.push({ entry, reason: "no credential" });
+				handOff(candidate);
+				continue;
+			}
+			const applied = await this.applyRetryFallbackCandidate(key, selector, currentSelector, {
+				pinFallback: true,
+				apiKey,
+				cause: failedTurnFallbackCause(failedMessage),
+				modelChangeRole: CYBER_FALLBACK_MODEL_CHANGE_ROLE,
+			});
+			if (applied) {
+				if (skipped.length > 0)
+					logger.debug("Cyber fallback skipped entries", { key, from: currentSelector, skipped });
+				return true;
+			}
+			skipped.push({ entry, reason: "switch not applied" });
+			handOff(candidate);
+		}
+		logger.warn("Cyber fallback found no usable model", { key: match.key, from: currentSelector, skipped });
+		return false;
 	}
 
 	async #tryRetryModelFallback(
@@ -3055,7 +3215,7 @@ export class TurnRecovery {
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		// A content refusal/sensitivity stop is the model's decision, not a route
 		// failure — switching to the base model would just re-trigger it.
-		if (this.isClassifierRefusal(message)) return false;
+		if (this.#isStopDetailsRefusal(message)) return false;
 		const id = this.#classifyRetryMessage(message);
 		if (AIError.isContextOverflow(message, model.contextWindow ?? 0)) return false;
 		if (AIError.is(id, AIError.Flag.UsageLimit)) return false;
@@ -3086,7 +3246,8 @@ export class TurnRecovery {
 		if (AIError.isSignedContentRejection(model.api, message)) return false;
 		const retrySettings = cfgRetry.get(this.#host.settings);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
-		if (this.isClassifierRefusal(message)) return false;
+		if (this.#isStopDetailsRefusal(message)) return false;
+		if (this.isClassifierRefusal(message) && this.#host.agentKind?.() !== "sub") return false;
 		const id = this.#classifyRetryMessage(message);
 		if (AIError.is(id, AIError.Flag.Abort) || AIError.is(id, AIError.Flag.UserInterrupt)) return false;
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit))) return false;
@@ -3341,11 +3502,16 @@ export class TurnRecovery {
 			model !== undefined &&
 			AIError.is(id, AIError.Flag.UsageLimit) &&
 			requestProvider !== model.provider;
+		// A refused turn is never preserved, whatever the caller asked for: the
+		// classifier declined this exact request, and the partial turn it left —
+		// plus the synthetic results paired with its unexecuted calls — must not
+		// replay on the retry or on any fallback hop.
 		const preserveFailedTurn =
-			options?.preserveFailedTurn === true ||
-			(!schemaEnforcementFailure &&
-				(classifierRefusal || AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
-				this.#unexecutedToolCallsReplaySafe(message));
+			!classifierRefusal &&
+			(options?.preserveFailedTurn === true ||
+				(!schemaEnforcementFailure &&
+					(AIError.is(id, AIError.Flag.MalformedFunctionCall) || AIError.retriable(id)) &&
+					this.#unexecutedToolCallsReplaySafe(message)));
 		const rateLimitReason = parseRateLimitReason(errorMessage);
 		// A rate limit is a cap the next attempt on this model re-hits, so
 		// retry.rateLimitWalksChain lets it skip the signed-thinking deferral in
@@ -3518,11 +3684,43 @@ export class TurnRecovery {
 			switchedCredential = false;
 			delayMs = calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
 		}
-		const allowModelFallback = options?.allowModelFallback !== false && !this.#host.modelFallbackDisabled?.();
+		const allowCyberModelFallback = this.#host.agentKind?.() === "sub";
+		const allowModelFallback =
+			options?.allowModelFallback !== false &&
+			!this.#host.modelFallbackDisabled?.() &&
+			(!classifierRefusal || allowCyberModelFallback);
 		const currentSelector = currentModel
 			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
 			: undefined;
-		if (accountPolicyDenial && currentModel) {
+		// `retry.cyberFallbackModels` (and refusal fallback-chain walks) apply to
+		// subagents only: the main agent never switches models on a cyber refusal.
+		const cyberFallbackEligible =
+			classifierRefusal &&
+			allowCyberModelFallback &&
+			allowModelFallback &&
+			retrySettings.modelFallback &&
+			retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit));
+		const cyberFallbackMatch =
+			cyberFallbackEligible && currentModel
+				? matchRetryCyberFallbackModels(cfgRetryCyberFallbackModels.get(this.#host.settings), currentModel)
+				: undefined;
+		if (classifierRefusal && allowCyberModelFallback && !cyberFallbackMatch) {
+			logger.warn("Cyber refusal not covered by retry.cyberFallbackModels", {
+				model: currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined,
+				allowModelFallback,
+				modelFallback: retrySettings.modelFallback,
+				fallbackOn: retrySettings.fallbackOn,
+				map: cfgRetryCyberFallbackModels.get(this.#host.settings),
+			});
+		} else if (classifierRefusal && !allowCyberModelFallback) {
+			logger.debug("Skipping cyber refusal model fallback for main agent", {
+				model: currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined,
+			});
+		}
+		// A mapped `cyber_policy` denial is a content refusal the map owns: no sibling
+		// account is spent on it.
+		const mappedCyberPolicy = accountPolicyDenial && classifierRefusal && cyberFallbackMatch !== undefined;
+		if (accountPolicyDenial && currentModel && !mappedCyberPolicy) {
 			const accountPolicyKey = `${currentModel.provider}/${currentModel.id}`;
 			const rotationsRemaining =
 				this.#accountPolicyRotationsRemaining.get(accountPolicyKey) ??
@@ -3708,6 +3906,15 @@ export class TurnRecovery {
 			) {
 				if (classifierRefusal) {
 					this.#refusalWalkTried.add(refusalWalkKey);
+					// The refusal map is consulted before the chains, and re-consulted for
+					// every model a hop lands on, so opus -> astra -> @cyber chains through
+					// its own keys. Entries already refused this turn are skipped, and an
+					// exhausted map falls through to the chain walk below.
+					if (cyberFallbackMatch) {
+						switchedModel = await this.#tryCyberFallback(currentSelector, message, cyberFallbackMatch, {
+							preserveFailedTurn,
+						});
+					}
 				} else {
 					// A usage-limit wait already knows when this provider can serve
 					// the session again (report reset, merged credential block,
@@ -3717,35 +3924,37 @@ export class TurnRecovery {
 					const usageCooldownMs = recordedUsageLimitOutcome?.switchedCredential ? undefined : usageLimitWaitMs;
 					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
 				}
-				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-					exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
-					pinFallback: classifierRefusal,
-					refusalWalk: classifierRefusal,
-					preserveFailedTurn,
-					wrapAround: longUsageLimitFallback,
-					// Deferring a chain candidate only pays when the code below makes
-					// another attempt on this model that can succeed. Each term is a
-					// branch below that, with no switch, ends the turn instead (a spent
-					// budget, a refusal or account-policy denial, a hard-error or
-					// Fast-degrade consult the classifier would not retry, a wait past
-					// the fail-fast cap), or, under `retry.rateLimitWalksChain`, a rate
-					// limit on this model, which the next attempt re-hits.
-					sameModelRetryAvailable:
-						!retryBudgetExhausted &&
-						!sourceRateLimited &&
-						!classifierRefusal &&
-						!accountPolicyDenial &&
-						!(
-							(options?.fireworksFastFallback || options?.hardErrorFallback) &&
-							!this.isRetryableError(message)
-						) &&
-						!billingCap &&
-						!exceedsDelayCap(
-							usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
-								? parsedRetryAfterMs
-								: delayMs,
-						),
-				});
+				if (!switchedModel) {
+					switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
+						exhaustedQuotaProvider: longUsageLimitFallback ? currentModel.provider : undefined,
+						pinFallback: classifierRefusal,
+						refusalWalk: classifierRefusal,
+						preserveFailedTurn,
+						wrapAround: longUsageLimitFallback,
+						// Deferring a chain candidate only pays when the code below makes
+						// another attempt on this model that can succeed. Each term is a
+						// branch below that, with no switch, ends the turn instead (a spent
+						// budget, a refusal or account-policy denial, a hard-error or
+						// Fast-degrade consult the classifier would not retry, a wait past
+						// the fail-fast cap), or, under `retry.rateLimitWalksChain`, a rate
+						// limit on this model, which the next attempt re-hits.
+						sameModelRetryAvailable:
+							!retryBudgetExhausted &&
+							!sourceRateLimited &&
+							!classifierRefusal &&
+							!accountPolicyDenial &&
+							!(
+								(options?.fireworksFastFallback || options?.hardErrorFallback) &&
+								!this.isRetryableError(message)
+							) &&
+							!billingCap &&
+							!exceedsDelayCap(
+								usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs
+									? parsedRetryAfterMs
+									: delayMs,
+							),
+					});
+				}
 			}
 			// Auto fallback from a Fireworks Fast variant to its base model. Independent
 			// of the role-fallback setting: it's intrinsic to the Fast contract (speed
@@ -3756,6 +3965,12 @@ export class TurnRecovery {
 			}
 			if (switchedModel) {
 				delayMs = 0;
+				// A model a refusal walk lands on starts with its own retry budget,
+				// exactly as a chain hop past a spent budget does.
+				if (classifierRefusal) {
+					this.#retryAttempt = 1;
+					this.#genericAbortStreak = 0;
+				}
 			} else if (usageLimitWaitMs === undefined && parsedRetryAfterMs && parsedRetryAfterMs > delayMs) {
 				delayMs = parsedRetryAfterMs;
 			}
@@ -3841,8 +4056,13 @@ export class TurnRecovery {
 				this.#genericAbortStreak = 0;
 			}
 		}
+		// Classifier refusals (e.g. Anthropic cyber) are often false positives on
+		// benign turns: with no fallback available, fall through to the normal
+		// backoff retry, bounded by the retry budget above. A model the cyber map
+		// covers never retries in place: a failed walk ends the turn. Nor does a
+		// `reasoning_extraction` refusal: its own bounded recovery already ran.
 		if (
-			(classifierRefusal || accountPolicyDenial) &&
+			(accountPolicyDenial || reasoningRefusal || (classifierRefusal && cyberFallbackMatch !== undefined)) &&
 			!switchedCredential &&
 			!switchedModel &&
 			!stripDemotedReasoning &&
@@ -3924,9 +4144,11 @@ export class TurnRecovery {
 			return this.#endCancelledRetry();
 		}
 
-		// Resolved stream-stall tools and proven-unexecuted malformed/refused
-		// calls keep their assistant/result pair. Continuation then sees explicit
-		// synthetic results and cannot repeat a side effect.
+		// Resolved stream-stall tools and proven-unexecuted malformed calls keep
+		// their assistant/result pair. Continuation then sees explicit synthetic
+		// results and cannot repeat a side effect. A refused turn is never kept:
+		// its assistant message and the synthetic results paired with its
+		// unexecuted calls leave active context together.
 		if (!preserveFailedTurn) {
 			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
 		}

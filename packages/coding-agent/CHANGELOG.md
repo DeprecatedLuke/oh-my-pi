@@ -15,11 +15,13 @@
 - Added `secrets.revealInTranscript` (on by default) to show redacted words as their original text on your screen only.
 - Added `/find-refusal` and `/find-refusal-stacking` to list redaction patterns for whatever made the model refuse.
 - Added `/rewrite` to edit the current context with the `uncensored` model and continue in a new session.
+- Added `retry.cyberFallbackModels` to choose which model takes over when a provider refuses a subagent or advisor turn.
 
 ### Changed
 
 - Claude Opus 5.6 and Sonnet 5.6 turns that fail schema enforcement are now discarded and retried at most three times.
 - Attached images are dropped automatically after a snapcompact compaction.
+- Changed refusal fallbacks to apply only to subagents and advisors; the main agent stays on its model.
 
 ### Fixed
 
@@ -42,6 +44,7 @@
 - Fixed side requests and prompts being redacted with another model's `secrets.modelFiles` set.
 - Fixed secrets from dotenv files read in a session being sent to the model unredacted after resuming or forking it later.
 - Fixed security scans, vibe workers and already running subagents not redacting secrets you name or paste.
+- Fixed repeated `reasoning_extraction` refusals being retried until the retry budget ran out.
 
 ## [19.8.8] - 2026-12-21
 

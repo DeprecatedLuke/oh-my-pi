@@ -7,6 +7,7 @@ import {
 	isAccountPolicyError,
 	isClinePassSurfaceGateMessage,
 	isClientAccessDisabledMessage,
+	isCyberPolicyError,
 	isOAuthExpiry,
 	isOpenCodeFreeTierGateMessage,
 	isUsageLimit,
@@ -101,9 +102,12 @@ export function isAnthropicOAuthOrganizationDenial(provider: string, error: unkn
  * a bare `429` whose payload did not preserve a richer quota code. Transient
  * 429s (`Too many requests`, per-minute caps) stay in the upstream-backoff lane.
  */
-export function isAuthRetryableError(error: unknown): boolean {
+export function isAuthRetryableError(error: unknown, options?: { cyberPolicyRotatesCredentials?: boolean }): boolean {
 	if (error instanceof OAuthError && error.kind === "token-refresh") return true;
 	const { status, message } = upstreamFailure(error);
+	// A caller that owns cyber refusals itself must not spend sibling accounts on
+	// a content denial; every other account-scoped denial keeps rotating.
+	if (options?.cyberPolicyRotatesCredentials === false && isCyberPolicyError(error)) return false;
 	// The provider switched off omp's own client: every account and every fresh
 	// token fails identically, so refresh and rotation only burn requests.
 	if (isClientAccessDisabledMessage(message)) return false;
