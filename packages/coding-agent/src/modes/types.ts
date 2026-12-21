@@ -904,6 +904,14 @@ export interface InteractiveModeContext {
 	showWorking(kind: WorkingKind, spec: WorkingSpec): void;
 	/** Take the working row down; with `kind`, only when that kind holds it. Returns whether one was removed. */
 	clearWorking(kind?: WorkingKind): boolean;
+	/** Begin tracking an in-flight /find-refusal run; returns its abort signal. */
+	beginFindRefusal?(): AbortSignal;
+	/** Clear in-flight /find-refusal tracking after completion or cancellation. */
+	endFindRefusal?(): void;
+	/** True while a /find-refusal run remains active and un-aborted. */
+	isFindingRefusal?(): boolean;
+	/** Abort the in-flight /find-refusal run (Esc handler). */
+	abortFindRefusal?(): void;
 	/** Interrupt key id for a maintenance working row's stop control; undefined while Esc would not cancel it. */
 	maintenanceInterruptKey(): KeyId | undefined;
 	/** A click on a working row's stop control: the interrupt key's handler. */

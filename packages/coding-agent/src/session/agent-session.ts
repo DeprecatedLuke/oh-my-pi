@@ -10396,6 +10396,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Build a provider-format side-request context with the session's current
+	 * secret obfuscation applied. Used by `/find-refusal` to reproduce the refused turn.
+	 */
+	async buildSideRequestContext(messages: AgentMessage[]): Promise<{ systemPrompt: string[]; messages: Message[] }> {
+		const systemPrompt = this.obfuscator?.hasSecrets()
+			? this.obfuscator.obfuscateObject(this.systemPrompt)
+			: this.systemPrompt;
+		const llmMessages = this.#providerBoundary.convertToLlmForSideRequest(messages, this.agent.requireModel());
+		const context = await this.agent.buildSideRequestContext(llmMessages, systemPrompt);
+		return {
+			systemPrompt: context.systemPrompt ?? systemPrompt,
+			messages: context.messages,
+		};
+	}
+
+	/**
 	 * Convert session messages using the same pre-LLM pipeline as the active
 	 * session, for a request to `model` (the active model by default): each
 	 * snapcompact archive is the view that model may read, swapped in a copy;

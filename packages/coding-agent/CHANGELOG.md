@@ -13,6 +13,7 @@
 - Added redaction of secret values from dotenv files in the working directory and any dotenv file read during the session.
 - Added `secrets.modelFiles` to use different secrets files for different models.
 - Added `secrets.revealInTranscript` (on by default) to show redacted words as their original text on your screen only.
+- Added `/find-refusal` and `/find-refusal-stacking` to list redaction patterns for whatever made the model refuse.
 
 ### Changed
 

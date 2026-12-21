@@ -1246,6 +1246,10 @@ export class InputController {
 				else cancelRetry();
 				aborted = true;
 			}
+			if (this.ctx.isFindingRefusal?.()) {
+				safeAbort("find-refusal", () => this.ctx.abortFindRefusal?.());
+				aborted = true;
+			}
 			if (aborted) return;
 		}
 

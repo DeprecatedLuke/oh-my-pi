@@ -13,6 +13,7 @@ import { sanitizeSecretFriendlyName, secretEntriesNeedPlaceholderKey } from "./p
 import { compileSecretRegex } from "./regex";
 import { regexHasUnresolvableShortMatchFallback } from "./replacement";
 import { type InheritedSecrets, RuntimeSecrets } from "./runtime-secrets";
+export * from "./find-refusal-state";
 
 const PLACEHOLDER_KEY_RE = /^[A-Za-z0-9_-]{43}$/;
 const cachedPlaceholderKeys = new Map<string, string>();

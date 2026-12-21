@@ -39,6 +39,7 @@ import {
 	errorMessage,
 	formatDuration,
 	formatNumber,
+	getAgentDir,
 	getActiveProfile,
 	getProjectDir,
 	isEnoent,
@@ -161,6 +162,7 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
+import { isRefusalMessage } from "../secrets/find-refusal";
 import { cfgSecretsRevealInTranscript } from "../secrets/settings";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
@@ -1362,6 +1364,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	locallySubmittedUserSignatures: Set<string> = new Set();
 	#pendingSubmission: (SubmittedUserInput & { submittedAt: number }) | undefined;
 	#pendingSubmissionDispose: (() => void) | undefined;
+	#findRefusalAbort?: AbortController;
 	/** Settles the `working` reported when the pending submission was accepted; see {@link holdAcceptedRun}. */
 	#settleAcceptedRun: (() => void) | undefined;
 	#pendingSubmissionPreservesDraft = false;
@@ -2785,6 +2788,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					}
 				}
 				void this.#handleGoalSessionEvent(event);
+				void this.#saveRefusalDump(event);
 			}),
 			cfgLiveUiSettings.listen(this.settings, (next, previous) => this.#applyUiSettingChanges(next, previous)),
 			cfgModelRoles.listen(this.settings, () => this.#reapplyPlanModeModelOnRoleChange()),
@@ -4659,6 +4663,49 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.#scheduleGoalContinuation();
 		this.syncIdleMaintenanceView();
+	}
+
+	/** Preserve refusal-ending turns as transcripts for later analysis. */
+	async #saveRefusalDump(event: AgentSessionEvent): Promise<void> {
+		if (event.type !== "agent_end") return;
+		const refusal = this.session.getLastAssistantMessage();
+		if (!refusal || !isRefusalMessage(refusal)) return;
+		try {
+			let formatted = this.session.formatSessionAsText();
+			if (!formatted) return;
+			if (!this.session.messages.includes(refusal)) {
+				const refusalText =
+					refusal.content
+						.filter(block => block.type === "text")
+						.map(block => block.text)
+						.join("\n")
+						.trim() ||
+					refusal.errorMessage?.trim() ||
+					"(refusal contained no text)";
+				formatted += `\n\n## Assistant\n\n${refusalText}`;
+			}
+			let sidecarPath: string | undefined;
+			try {
+				sidecarPath = await this.session.dumpLlmRequestToTmpDir();
+			} catch {
+				// Keep the transcript when the request snapshot is unavailable.
+			}
+			const document = sidecarPath
+				? `${formatted}\n\n---\nLLM request JSON: ${sidecarPath}\nThis file persists on disk and may contain raw context/secrets — treat accordingly.`
+				: formatted;
+			const refusalsDir = path.join(getAgentDir(), "refusals");
+			await fs.mkdir(refusalsDir, { recursive: true });
+			const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, -1);
+			const filePath = path.join(refusalsDir, `${stamp}.txt`);
+			await Bun.write(filePath, `${document}\n`);
+			const statusParts = [`Refusal saved to ${filePath}`];
+			if (sidecarPath) statusParts.push(`LLM request JSON: ${sidecarPath}`);
+			this.showStatus(statusParts.join("\n"));
+		} catch (error) {
+			logger.warn("Failed to save refusal snapshot", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 
 	async #applyPlanModeModel(): Promise<void> {
@@ -7510,6 +7557,24 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	applyPendingWorkingMessage(): void {
 		this.#working.applyPending();
+	}
+
+	beginFindRefusal(): AbortSignal {
+		this.#findRefusalAbort?.abort();
+		this.#findRefusalAbort = new AbortController();
+		return this.#findRefusalAbort.signal;
+	}
+
+	endFindRefusal(): void {
+		this.#findRefusalAbort = undefined;
+	}
+
+	isFindingRefusal(): boolean {
+		return !!this.#findRefusalAbort && !this.#findRefusalAbort.signal.aborted;
+	}
+
+	abortFindRefusal(): void {
+		this.#findRefusalAbort?.abort();
 	}
 
 	showNewVersionNotification(newVersion: string): void {
