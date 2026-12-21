@@ -43,6 +43,8 @@ Two modes control what happens to each secret:
 
 Obfuscate-mode plain values shorter than 8 characters are ignored to avoid redacting ordinary short words. Regex entries have no minimum length, so anchor short patterns (for example with `\b`). Replace mode can handle short values; a replace-mode regex with no custom replacement is rejected only when every possible 1–2 character match would be impossible to redact to a distinct stable value.
 
+`secrets.revealInTranscript` (on by default) shows words redacted by configured or built-in patterns as their original text in your terminal only. The model, the saved session, and exports keep the placeholders, and saved `@s:` secrets are never revealed.
+
 ## secrets.yml
 
 Define custom secret entries in YAML. Two locations are checked:

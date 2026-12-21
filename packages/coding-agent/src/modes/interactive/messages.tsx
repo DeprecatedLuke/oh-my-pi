@@ -13,6 +13,7 @@ import { type Accessor, type JSXNode, type Signal, signal } from "@oh-my-pi/pi-t
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AdvisorMessageDetails } from "../../advisor";
 import { legacyTextToRichText, richTextToPlainCopy } from "../../atoms";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "../../collab/protocol";
 import type { MessageRenderer } from "../../extensibility/extensions/render-types";
 import { LAUNCH_COMPLETION_MESSAGE_TYPE } from "../../session/launch-completion";
@@ -101,6 +102,8 @@ export interface MessageFaceEnv {
 	readonly magicKeywords: Accessor<readonly GlowingKeyword[]>;
 	/** A prompt's transcript action (`copy-message`, `edit-turn`, `rewind-turn`, …). */
 	onUserAction(act: string, prompt: SentPrompt): void;
+	/** A prompt's masked words as the user typed them, for this screen only (`secrets.revealInTranscript`). */
+	revealPrompt?(richText: readonly RichTextPart[]): readonly RichTextPart[];
 	/** The session's fleet: a prompt's agent chips show their state and open their thread. */
 	readonly fleet?: FleetView;
 	/** The session's tangents: a tangent's card rings while the composer talks to it, and acts on it. */
@@ -341,6 +344,7 @@ function promptFace(
 				return path;
 			},
 		});
+	const shownText = env.revealPrompt?.(richText) ?? richText;
 	if (richText.length === 0 && images.length === 0) return undefined;
 	const imageLinks = options?.imageLinks ?? env.imageLinks(message, images);
 	const audioFiles =
@@ -356,7 +360,7 @@ function promptFace(
 		face: () => (
 			<UserMessage
 				model={{
-					richText,
+					richText: shownText,
 					images,
 					...(imageLinks ? { imageLinks } : {}),
 					...(audioFiles.length > 0 ? { audioFiles } : {}),

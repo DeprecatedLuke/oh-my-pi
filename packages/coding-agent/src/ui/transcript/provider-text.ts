@@ -6,6 +6,8 @@ import {
 	type WireReferenceResolver,
 } from "../../atoms";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
+import { cfgSecretsRevealInTranscript } from "../../secrets/settings";
+import { isSettingsInitialized, Settings } from "../../config/settings";
 import { stripPendingSecretPlaceholderSuffix } from "../../secrets/placeholder";
 import { buildAtomHovercard } from "./atom-hovercard";
 
@@ -17,6 +19,9 @@ function displayRichText(
 	resolver?: WireReferenceResolver,
 ): RichText {
 	if (!text.includes("$")) return text;
+	if (obfuscator && isSettingsInitialized() && cfgSecretsRevealInTranscript.get(Settings.instance)) {
+		text = obfuscator.revealForDisplay(text);
+	}
 	const rich = richTextFromProviderText(text, obfuscator, resolver);
 	if (!streaming) return rich;
 	// A delta can also end at the first `$` of the closing delimiter.

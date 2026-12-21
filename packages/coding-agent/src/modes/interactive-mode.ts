@@ -27,7 +27,13 @@ import { type TrackSegment } from "./view-model/chrome/segment-track";
 import { actionKey } from "../ui/keys/hints";
 
 import { flattenRichText, type RichText, type RichTextPart, type TspText } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, obfuscateRichText, richTextToPlainCopy, shiftImageAtoms } from "../atoms";
+import {
+	legacyTextToRichText,
+	obfuscateRichText,
+	revealRichText,
+	richTextToPlainCopy,
+	shiftImageAtoms,
+} from "../atoms";
 import {
 	$env,
 	errorMessage,
@@ -155,6 +161,7 @@ import {
 	type WorktreeExitPlan,
 } from "../session/session-worktree";
 import type { SessionWorktree } from "../worktree/backend";
+import { cfgSecretsRevealInTranscript } from "../secrets/settings";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
@@ -1892,6 +1899,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			promptZones: promptZonesEnabled,
 			magicKeywords: () => enabledMagicKeywords(this.settings),
 			onUserAction: (act, prompt) => this.#onPromptAction(act, prompt),
+			revealPrompt: richText => {
+				const obfuscator = isLocalAgentSession(this.viewSession) ? this.viewSession.obfuscator : undefined;
+				return obfuscator && cfgSecretsRevealInTranscript.get(this.settings)
+					? revealRichText(obfuscator, richText)
+					: richText;
+			},
 			get fleet() {
 				return host.#fleet;
 			},

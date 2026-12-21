@@ -53,3 +53,16 @@ export const cfgSecretsModelFiles = register({
 			'JSON object mapping a model glob to the secrets file(s) used for that model INSTEAD of the global agent-dir secrets.yml and secrets-managed.yml, e.g. {"*opus-*":"~/.omp/agent/secrets-anthropic.yml","openai-codex/*":[]}. Keys match the model id, or "provider/model-id" when the key contains "/"; "*" is the only wildcard; an exact key beats a glob and the longest literal part wins. Relative paths resolve against the agent dir. Environment, dotenv, project .omp/secrets*.yml and built-in patterns still apply.',
 	},
 });
+
+export const cfgSecretsRevealInTranscript = register({
+	id: "secrets.revealInTranscript",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Privacy",
+		label: "Reveal Masked Words in Transcript",
+		description:
+			"Show configured and detected masked words as the original text in this terminal only. The model, the saved session and exports keep the masked form; saved @s: secrets stay masked.",
+	},
+});
