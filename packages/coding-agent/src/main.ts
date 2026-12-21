@@ -524,7 +524,10 @@ interface AcpSessionHandle {
 	setToolUIContext: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
 }
 
-type AcpSessionFactory = (cwd: string, options?: { interactivePrompts?: boolean }) => Promise<AcpSessionHandle>;
+type AcpSessionFactory = (
+	cwd: string,
+	options?: Pick<CreateAgentSessionOptions, "interactivePrompts" | "inheritedSecrets">,
+) => Promise<AcpSessionHandle>;
 
 const API_KEY_REQUIRES_MODEL =
 	"--api-key requires a model to be specified via --model, --provider/--model, or --models";
@@ -652,6 +655,7 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			agentId: `acp:${nextSessionManager.getSessionId()}`,
 			// ACP defers `ask` and reserve-policy confirmation until client capabilities are known.
 			interactivePrompts: factoryOptions?.interactivePrompts,
+			inheritedSecrets: factoryOptions?.inheritedSecrets,
 			deferUsageReserveConfirmation: true,
 			enableMCP: false,
 			titleSystemPrompt,

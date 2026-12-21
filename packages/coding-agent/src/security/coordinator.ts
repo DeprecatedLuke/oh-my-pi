@@ -12,6 +12,9 @@ import securityReviewerPrompt from "../prompts/agents/security-reviewer.md" with
 import securityCoordinatorPrompt from "../prompts/security/scan-coordinator.md" with { type: "text" };
 import securityRequestPrompt from "../prompts/security/scan-request.md" with { type: "text" };
 import securityPublishDescription from "../prompts/tools/security-publish.md" with { type: "text" };
+import { AgentRegistry } from "../registry/agent-registry";
+import { buildSecretObfuscator } from "../secrets";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import type { AgentSession } from "../session/agent-session";
 import type { AiuTotals } from "../session/aiu-billing";
 import type { AuthStorage } from "../session/auth-storage";
@@ -251,9 +254,27 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		"security-reviewer": "off",
 	});
 	const providerSessionId = `security:${input.scanId}`;
+	// The scan runs in an isolated root (worktree/targets dir) outside the project
+	// whose secrets.yml holds the user's configured secrets: inherit the spawning
+	// session's obfuscator, and gate the fallback build on the HOST project's
+	// secrets.enabled (the cloned scan settings are scoped to the execution root).
+	const parentObfuscator =
+		input.host.agentId === undefined
+			? undefined
+			: AgentRegistry.global().get(input.host.agentId)?.session?.obfuscator;
+	const obfuscator =
+		parentObfuscator ??
+		(isSecretsScannerEnabled(cfgSecretsEnabled.get(input.host.settings))
+			? await buildSecretObfuscator({
+					cwd: input.plan.repositoryRoot,
+					agentDir: input.host.settings.getAgentDir(),
+					includeScanner: true,
+				})
+			: undefined);
 	const { createAgentSession } = await import("../sdk");
 	const { session } = await createAgentSession({
 		cwd: input.executionRoot,
+		inheritedSecrets: obfuscator?.inheritable(),
 		authStorage: input.host.authStorage,
 		modelRegistry: input.host.modelRegistry,
 		settings: scanSettings,

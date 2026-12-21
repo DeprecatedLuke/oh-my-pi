@@ -2,14 +2,17 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { expandTilde, getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { YAML } from "bun";
+import { matchModelGlob } from "../config/model-glob";
 import { type NamedSecretEntry, type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
+import type { SecretsModelFiles } from "./settings";
 import { sanitizeSecretFriendlyName, secretEntriesNeedPlaceholderKey } from "./placeholder";
 import { compileSecretRegex } from "./regex";
 import { regexHasUnresolvableShortMatchFallback } from "./replacement";
+import { type InheritedSecrets, RuntimeSecrets } from "./runtime-secrets";
 
 const PLACEHOLDER_KEY_RE = /^[A-Za-z0-9_-]{43}$/;
 const cachedPlaceholderKeys = new Map<string, string>();
@@ -175,9 +178,14 @@ export * from "./store";
 /**
  * Load secrets from global/project hand-authored files and their managed
  * `secrets-managed.yml` siblings. Later scopes override earlier entries with
- * matching content.
+ * matching content. `globalFiles`, when given, replaces the two agent-dir
+ * files (a `secrets.modelFiles` entry); project files always load.
  */
-export async function loadSecrets(cwd: string, agentDir: string): Promise<SecretEntry[]> {
+export async function loadSecrets(
+	cwd: string,
+	agentDir: string,
+	globalFiles?: readonly string[],
+): Promise<SecretEntry[]> {
 	const loaded = new Map<string, Promise<SecretEntry[]>>();
 	const load = (filePath: string): Promise<SecretEntry[]> => {
 		const normalizedPath = path.resolve(filePath);
@@ -191,9 +199,12 @@ export async function loadSecrets(cwd: string, agentDir: string): Promise<Secret
 		}
 		return promise;
 	};
-	const files = [
+	const globals = globalFiles ?? [
 		path.join(agentDir, SECRETS_BASENAME),
 		path.join(agentDir, MANAGED_SECRETS_BASENAME),
+	];
+	const files = [
+		...globals,
 		path.join(cwd, ".omp", SECRETS_BASENAME),
 		path.join(cwd, ".omp", MANAGED_SECRETS_BASENAME),
 	].map(load);
@@ -341,34 +352,85 @@ export interface BuildSecretObfuscatorOptions {
 	includeScanner: boolean;
 	/** Only secrets the user has introduced in this session. */
 	namedSecrets?: readonly NamedSecretEntry[];
+	/**
+	 * `secrets.modelFiles`: model glob → secrets files used for that model instead of the
+	 * agent-dir ones. Applies only with the scanner on.
+	 */
+	modelFiles?: SecretsModelFiles;
+	/** Parent session's configured entries, redacted here too: the child's `cwd` can lack the files holding them. */
+	inherited?: Pick<InheritedSecrets, "entries" | "byModel">;
+	/** Secrets found while the session runs; shared by every instance built for it. */
+	runtime?: RuntimeSecrets;
 }
 
 /**
  * Build a session's obfuscator without loading any other named secrets. Explicit
  * entries that need stable tokens force key creation; built-in patterns resolve
  * the key lazily. The scanner also reads secret-shaped values from dotenv files in
- * `cwd`.
+ * `cwd`. With `modelFiles`, each model glob gets its own transformer, linked into
+ * one group (see {@link SecretObfuscator.linkModelGroup}); the returned member
+ * serves models no glob matches.
  */
-export async function buildSecretObfuscator({
-	cwd,
-	agentDir,
-	keyDir,
-	includeScanner,
-	namedSecrets,
-}: BuildSecretObfuscatorOptions): Promise<SecretObfuscator | undefined> {
+export async function buildSecretObfuscator(
+	source: BuildSecretObfuscatorOptions,
+): Promise<SecretObfuscator | undefined> {
+	// One set for the whole group, also without a session to own it.
+	const options = { ...source, runtime: source.runtime ?? new RuntimeSecrets() };
+	const { agentDir, includeScanner, modelFiles = {}, inherited } = options;
+	const keys = includeScanner
+		? [...new Set([...Object.keys(modelFiles), ...Object.keys(inherited?.byModel ?? {})])]
+		: [];
+	if (keys.length === 0) return await buildOne(options, undefined, inherited?.entries);
+	const resolveFiles = (key: string): string[] | undefined => {
+		// A glob only the parent configures keeps this session's own global files.
+		if (!Object.hasOwn(modelFiles, key)) return undefined;
+		const value = modelFiles[key];
+		const list = typeof value === "string" ? [value] : Array.isArray(value) ? value : [];
+		return list
+			.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+			.map(entry => path.resolve(agentDir, expandTilde(entry.trim())));
+	};
+	const [base, ...perKey] = await Promise.all([
+		buildOne(options, undefined, inherited?.entries),
+		...keys.map(key => buildOne(options, resolveFiles(key), inherited?.byModel[key] ?? inherited?.entries)),
+	]);
+	const scope = { runtime: options.runtime, keyDir: options.keyDir };
+	// Every model needs a transformer to select, even when its file set holds nothing.
+	const fallback = base ?? new SecretObfuscator([], undefined, scope);
+	const byKey = new Map<string, SecretObfuscator>();
+	keys.forEach((key, index) => byKey.set(key, perKey[index] ?? new SecretObfuscator([], undefined, scope)));
+	const select = (model: { provider: string; id: string }): SecretObfuscator => {
+		const key = matchModelGlob(keys, model);
+		return key === undefined ? fallback : byKey.get(key)!;
+	};
+	for (const member of [fallback, ...byKey.values()]) member.linkModelGroup(fallback, byKey, select);
+	return fallback;
+}
+
+/** One transformer; `globalFiles` replaces the agent-dir secrets files (a `secrets.modelFiles` entry). */
+async function buildOne(
+	{ cwd, agentDir, keyDir, includeScanner, namedSecrets, runtime }: BuildSecretObfuscatorOptions,
+	globalFiles: readonly string[] | undefined,
+	inherited: readonly SecretEntry[] = [],
+): Promise<SecretObfuscator | undefined> {
 	const entries: SecretEntry[] = [];
 	if (includeScanner) {
 		const [fileEntries, dotenvEntries] = await Promise.all([
-			logger.time("loadSecrets", loadSecrets, cwd, agentDir),
+			logger.time("loadSecrets", loadSecrets, cwd, agentDir, globalFiles),
 			collectDotenvFileSecrets(cwd),
 		]);
 		const envEntries = collectEnvSecrets();
 		// Bun autoloads `.env` into the process environment, so drop values already collected there.
 		const envValues = new Set(envEntries.map(entry => entry.content));
 		entries.push(...envEntries, ...dotenvEntries.filter(entry => !envValues.has(entry.content)), ...fileEntries);
+		// The parent's entry wins for a value both configure, so both mint the same placeholder.
+		const parentContents = new Set(inherited.map(entry => entry.content));
+		const own = entries.splice(0).filter(entry => !parentContents.has(entry.content));
+		const builtins = new Set(CREDENTIAL_PATTERNS.map(pattern => pattern.source));
+		entries.push(...inherited.filter(entry => entry.type === "plain" || !builtins.has(entry.content)), ...own);
 	}
 	const placeholderKey =
-		namedSecrets?.length || secretEntriesNeedPlaceholderKey(entries)
+		namedSecrets?.length || secretEntriesNeedPlaceholderKey([...entries, ...(runtime?.entries ?? [])])
 			? await getSecretPlaceholderKey(keyDir)
 			: await getExistingSecretPlaceholderKey(keyDir);
 	// Built-in credential-pattern entries come last so user-configured entries
@@ -379,7 +441,10 @@ export async function buildSecretObfuscator({
 	}
 
 	if (entries.length === 0 && !namedSecrets?.length) return undefined;
-	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
+	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)), {
+		runtime,
+		keyDir,
+	});
 	for (const entry of namedSecrets ?? []) obfuscator.registerNamedSecret(entry.id, entry.value, entry);
 	return obfuscator;
 }

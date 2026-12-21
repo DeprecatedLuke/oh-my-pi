@@ -24,6 +24,7 @@ import { isCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isShellTrace, type ShellTrace, type TspTapeCommand } from "@oh-my-pi/pi-wire";
 import {
 	flattenLine,
+	getAgentDir,
 	isRecord,
 	logger,
 	popLoopPhase,
@@ -113,6 +114,7 @@ import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
+import { SessionSecrets } from "../secrets/session-secrets";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
@@ -697,6 +699,8 @@ export interface ExecutorOptions {
 	inheritedNamedSecrets?: CreateAgentSessionOptions["inheritedNamedSecrets"];
 	/** Match the parent registry's keyed placeholder scope. */
 	inheritedSecretKeyDir?: string;
+	/** Parent's configured and runtime secrets; {@link runSubprocess} fills it from the live parent. */
+	inheritedSecrets?: CreateAgentSessionOptions["inheritedSecrets"];
 	authStorage?: AuthStorage;
 	modelRegistry?: ModelRegistry;
 	settings?: Settings;
@@ -1724,11 +1728,27 @@ interface SubagentRunMonitor {
 async function judgeSubagentAutoPrewalk(
 	request: string,
 	agentName: string,
+	child: { cwd: string; options: ExecutorOptions },
 	deps: NativeJudgmentDeps,
 ): Promise<boolean> {
+	const { inheritedSecrets, inheritedNamedSecrets, inheritedSecretKeyDir } = child.options;
+	// The child session does not exist yet, so its secrets are opened for this one request.
+	const secrets = new SessionSecrets(
+		deps.settings,
+		getAgentDir(),
+		() => child.cwd,
+		inheritedSecretKeyDir ?? inheritedSecrets?.keyDir,
+		undefined,
+		inheritedSecrets,
+	);
 	let decision: AutoPrewalkDecision | undefined;
 	try {
-		decision = await classifyAutoPrewalk({ request, history: [] }, deps);
+		await secrets.load([], inheritedNamedSecrets);
+		const redactor = deps.sessionModel ? secrets.obfuscator?.forModel(deps.sessionModel) : secrets.obfuscator;
+		decision = await classifyAutoPrewalk(
+			{ request, history: [] },
+			{ ...deps, obfuscate: text => redactor?.obfuscate(text) ?? text },
+		);
 	} catch (error) {
 		if (deps.signal?.aborted) throw error;
 		logger.debug("Subagent auto-prewalk judgment failed; skipping prewalk", {
@@ -1736,6 +1756,8 @@ async function judgeSubagentAutoPrewalk(
 			error: error instanceof Error ? error.message : String(error),
 		});
 		return false;
+	} finally {
+		secrets.dispose();
 	}
 	if (decision?.arm) return true;
 	logger.debug("Subagent auto-prewalk judgment did not arm; skipping prewalk", {
@@ -5021,6 +5043,27 @@ function explicitSubagentToolNames(spec: SubagentSessionSpec): ReadonlySet<strin
 	return new Set((spec.options.customTools ?? []).map(tool => tool.name));
 }
 
+/**
+ * The secrets a child session must redact besides its own cwd's: an isolated
+ * worktree or scan root lacks the project files holding the parent's. Walks to
+ * the nearest live ancestor on this thread, because a revive may outlive its
+ * direct parent's live session.
+ */
+export function inheritParentSecrets(parentAgentId: string | undefined): CreateAgentSessionOptions["inheritedSecrets"] {
+	const registry = AgentRegistry.global();
+	const seen = new Set<string>();
+	let id = parentAgentId;
+	while (id !== undefined && !seen.has(id)) {
+		seen.add(id);
+		const ref = registry.get(id);
+		if (!ref) return undefined;
+		const secrets = ref.session?.obfuscator?.inheritable();
+		if (secrets) return secrets;
+		id = ref.parentId;
+	}
+	return undefined;
+}
+
 function buildSubagentSessionOptions(
 	spec: SubagentSessionSpec,
 	settings: Settings,
@@ -5036,6 +5079,8 @@ function buildSubagentSessionOptions(
 	const customTools = spec.options.customTools ?? [];
 	return {
 		...spec.options,
+		// A revive re-reads the live parent; on a worker, or without one, the spawn's copy still follows its runtime set.
+		inheritedSecrets: inheritParentSecrets(spec.options.parentAgentId) ?? spec.options.inheritedSecrets,
 		mcpTools: mcpTools.length > 0 ? mcpTools : undefined,
 		mcpToolScope: mcpFollower?.scope,
 		syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
@@ -5433,6 +5478,9 @@ export async function runSubprocess(options: ExecutorOptions): Promise<SingleRes
 			options = { ...options, mcpManager: manager, mcpServers: intersectMCPServers(options.mcpServers, servers) };
 		}
 	}
+	// Read here, before placement: a worker thread cannot reach the parent's live session.
+	const inheritedSecrets = options.inheritedSecrets ?? inheritParentSecrets(options.parentAgentId);
+	if (inheritedSecrets) options = { ...options, inheritedSecrets };
 	const pool = isMainThread() && options.settings ? subagentWorkerPool(options.settings) : undefined;
 	return pool ? runSubprocessPlaced(pool, options, runSubprocessOnThisThread) : runSubprocessOnThisThread(options);
 }
@@ -6048,15 +6096,20 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					const armed =
 						unconditionalPattern !== undefined ||
 						(await awaitAbortable(
-							judgeSubagentAutoPrewalk(assignment?.trim() || task, agent.name, {
-								settings,
-								registry: modelRegistry,
-								sessionModel: model,
-								sessionId: id,
-								signal: abortSignal,
-								onUsage: usage => judgmentUsage.push(usage),
-								telemetry: subagentTelemetry,
-							}),
+							judgeSubagentAutoPrewalk(
+								assignment?.trim() || task,
+								agent.name,
+								{ cwd: effectiveCwd, options },
+								{
+									settings,
+									registry: modelRegistry,
+									sessionModel: model,
+									sessionId: id,
+									signal: abortSignal,
+									onUsage: usage => judgmentUsage.push(usage),
+									telemetry: subagentTelemetry,
+								},
+							),
 						));
 					if (armed) prewalk = { target, thinkingLevel: resolvedPrewalk.thinkingLevel };
 				}
@@ -6110,6 +6163,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					inheritedSessionAgents: options.inheritedSessionAgents,
 					inheritedNamedSecrets: options.inheritedNamedSecrets,
 					inheritedSecretKeyDir: options.inheritedSecretKeyDir,
+					inheritedSecrets: options.inheritedSecrets,
 					model,
 					modelPattern: model || modelOverride === undefined ? undefined : modelPatterns,
 					modelPatternParentFallback:

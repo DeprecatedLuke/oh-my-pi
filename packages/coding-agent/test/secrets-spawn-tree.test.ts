@@ -1,0 +1,305 @@
+/**
+ * Contract: every session of a spawn tree redacts with its own instance, yet knows its
+ * parent's configured secrets and every secret found at runtime anywhere in the tree.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { MessageChannel, type MessagePort } from "node:worker_threads";
+import type { Api, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import { obfuscateProviderContext } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import type { InheritedSecrets } from "@oh-my-pi/pi-coding-agent/secrets/runtime-secrets";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { type RpcEndpoint, type RpcFrame, RpcLink, type RpcMethod } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { localSession } from "./helpers/local-session";
+
+const CONFIGURED = "configured-parent-value-51c7";
+const OPUS_ONLY = "opus-only-parent-value-88d2";
+const FOUND = "found-by-reading-dotenv-3e90";
+const OPUS = { provider: "anthropic", id: "claude-opus-4-5" };
+
+let root: TempDir;
+let agentDir: string;
+const open: SessionSecrets[] = [];
+
+beforeEach(async () => {
+	root = TempDir.createSync("@pi-spawn-tree-secrets-");
+	agentDir = root.join("agent");
+	await fs.mkdir(agentDir, { recursive: true });
+});
+
+afterEach(() => {
+	for (const secrets of open.splice(0)) secrets.dispose();
+	root.removeSync();
+});
+
+async function openSecrets(dir: string, inherited?: InheritedSecrets, settings: Record<string, unknown> = {}) {
+	const cwd = root.join(dir);
+	await fs.mkdir(cwd, { recursive: true });
+	const secrets = new SessionSecrets(
+		Settings.isolated({ "secrets.enabled": "on", ...settings }),
+		agentDir,
+		() => cwd,
+		agentDir,
+		undefined,
+		inherited,
+	);
+	open.push(secrets);
+	await secrets.load([]);
+	return secrets;
+}
+
+async function openParent(settings?: Record<string, unknown>) {
+	await Bun.write(root.join("project", ".omp", "secrets.yml"), `- { type: plain, content: "${CONFIGURED}" }\n`);
+	return openSecrets("project", undefined, settings);
+}
+
+function redactorOf(secrets: SessionSecrets) {
+	const redactor = secrets.obfuscator;
+	if (!redactor) throw new Error("expected the session to redact");
+	return redactor;
+}
+
+/** What `secrets`' provider would receive for a tool result holding `text`. */
+function outbound(secrets: SessionSecrets, text: string): string {
+	return JSON.stringify(
+		obfuscateProviderContext(redactorOf(secrets), {
+			messages: [
+				{
+					role: "toolResult",
+					toolCallId: "task",
+					toolName: "task",
+					content: [{ type: "text", text }],
+					isError: false,
+					timestamp: 1,
+				},
+			],
+		}),
+	);
+}
+
+function endpoint(port: MessagePort): RpcEndpoint {
+	return {
+		send: frame => port.postMessage(frame),
+		listen: handler => {
+			const listener = (frame: RpcFrame): void => handler(frame);
+			port.on("message", listener);
+			return () => port.off("message", listener);
+		},
+	};
+}
+
+describe("secrets across a spawn tree", () => {
+	it("redacts in the parent a dotenv value its child read, before the child's result arrives", async () => {
+		const parent = await openParent();
+		const child = await openSecrets("worktree", redactorOf(parent).inheritable());
+		await Bun.write(root.join("worktree", "nested", "prod.env"), `DEPLOY_TOKEN=${FOUND}\n`);
+		const session: ToolSession = {
+			cwd: root.join("worktree"),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			getObfuscator: () => redactorOf(child),
+			settings: child.settings,
+		};
+		expect(outbound(parent, FOUND)).toContain(FOUND);
+
+		await new ReadTool(session).execute("read", { path: "nested/prod.env" });
+
+		const result = outbound(parent, `The token is ${FOUND}.`);
+		expect(result).not.toContain(FOUND);
+		expect(outbound(child, `The token is ${FOUND}.`)).toBe(result);
+		expect(redactorOf(parent).deobfuscate(result)).toContain(`The token is ${FOUND}.`);
+	});
+
+	it("shares a value the parent finds with its running children and grandchildren", async () => {
+		const parent = await openParent();
+		const child = await openSecrets("child", redactorOf(parent).inheritable());
+		const grandchild = await openSecrets("grandchild", redactorOf(child).inheritable());
+
+		redactorOf(parent).registerPlainSecrets([{ type: "plain", content: FOUND }]);
+
+		expect(outbound(child, FOUND)).not.toContain(FOUND);
+		expect(outbound(grandchild, FOUND)).not.toContain(FOUND);
+		expect(outbound(grandchild, CONFIGURED)).toBe(outbound(parent, CONFIGURED));
+		expect(outbound(grandchild, CONFIGURED)).not.toContain(CONFIGURED);
+	});
+
+	it("keeps the parent unaffected when the child is switched off, reconfigured or disposed", async () => {
+		const parent = await openParent();
+		const child = await openSecrets("child", redactorOf(parent).inheritable());
+		const before = redactorOf(parent);
+		expect(redactorOf(child)).not.toBe(before);
+
+		redactorOf(child).setObfuscating(false);
+		await child.reconfigure();
+		expect(outbound(child, CONFIGURED)).not.toContain(CONFIGURED);
+		child.dispose();
+
+		expect(redactorOf(parent)).toBe(before);
+		expect(outbound(parent, CONFIGURED)).not.toContain(CONFIGURED);
+		before.registerPlainSecrets([{ type: "plain", content: FOUND }]);
+		expect(outbound(parent, FOUND)).not.toContain(FOUND);
+	});
+
+	it("keeps runtime secrets when a session rebuilds its instance", async () => {
+		const parent = await openParent();
+		redactorOf(parent).registerPlainSecrets([{ type: "plain", content: FOUND }]);
+		await parent.reconfigure();
+		expect(outbound(parent, FOUND)).not.toContain(FOUND);
+	});
+
+	it("gives the child the parent's per-model sets", async () => {
+		await Bun.write(path.join(agentDir, "opus.yml"), `- { type: plain, content: "${OPUS_ONLY}" }\n`);
+		const parent = await openParent({ "secrets.modelFiles": { "*opus*": "opus.yml" } });
+		const child = await openSecrets("child", redactorOf(parent).inheritable());
+
+		const text = `${CONFIGURED} ${OPUS_ONLY}`;
+		const opus = redactorOf(child).forModel(OPUS).obfuscate(text);
+		expect(opus).not.toContain(CONFIGURED);
+		expect(opus).not.toContain(OPUS_ONLY);
+		expect(opus).toBe(redactorOf(parent).forModel(OPUS).obfuscate(text));
+		expect(redactorOf(child).obfuscate(text)).toContain(OPUS_ONLY);
+	});
+
+	it("shares runtime secrets with a child on another thread, ahead of its result", async () => {
+		type ParentApi = { finished: RpcMethod<[string], string> };
+		type ChildApi = { spawn: RpcMethod<[InheritedSecrets], void> };
+		const channel = new MessageChannel();
+		const main = new RpcLink<ParentApi, ChildApi>(endpoint(channel.port1), { name: "main" });
+		const worker = new RpcLink<ChildApi, ParentApi>(endpoint(channel.port2), { name: "worker" });
+		try {
+			const parent = await openParent();
+			let child: SessionSecrets | undefined;
+			worker.handle("spawn", async inherited => {
+				child = await openSecrets("child", inherited);
+			});
+			main.handle("finished", text => outbound(parent, text));
+			await main.call("spawn", redactorOf(parent).inheritable());
+			if (!child) throw new Error("expected the child to open");
+			expect(outbound(child, CONFIGURED)).toBe(outbound(parent, CONFIGURED));
+
+			redactorOf(child).registerPlainSecrets([{ type: "plain", content: FOUND }]);
+			expect(await worker.call("finished", FOUND)).not.toContain(FOUND);
+
+			const later = "found-by-the-parent-later-77aa";
+			redactorOf(parent).registerPlainSecrets([{ type: "plain", content: later }]);
+			await worker.call("finished", "");
+			expect(outbound(child, later)).not.toContain(later);
+		} finally {
+			main.close();
+			worker.close();
+			channel.port1.close();
+			channel.port2.close();
+		}
+	});
+
+	it("redacts the parent's project and runtime secrets in a revived child's first request", async () => {
+		const parent = await openParent();
+		redactorOf(parent).registerPlainSecrets([{ type: "plain", content: FOUND }]);
+		// The parent has moved since the spawn, so the child's cwd holds none of the parent's files.
+		const cwd = root.join("elsewhere");
+		await fs.mkdir(cwd, { recursive: true });
+		const stored = SessionManager.create(cwd, root.join("sessions"));
+		const sessionFile = stored.getSessionFile();
+		if (!sessionFile) throw new Error("expected a persisted session file");
+		stored.appendSessionInit({ systemPrompt: ["child prompt"], task: "deploy", tools: ["read", "yield"] });
+		stored.appendMessage({ role: "user", content: `Use ${CONFIGURED} and ${FOUND}`, timestamp: 1 });
+		stored.appendMessage(createAssistantMessage("done"));
+		await stored.close();
+
+		const contexts: Context[] = [];
+		const api = "test-revived-child-secrets";
+		registerCustomApi(api, (_model, context) => {
+			contexts.push(context);
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() =>
+				stream.push({ type: "done", reason: "stop", message: createAssistantMessage("continuing") }),
+			);
+			return stream;
+		});
+		const model = buildModel({
+			// Claude models receive placeholders as minted; others see them as per-request `SEC` aliases.
+			id: "claude-revived-child",
+			name: "Revived child",
+			api,
+			provider: "managed-primary",
+			baseUrl: "http://127.0.0.1:8080/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		} as ModelSpec<Api>) as Model<Api>;
+		const authStorage = await AuthStorage.create(path.join(agentDir, "auth.db"));
+		authStorage.keys.setRuntime(model.provider, "test-key");
+		const modelRegistry = new ModelRegistry(authStorage, path.join(agentDir, "models.yml"));
+		const create = sdkModule.createAgentSession;
+		// Only the model and agent directory are test doubles; every other option is the reviver's own.
+		const spy = vi
+			.spyOn(sdkModule, "createAgentSession")
+			.mockImplementationOnce(options =>
+				create({ ...options, agentDir, model, modelPattern: undefined, enableMCP: false, enableLsp: false }),
+			);
+		const ref = AgentRegistry.global().register({
+			id: "revived-child",
+			displayName: "Revived child",
+			kind: "sub",
+			parentId: "Main",
+			status: "parked",
+			session: null,
+			sessionFile,
+		});
+		let revived: AgentSession | undefined;
+		try {
+			const revive = await createPersistedSubagentReviverFactory({
+				session: {
+					sessionManager: {
+						getCwd: () => cwd,
+						getArtifactManager: () => undefined,
+						getSessionId: () => "root-session",
+						getStorage: () => new FileSessionStorage(),
+					},
+					obfuscator: redactorOf(parent),
+					effectiveExtensionRoots: { explicit: [], mode: "merge", configured: [], configuredLevel: "user" },
+					getSessionAgents: () => [],
+				} as unknown as AgentSession,
+				authStorage,
+				modelRegistry,
+				settings: Settings.isolated({ "compaction.enabled": false, "secrets.enabled": "on" }),
+				enableLsp: false,
+			})(ref);
+			if (typeof revive !== "function") throw new Error("expected a persisted reviver");
+			revived = localSession(await revive(ref));
+			await revived.sendUserMessage("Continue.");
+
+			const request = JSON.stringify(contexts[0]);
+			for (const secret of [CONFIGURED, FOUND]) {
+				expect(request).not.toContain(secret);
+				expect(request).toContain(redactorOf(parent).obfuscate(secret));
+			}
+		} finally {
+			spy.mockRestore();
+			await revived?.dispose();
+			clearCustomApis();
+			AgentRegistry.resetGlobalForTests();
+			authStorage.close();
+		}
+	});
+});

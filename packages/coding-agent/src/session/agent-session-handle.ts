@@ -23,6 +23,7 @@ import type { ExtensionRunner } from "../extensibility/extensions";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { GoalModeState } from "../goals/state";
+import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { TokenRateReading } from "../utils/token-rate";
 import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
@@ -150,6 +151,8 @@ export interface AgentSessionHandle {
 	readonly effectiveExtensionRoots: EffectiveExtensionRoots;
 	/** Whether the hindsight memory backend is active for the session. */
 	readonly hindsightActive: boolean;
+	/** Secret obfuscator in force for this session; absent on a proxied cross-thread handle. */
+	readonly obfuscator?: SecretObfuscator;
 	/** Subscribe to every session event; returns the unsubscribe function. */
 	subscribe(listener: AgentSessionEventListener): () => void;
 	/** Subscribe to authoritative running/idle transitions; returns the unsubscribe function. */

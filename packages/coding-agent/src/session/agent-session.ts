@@ -3247,7 +3247,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Frames are captured masked while secrets are obfuscated: the diagnostics
 		// stay usable and only redacted text reaches the buffer or the hook.
 		this.#onSseEvent = (event, model) => {
-			const obfuscator = this.#obfuscator;
+			const group = this.#obfuscator;
+			const obfuscator = model ? group?.forModel(model) : group;
 			// The buffer keeps only `event` and `raw`; the payload is masked for the hook alone.
 			const shown = obfuscator?.obfuscates()
 				? obfuscateRawSseEvent(obfuscator, event, { payload: configuredOnSseEvent !== undefined })
@@ -3569,11 +3570,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			localProtocolOptions: () => this.#localProtocolOptions(),
 			imageDescriptions: config.imageDescriptions,
 			transformContext: (messages, signal) => this.#transformContext(messages, signal),
-			convertToLlm: config.convertToLlm ?? ((messages, model) => convertToLlm(messages, model, this.#obfuscator)),
+			convertToLlm:
+				config.convertToLlm ??
+				((messages, model) =>
+					convertToLlm(messages, model, model ? this.#obfuscator?.forModel(model) : this.#obfuscator)),
 			onPayload: this.#onPayload,
 			onResponse: this.#onResponse,
 			onSseEvent: this.#onSseEvent,
-			obfuscator: () => this.#obfuscator,
+			obfuscator: () => this.obfuscator,
 			runToolCallIds: () => this.#runToolCallIds,
 		};
 		this.#providerBoundary = new SessionProviderBoundary(providerBoundaryHost);
@@ -3721,7 +3725,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			yieldQueue: this.yieldQueue,
-			obfuscator: () => this.#obfuscator,
+			obfuscator: () => this.obfuscator,
 			imageDescriptions: config.imageDescriptions,
 			providerSessionState: this.#providerSessionState,
 			observeProviderLatches: options => this.observeProviderLatches(options),
@@ -3978,7 +3982,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
-			obfuscator: () => this.#obfuscator,
+			obfuscator: () => this.obfuscator,
 			thinkingLevel: () => this.thinkingLevel,
 			sessionId: () => this.sessionId,
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
@@ -4478,9 +4482,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#ttsr.manager;
 	}
 
-	/** Secret obfuscator, when secrets are configured; /share redaction reuses it. */
+	/**
+	 * The session's secret transformer for its active model (a `secrets.modelFiles` group member),
+	 * when secrets are configured; /share redaction reuses it.
+	 */
 	get obfuscator(): SecretObfuscator | undefined {
-		return this.#obfuscator;
+		const model = this.model;
+		return model ? this.#obfuscator?.forModel(model) : this.#obfuscator;
 	}
 
 	/** Open the user's saved-secret store only when listing, saving, or introducing a reference. */
@@ -7385,7 +7393,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			);
 		} catch (error) {
 			runner.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
-			throw obfuscateProviderError(this.#obfuscator, error);
+			throw obfuscateProviderError(this.obfuscator, error);
 		}
 		if (callResult?.block) {
 			runner.clearLoopToolCall?.(ctx.toolCall.id, ctx.tool.name);
@@ -7400,7 +7408,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const args = callResult?.input !== undefined && !computer ? callResult.input : undefined;
 		const additionalContext = callResult?.additionalContext;
 		if (args === undefined && additionalContext === undefined) return undefined;
-		const obfuscator = this.#obfuscator;
+		const obfuscator = this.obfuscator;
 		return {
 			args: args && obfuscator?.obfuscates() ? obfuscateToolArguments(obfuscator, args) : args,
 			additionalContext,
@@ -11399,7 +11407,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			parts = await this.#authorizeSecrets(parts, sessionId);
 		}
-		const obfuscator = this.#obfuscator;
+		const obfuscator = this.obfuscator;
 		if (obfuscator?.obfuscates()) parts = obfuscateRichText(parts, obfuscator);
 		if (user && !options?.deferMentions) parts = this.#authorizeMentions(parts, sessionId);
 		const hasRichText = document !== undefined || parts.some(part => typeof part !== "string");
@@ -11845,7 +11853,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user"
 				? readSkillPromptDetails(message.details)
 				: undefined;
-		const textContent = projectSkillPromptText(message.content, skillDetails, this.#obfuscator);
+		const textContent = projectSkillPromptText(message.content, skillDetails, this.obfuscator);
 		let keywordNotices: CustomMessage[] = [];
 		// Queued deliveries bypass the idle-turn notice injection, so a queued user
 		// skill prompt carries the session-agent notice itself, like a queued typed
@@ -13237,7 +13245,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const authorized = item.richText && this.#authorizeMentions(item.richText, this.sessionId);
 				const bound = this.#atomRefs.bindSubmission(authorized, item.images);
 				const rich = bound.richText;
-				const text = rich ? richTextToLlmText(rich, { obfuscator: this.#obfuscator }) : item.modelText;
+				const text = rich ? richTextToLlmText(rich, { obfuscator: this.obfuscator }) : item.modelText;
 				const notice = this.#takeQueuedSessionAgentNotice(text, "followUp");
 				const attachments = this.#createAttachmentSourceNotices(item.images, timestamp, bound.imageRefs);
 				this.#pushQueuedUserMessage(
@@ -14473,7 +14481,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const args = split && !separate ? undefined : await this.#prepareUserInput(input.args, input.argsRichText, true);
 		if (sessionId !== this.sessionId) throw new PromptDroppedError();
 		const argsRichText = args?.richText ?? (separate ? undefined : split?.argsRichText);
-		const obfuscator = this.#obfuscator;
+		const obfuscator = this.obfuscator;
 		return renderSkillPromptMessage(
 			skill,
 			{
@@ -17529,7 +17537,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		// Apply after context transforms, without mutating a potentially shared context.
 		let context = obfuscateProviderContext(
-			this.#obfuscator,
+			this.obfuscator,
 			args.tools === false ? { ...sideContext, tools: [] } : sideContext,
 		);
 		if (
@@ -17565,12 +17573,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (round > 0 && providerReplyText && !providerReplyText.endsWith("\n\n")) providerReplyText += "\n\n";
 				let roundMessage: AssistantMessage | undefined;
 				const source = await this.#sideStreamFn(model, context, options);
-				const stream = obfuscateProviderStream(this.#obfuscator, source);
+				const stream = obfuscateProviderStream(this.obfuscator, source);
 				for await (const event of stream) {
 					if (event.type === "text_delta") {
 						providerReplyText += event.delta;
 						if (args.onTextDelta) {
-							const readyText = this.#obfuscator?.hasSecrets()
+							const readyText = this.obfuscator?.hasSecrets()
 								? stripPendingSecretPlaceholderSuffix(providerReplyText)
 								: providerReplyText;
 							if (readyText.length > emittedReplyText.length) {
@@ -17623,14 +17631,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				);
 				roundMessages.push(roundMessage, ...results);
 				assertEphemeralTurnReady();
-				context = obfuscateProviderContext(this.#obfuscator, {
+				context = obfuscateProviderContext(this.obfuscator, {
 					...sideContext,
 					messages: [...sideContext.messages, ...roundMessages],
 				});
 			}
 		} catch (error) {
 			streamAbort.abort();
-			throw obfuscateProviderError(this.#obfuscator, error);
+			throw obfuscateProviderError(this.obfuscator, error);
 		} finally {
 			slate?.release?.();
 			if (!args.conversationKey) this.releaseSideSession(sideSessionId);

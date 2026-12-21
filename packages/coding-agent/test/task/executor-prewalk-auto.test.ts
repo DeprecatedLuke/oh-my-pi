@@ -47,7 +47,10 @@ function autoPrewalkBills(ledger: Mock<SessionManager["appendModelUsage"]>): num
 }
 
 /** Spawn the `task` agent on the planner and record which model served each child turn. */
-async function spawn(routeOnly = false): Promise<{ exitCode: number; requests: string[] }> {
+async function spawn(
+	routeOnly = false,
+	settings: Record<string, unknown> = {},
+): Promise<{ exitCode: number; requests: string[] }> {
 	const cwd = workspace.join("home", "work");
 	const artifactsDir = workspace.join("artifacts");
 
@@ -87,6 +90,7 @@ async function spawn(routeOnly = false): Promise<{ exitCode: number; requests: s
 			settings: quietWorkerSettings({
 				"task.agentPrewalkAuto": { task: `${targetSelector}:${routeOnly ? "medium" : "high"}` },
 				modelRoles: { default: sourceSelector, judge: "typesafe/jev-1.14.0" },
+				...settings,
 			}),
 			enableLsp: false,
 			enableMCP: false,
@@ -147,5 +151,18 @@ describe("runSubprocess auto-prewalk through a real child session", () => {
 		expect(autoPrewalkBills(ledger)).toBe(1);
 		// The billed judgment must not make the fresh child look resumed: the SDK still persists its starting effort.
 		expect(effortWrites).toHaveBeenCalled();
+	}, 30_000);
+
+	it("redacts the project's secrets from the assignment the judge reads", async () => {
+		const secret = "the stale cursor";
+		await Bun.write(
+			workspace.join("home", "work", ".omp", "secrets.yml"),
+			`- { type: plain, content: "${secret}" }\n`,
+		);
+		const judged = stubJudge("primary", { prewalk: 0.1, primary: 0.8, direct: 0.1 });
+		await spawn(false, { "secrets.enabled": true });
+		expect(judged).toHaveLength(1);
+		expect(judged[0]!.request).toContain("the sync engine, then fix");
+		expect(judged[0]!.request).not.toContain(secret);
 	}, 30_000);
 });

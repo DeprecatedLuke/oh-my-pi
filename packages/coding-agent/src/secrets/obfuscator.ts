@@ -2,6 +2,7 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { buildLiteralDetector, compileLiteralTest } from "@oh-my-pi/pi-utils/regex/literal-test";
 import { SECRET_ID_RE } from "./id";
 import { isReservedWireReferenceBase } from "../atoms/wire-reference";
+import { type InheritedSecrets, RuntimeSecrets } from "./runtime-secrets";
 import {
 	buildHashBase,
 	buildKeyedReplacementRun,
@@ -421,6 +422,16 @@ export class SecretObfuscator {
 	#hasConfiguredSecrets: boolean;
 	#lastEphemeralIndex = 0;
 
+	/** Other members of a per-model group (`secrets.modelFiles`); their placeholders are restored too. */
+	#recoveryPeers: readonly SecretObfuscator[] = [];
+	/** Picks the group member that redacts requests to a model; undefined outside a group. */
+	#modelSelector: ((model: { provider: string; id: string }) => SecretObfuscator) | undefined;
+	/** The group's members by `secrets.modelFiles` glob, and the one serving every other model. */
+	#group: { fallback: SecretObfuscator; byModel: ReadonlyMap<string, SecretObfuscator> } | undefined;
+	readonly #entries: readonly SecretEntry[];
+	readonly #runtime: RuntimeSecrets;
+	readonly #keyDir: string | undefined;
+
 	/** Outbound obfuscation switch (`secrets.enabled`); tool substitution stays active either way. */
 	#obfuscating = true;
 	#forcingOutputRedaction = false;
@@ -438,7 +449,14 @@ export class SecretObfuscator {
 	#key: string | undefined;
 	#keyProvider: (() => string) | undefined;
 
-	constructor(entries: SecretEntry[], key: string | (() => string) = defaultPlaceholderKey()) {
+	constructor(
+		entries: SecretEntry[],
+		key: string | (() => string) = defaultPlaceholderKey(),
+		scope: { readonly runtime?: RuntimeSecrets; readonly keyDir?: string } = {},
+	) {
+		this.#entries = entries;
+		this.#runtime = scope.runtime ?? new RuntimeSecrets();
+		this.#keyDir = scope.keyDir;
 		if (typeof key === "function") {
 			this.#keyProvider = key;
 		} else {
@@ -532,18 +550,43 @@ export class SecretObfuscator {
 			}
 		}
 		this.#hasConfiguredSecrets = hasConfiguredSecrets;
+		SecretObfuscator.#follow(this.#runtime, new WeakRef(this));
+	}
+
+	/** The set outlives instances rebuilt on a settings change, so it must not keep them alive. */
+	static #follow(runtime: RuntimeSecrets, instance: WeakRef<SecretObfuscator>): void {
+		runtime.subscribe(added => {
+			const target = instance.deref();
+			if (target) target.#registerOwnPlainSecrets(added);
+		});
 	}
 
 	/**
 	 * Add plain secrets discovered after construction (values of a dotenv file
-	 * read during the session). Every value is reserved before the first mint, as
-	 * in the constructor. Values that already have a placeholder or replacement
-	 * keep it. No-op while outbound obfuscation is switched off.
+	 * read during the session), for every instance sharing the runtime set: the
+	 * per-model group and the sessions of the spawn tree. No-op while outbound
+	 * obfuscation is switched off.
 	 */
 	registerPlainSecrets(entries: readonly SecretEntry[]): void {
-		if (!this.#obfuscating) return;
-		this.#registerOwnPlainSecrets(entries);
+		if (this.#obfuscating) this.#runtime.add(entries);
 	}
+
+	/** What a child session needs to redact the same secrets with its own instance. Named secrets are granted separately. */
+	inheritable(): InheritedSecrets {
+		const byModel: Record<string, readonly SecretEntry[]> = {};
+		for (const [glob, member] of this.#group?.byModel ?? []) byModel[glob] = member.#entries;
+		return {
+			entries: (this.#group?.fallback ?? this).#entries,
+			byModel,
+			keyDir: this.#keyDir,
+			runtime: this.#runtime.port(),
+		};
+	}
+
+	/**
+	 * Every value is reserved before the first mint, as in the constructor.
+	 * Values that already have a placeholder or replacement keep it.
+	 */
 
 	#registerOwnPlainSecrets(entries: readonly SecretEntry[]): void {
 		for (const entry of entries) {
@@ -644,6 +687,8 @@ export class SecretObfuscator {
 		this.#placeholderToNamed.set(placeholder, info);
 		const bare = placeholderWithoutFriendlyName(placeholder);
 		if (bare !== undefined) this.#placeholderToNamed.set(bare, info);
+		// Every group member redacts requests to some model; each needs the user's grant.
+		for (const peer of this.#recoveryPeers) peer.registerNamedSecret(id, value, { ephemeral, n });
 		return placeholder;
 	}
 
@@ -657,8 +702,18 @@ export class SecretObfuscator {
 		return this.#namedSecrets.get(id)?.info;
 	}
 
-	/** Display metadata only: recognizing a token never exposes its underlying value. */
+	/** Display metadata only: recognizing a token never exposes its underlying value. Any group member's token counts. */
 	describePlaceholder(placeholder: string): SecretPlaceholderInfo | undefined {
+		const own = this.#describeOwnPlaceholder(placeholder);
+		if (own !== undefined) return own;
+		for (const peer of this.#recoveryPeers) {
+			const info = peer.#describeOwnPlaceholder(placeholder);
+			if (info !== undefined) return info;
+		}
+		return undefined;
+	}
+
+	#describeOwnPlaceholder(placeholder: string): SecretPlaceholderInfo | undefined {
 		const named = this.#placeholderToNamed.get(placeholder);
 		if (named !== undefined) return named;
 		if (this.#lookupLiveAlias(placeholder) === undefined) return undefined;
@@ -684,6 +739,7 @@ export class SecretObfuscator {
 		this.#removeNamedToken(entry.placeholder, id);
 		const bare = placeholderWithoutFriendlyName(entry.placeholder);
 		if (bare !== undefined) this.#removeNamedToken(bare, id);
+		for (const peer of this.#recoveryPeers) peer.removeNamedSecret(id);
 		return true;
 	}
 
@@ -799,7 +855,29 @@ export class SecretObfuscator {
 	}
 
 	hasSecrets(): boolean {
-		return this.#hasConfiguredSecrets || this.#namedSecrets.size > 0;
+		if (this.#hasConfiguredSecrets || this.#namedSecrets.size > 0) return true;
+		return this.#recoveryPeers.some(peer => peer.#hasConfiguredSecrets || peer.#namedSecrets.size > 0);
+	}
+
+	/**
+	 * Join a per-model group: {@link forModel} picks a member, named secrets
+	 * reach every member, and tool substitution restores every member's
+	 * placeholders, so a model switch or resume never strands a placeholder
+	 * minted under another member.
+	 */
+	linkModelGroup(
+		fallback: SecretObfuscator,
+		byModel: ReadonlyMap<string, SecretObfuscator>,
+		select: (model: { provider: string; id: string }) => SecretObfuscator,
+	): void {
+		this.#group = { fallback, byModel };
+		this.#recoveryPeers = [fallback, ...byModel.values()].filter(member => member !== this);
+		this.#modelSelector = select;
+	}
+
+	/** The group member that redacts requests to `model`; this instance outside a group. */
+	forModel(model: { provider: string; id: string }): SecretObfuscator {
+		return this.#modelSelector?.(model) ?? this;
 	}
 
 	/** Whether outbound text is currently obfuscated: secrets exist and obfuscation is switched on. */
@@ -820,6 +898,7 @@ export class SecretObfuscator {
 		if (this.#obfuscating === enabled) return;
 		this.#obfuscating = enabled;
 		this.#revision.bump();
+		for (const peer of this.#recoveryPeers) peer.setObfuscating(enabled);
 	}
 
 	/** Finish redacting already-dispatched output even if the outbound setting changed. Synchronous only. */
@@ -1417,7 +1496,9 @@ export class SecretObfuscator {
 
 	/** Restore keyed placeholders for actual tool execution. */
 	deobfuscate(text: string): string {
-		return this.#deobfuscate(text);
+		let result = this.#deobfuscate(text);
+		for (const peer of this.#recoveryPeers) result = peer.#deobfuscate(result);
+		return result;
 	}
 
 	// Reverse-direction counterpart to `#isGeneratedPlaceholder`'s guard: the

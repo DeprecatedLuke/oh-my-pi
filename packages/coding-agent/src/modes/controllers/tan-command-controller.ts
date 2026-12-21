@@ -185,6 +185,10 @@ export class TanCommandController {
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
 		const ownerWire = session.agent.wireTools;
 		const modelRegistry = session.modelRegistry;
+		// The clone redacts the copied history with the owner's secrets. Taken at dispatch, because the
+		// owner may switch sessions before the job starts.
+		const inheritedSecrets = session.obfuscator?.inheritable();
+		const inheritedNamedSecrets = session.obfuscator?.getNamedSecrets();
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
 		// parent's runtime providers on the shared model registry before the SDK's
@@ -291,6 +295,8 @@ export class TanCommandController {
 						try {
 							const created = await sdk.createAgentSession({
 								cwd,
+								inheritedSecrets,
+								inheritedNamedSecrets,
 								costGate: session.costGate,
 								backgroundLifecycle: session.backgroundLifecycle,
 								timedPromotion: session.timedPromotion,

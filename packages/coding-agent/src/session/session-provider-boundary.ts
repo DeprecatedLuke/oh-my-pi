@@ -206,7 +206,7 @@ export class SessionProviderBoundary {
 		reader: Model,
 		options?: { withImageDescriptions: boolean },
 	): Message[] {
-		const obfuscator = this.#host.obfuscator();
+		const obfuscator = this.#host.obfuscator()?.forModel(reader);
 		let converted = convertToLlm(messages, reader, obfuscator);
 		const descriptions = this.#host.imageDescriptions;
 		if (options?.withImageDescriptions && descriptions) {

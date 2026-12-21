@@ -24,7 +24,7 @@ import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
 import { loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { createAgentSession } from "../sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
@@ -44,6 +44,7 @@ import {
 	compactionThresholdSettings,
 	createSubagentSettings,
 	followMCPTools,
+	inheritParentSecrets,
 	MEMORY_OFF_SETTINGS,
 	recordMCPToolGrants,
 	replayRevivedAgentStart,
@@ -130,6 +131,9 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	/** The parent's secrets, read on main: {@link root} is a mirror without them on a worker. */
+	readonly inheritedSecrets?: CreateAgentSessionOptions["inheritedSecrets"];
+	readonly inheritedNamedSecrets?: CreateAgentSessionOptions["inheritedNamedSecrets"];
 }
 
 /**
@@ -229,6 +233,8 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
+				inheritedSecrets: inheritParentSecrets(ref.parentId) ?? root.obfuscator?.inheritable(),
+				inheritedNamedSecrets: root.obfuscator?.getNamedSecrets(),
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -488,6 +494,8 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			}));
 		({ session } = await createAgentSession({
 			cwd,
+			inheritedSecrets: spec.inheritedSecrets,
+			inheritedNamedSecrets: spec.inheritedNamedSecrets,
 			costGate: spec.costGate,
 			authStorage: spec.authStorage,
 			// Revived agents join the root session tree, so their observability

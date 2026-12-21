@@ -11,6 +11,7 @@
 - In Tern, `Alt+S` also minimizes a `/btw` note when it is newer than the latest aside
 - Added Perl syntax highlighting and structural summaries.
 - Added redaction of secret values from dotenv files in the working directory and any dotenv file read during the session.
+- Added `secrets.modelFiles` to use different secrets files for different models.
 
 ### Changed
 
@@ -33,6 +34,9 @@
 - Fixed configured secrets reaching models through side requests such as commit messages, memory, judges, and speech.
 - Fixed configured secrets being saved to memory unredacted.
 - Fixed secret words in user prompts disappearing from advisor reviews instead of showing as placeholders.
+- Fixed subagents not redacting secrets of the session that started them, and the reverse for secrets a subagent finds.
+- Fixed `/tan` and forked ACP sessions sending secrets the original session had found or been given.
+- Fixed side requests and prompts being redacted with another model's `secrets.modelFiles` set.
 
 ## [19.8.8] - 2026-12-21
 

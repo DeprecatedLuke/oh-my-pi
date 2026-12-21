@@ -7,7 +7,8 @@ import type { SessionEntry } from "../session/session-entries";
 import { buildSecretObfuscator, getSecretPlaceholderKey } from "./index";
 import { SECRET_ID_RE } from "./id";
 import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
-import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
+import { type InheritedSecrets, RuntimeSecrets } from "./runtime-secrets";
+import { cfgSecretsEnabled, cfgSecretsModelFiles, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./settings";
 import { UserSecretStore } from "./store";
 
 /** A session's authorized values, independent of all other sessions using the same store. */
@@ -17,6 +18,8 @@ export class SessionSecrets {
 	#closed = false;
 	#ephemeralIndex = 0;
 	#pending = Promise.resolve();
+	readonly #runtime = new RuntimeSecrets();
+	readonly #parentLink = new AbortController();
 
 	constructor(
 		readonly settings: Settings,
@@ -24,8 +27,12 @@ export class SessionSecrets {
 		readonly cwd: () => string,
 		readonly keyDir?: string,
 		initial?: SecretObfuscator,
+		/** The parent session's secrets, for a child session. */
+		readonly inherited?: InheritedSecrets,
 	) {
 		this.#obfuscator = initial;
+		const source = inherited ?? initial?.inheritable();
+		if (source) this.#runtime.link(source.runtime, this.#parentLink.signal);
 	}
 
 	/** The registry for the active transcript; its values never go over the session mirror. */
@@ -173,6 +180,7 @@ export class SessionSecrets {
 	dispose(): void {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#parentLink.abort();
 		this.#obfuscator = undefined;
 		void this.#store?.then(
 			store => store.close(),
@@ -188,6 +196,9 @@ export class SessionSecrets {
 			keyDir: this.keyDir,
 			includeScanner: isSecretsScannerEnabled(cfgSecretsEnabled.get(this.settings)),
 			namedSecrets,
+			modelFiles: cfgSecretsModelFiles.get(this.settings),
+			inherited: this.inherited,
+			runtime: this.#runtime,
 		});
 	}
 

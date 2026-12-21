@@ -12,6 +12,8 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import type { InheritedSecrets } from "@oh-my-pi/pi-coding-agent/secrets/runtime-secrets";
+import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
@@ -134,6 +136,7 @@ interface ContextOptions {
 	extensionPaths?: unknown;
 	messages?: AgentMessage[];
 	generateTitle?: (context: string) => Promise<string | null>;
+	obfuscator?: unknown;
 }
 
 function createContext(overrides: ContextOptions = {}) {
@@ -169,6 +172,7 @@ function createContext(overrides: ContextOptions = {}) {
 		extensionPaths: overrides.extensionPaths,
 		getAgentId: vi.fn(() => overrides.agentId),
 		messages: overrides.messages ?? [],
+		obfuscator: overrides.obfuscator,
 		generateTitle,
 		sendCustomMessage: vi.fn(async () => {
 			sequence.push("sendCustomMessage");
@@ -505,6 +509,35 @@ describe("TanCommandController", () => {
 		expect(opts?.parentTaskPrefix).not.toBe("FocusedParent");
 		expect(opts?.providerPromptCacheKey).toBe("grandparent-cache-key");
 		expect(opts?.providerSessionId).toMatch(/^parent-session:tan:/);
+	});
+
+	it("gives the clone the secrets the owner held at dispatch, even after the owner switches sessions", async () => {
+		const found = "found-by-the-owner-41d9";
+		const pasted = "pasted-by-the-user-7c02";
+		const dir = TempDir.createSync("omp-tan-secrets-");
+		harnessTempDirs.push(dir);
+		const settings = Settings.isolated({ "secrets.enabled": "on" });
+		const openSecrets = (inherited?: InheritedSecrets) =>
+			new SessionSecrets(settings, dir.path(), () => dir.path(), dir.path(), undefined, inherited);
+		const owner = openSecrets();
+		await owner.load([]);
+		await owner.register("pasted", pasted, { ephemeral: true });
+		owner.obfuscator?.registerPlainSecrets([{ type: "plain", content: found }]);
+		const tan = await dispatch("follow the tangent", { context: { obfuscator: owner.obfuscator } });
+		Object.assign(tan.harness.ctx.session, { obfuscator: undefined });
+		await tan.run();
+
+		const clone = openSecrets(tan.created()?.inheritedSecrets);
+		try {
+			await clone.load([], tan.created()?.inheritedNamedSecrets);
+			const sent = clone.obfuscator?.obfuscate(`${found} ${pasted}`);
+			expect(sent).toBeDefined();
+			expect(sent).not.toContain(found);
+			expect(sent).not.toContain(pasted);
+		} finally {
+			clone.dispose();
+			owner.dispose();
+		}
 	});
 
 	it("parks the finished tan in the registry so it stays visible in the Agent Hub", async () => {

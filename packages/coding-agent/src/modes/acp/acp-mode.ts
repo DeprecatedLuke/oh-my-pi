@@ -3,6 +3,7 @@ import { inspect } from "node:util";
 import { getLogsDir, postmortem } from "@oh-my-pi/pi-utils";
 import { AgentSideConnection, ndJsonStream, type Stream } from "@oh-my-pi/pi-utils/acp";
 import type { ExtensionUIContext } from "../../extensibility/extensions/types";
+import type { CreateAgentSessionOptions } from "../../sdk";
 import type { AgentSession } from "../../session/agent-session";
 import { AcpAgent } from "./acp-agent";
 
@@ -20,7 +21,7 @@ export interface AcpSessionHandle {
  */
 export type AcpSessionFactory = (
 	cwd: string,
-	options?: { interactivePrompts?: boolean },
+	options?: Pick<CreateAgentSessionOptions, "interactivePrompts" | "inheritedSecrets">,
 ) => Promise<AgentSession | AcpSessionHandle>;
 
 /** Creates an ACP connection and exposes its agent when process-level teardown must own it. */

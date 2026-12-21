@@ -536,6 +536,7 @@ import {
 	cfgMcpStartupTimeoutMs,
 } from "./mcp/settings";
 import { maskAssistantMessage, obfuscateProviderError, obfuscateProviderStream } from "./secrets/provider-stream";
+import type { InheritedSecrets } from "./secrets/runtime-secrets";
 import { SessionSecrets } from "./secrets/session-secrets";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./secrets/settings";
 import { SecretWireNumbers, SecretWireRequest } from "./secrets/wire-aliases";
@@ -718,6 +719,11 @@ export interface CreateAgentSessionOptions {
 	additionalDirectories?: string[];
 	/** Global config directory. Default: ~/.omp/agent */
 	agentDir?: string;
+	/**
+	 * The parent session's secrets, for a child session (subagent, revive, scan): its own `cwd` can lack the
+	 * files holding them. The child redacts them with an instance of its own.
+	 */
+	inheritedSecrets?: InheritedSecrets;
 	/** Spawns to allow. Default: "*" */
 	spawns?: string;
 	/** User-authorized model agents inherited from the parent session for nested delegation. */
@@ -2577,8 +2583,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// key is resolved lazily per request via ModelRegistry.resolver.
 	const hasModelAuth = (candidate: Model): boolean => modelRegistry.hasConfiguredAuth(candidate);
 
-	const secretKeyDir = options.inheritedSecretKeyDir ?? options.agentDir;
-	const secrets = new SessionSecrets(settings, agentDir, () => sessionManager.getCwd(), secretKeyDir);
+	const secretKeyDir = options.inheritedSecretKeyDir ?? options.inheritedSecrets?.keyDir ?? options.agentDir;
+	const secrets = new SessionSecrets(
+		settings,
+		agentDir,
+		() => sessionManager.getCwd(),
+		secretKeyDir,
+		undefined,
+		options.inheritedSecrets,
+	);
 	startupCleanup.defer(() => secrets.dispose());
 	// The session's transformer for its active model (a `secrets.modelFiles` group member).
 	const liveObfuscator = (): SecretObfuscator | undefined => (hasSession ? session.obfuscator : secrets.obfuscator);
@@ -5449,7 +5462,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Read both dynamically so a `/model` switch or setting change takes
 		// effect on the next turn.
 		const convertToLlmWithBlockImages = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
-			const converted = convertToLlm(messages, reader, secrets.obfuscator);
+			const redactor = reader ? secrets.obfuscator?.forModel(reader) : secrets.obfuscator;
+			const converted = convertToLlm(messages, reader, redactor);
 			if (cfgImagesBlockImages.get(settings)) {
 				return replaceLlmImagesWithText(converted, "Image reading is disabled.");
 			}
@@ -5471,10 +5485,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		};
 
 		// Final convertToLlm: live provider replay drops API-level refusal errors,
-		// then applies secret obfuscation to the remaining outbound context.
+		// then applies the session's secret redaction for its active model to the
+		// remaining outbound context.
 		const convertToLlmFinal = (messages: AgentMessage[], reader: Model | undefined): Message[] => {
 			const converted = filterProviderReplayMessages(convertToLlmWithBlockImages(messages, reader));
-			const obfuscator = secrets.obfuscator;
+			const obfuscator = reader ? secrets.obfuscator?.forModel(reader) : secrets.obfuscator;
 			if (!obfuscator?.hasSecrets()) return converted;
 			return obfuscateMessages(obfuscator, converted);
 		};
@@ -5552,7 +5567,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			return async (context: Context, transformModel: Model, signal?: AbortSignal): Promise<Context> => {
 				// First, so the obfuscator also redacts secrets a description read off an image.
 				let transformed = await imageDescriptions.transform(context, transformModel, signal);
-				transformed = obfuscateProviderContext(secrets.obfuscator, transformed);
+				// Advisors and side requests can target another model than the session's: redact with that model's set.
+				transformed = obfuscateProviderContext(secrets.obfuscator?.forModel(transformModel), transformed);
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
 				transformed = await snapcompactInline.transform(transformed, transformModel);
