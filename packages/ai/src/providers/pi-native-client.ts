@@ -16,7 +16,7 @@
  * itself stays credential-free.
  */
 import * as os from "node:os";
-import { getAppName, getInstallId, readSseJson } from "@oh-my-pi/pi-utils";
+import { getAppName, getInstallId, readSseJson, type ServerSentEvent } from "@oh-my-pi/pi-utils";
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
 import * as AIError from "../error";
 import { summarizeHtmlErrorBody } from "../error/html-body";
@@ -26,6 +26,7 @@ import type {
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
 	Context,
 	Model,
+	RawSseEvent,
 	SimpleStreamOptions,
 } from "../types";
 import { createAbortSourceTracker } from "../utils/abort";
@@ -38,6 +39,7 @@ import {
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { appendRetryAfterHint } from "../utils/retry-after";
+import { notifyRawSseEvent } from "../utils/sse-debug";
 import { createInitialAssistantMessage } from "./assistant-stream";
 
 const PI_NATIVE_STREAM_IDLE_TIMEOUT_ERROR = "pi-native stream stalled while waiting for the next event";
@@ -46,6 +48,29 @@ const PI_NATIVE_STREAM_FIRST_EVENT_TIMEOUT_ERROR = "pi-native stream timed out w
 function isPiNativeProgressEvent(event: unknown): boolean {
 	if (typeof event !== "object" || event === null || !("type" in event)) return true;
 	return event.type !== "start";
+}
+
+const WIRE_TYPE_PREFIX = '{"type":"';
+
+/**
+ * Report each gateway frame to `onSseEvent`, `: keepalive` comments included, so request
+ * monitors see the stream move. The wire's `data:` frames carry no `event:` line; they are
+ * named after the serialized event's leading `type` without parsing the (often large) payload.
+ */
+function piNativeSseObserver(
+	onSseEvent: SimpleStreamOptions["onSseEvent"],
+	model: Model<Api>,
+	requestId: string | null,
+): ((event: ServerSentEvent) => void) | undefined {
+	if (!onSseEvent) return undefined;
+	const observer = (event: RawSseEvent): void => onSseEvent(event, model);
+	return event => {
+		if (event.event === null && event.data.startsWith(WIRE_TYPE_PREFIX)) {
+			const end = event.data.indexOf('"', WIRE_TYPE_PREFIX.length);
+			if (end > 0) event.event = event.data.slice(WIRE_TYPE_PREFIX.length, end);
+		}
+		notifyRawSseEvent(observer, event, requestId);
+	};
 }
 
 /**
@@ -224,12 +249,8 @@ export function streamPiNative<TApi extends Api>(
 			}
 			// Callers can truthfully inspect the gateway HTTP response, but its
 			// request body is opaque here; callbacks themselves never cross the wire.
-			await notifyProviderResponse(
-				options,
-				response,
-				model,
-				response.headers.get("x-request-id") ?? response.headers.get("request-id"),
-			);
+			const requestId = response.headers.get("x-request-id") ?? response.headers.get("request-id");
+			await notifyProviderResponse(options, response, model, requestId);
 			if (!response.body) {
 				stream.fail(
 					new AIError.AuthGatewayError("auth-gateway returned empty body", response.status, response.headers),
@@ -240,6 +261,7 @@ export function streamPiNative<TApi extends Api>(
 			const source = readSseJson<PiNativeWireEvent>(
 				response.body as ReadableStream<Uint8Array>,
 				abortTracker.requestSignal,
+				piNativeSseObserver(options?.onSseEvent, model as Model<Api>, requestId),
 			);
 			const watchedSource = iterateWithIdleTimeout(source, {
 				idleTimeoutMs,

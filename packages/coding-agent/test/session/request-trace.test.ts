@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
-import type { AssistantMessage, ProviderRetry, RawSseEvent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ProviderRetry, RawSseEvent } from "@oh-my-pi/pi-ai";
+import { streamPiNative } from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { RequestMonitor } from "../../src/session/request-trace";
 
@@ -131,6 +132,76 @@ describe("RequestMonitor.finish", () => {
 		const answered = reply();
 		slow.monitor.finish(answered);
 		expect(answered.longestSilenceMs).toBeUndefined();
+	});
+});
+
+describe("RequestTrace over the pi-native gateway transport", () => {
+	const encoder = new TextEncoder();
+	const wire = (event: AssistantMessageEvent) => `data: ${JSON.stringify(event)}\n\n`;
+
+	/**
+	 * Streams a pi-native reply whose frames arrive at the given offsets from `T`
+	 * (a `keepalive` entry is the gateway's `: keepalive` comment) and settles it on the monitor.
+	 */
+	async function streamAt(schedule: Array<{ atMs: number; keepalive?: true }>) {
+		const { monitor, trace, hooks, at } = begin();
+		let body!: ReadableStreamDefaultController<Uint8Array>;
+		const response = new Response(
+			new ReadableStream<Uint8Array>({
+				start(controller) {
+					body = controller;
+				},
+			}),
+			{ headers: { "content-type": "text/event-stream" } },
+		);
+		const stream = streamPiNative(
+			{ ...model, baseUrl: "http://gateway.test", transport: "pi-native" },
+			{ messages: [] },
+			{
+				...hooks,
+				apiKey: "gw-bearer",
+				fetch: async () => response,
+			},
+		);
+		const events = stream[Symbol.asyncIterator]();
+		const partial = reply();
+		for (const step of schedule) {
+			at(step.atMs);
+			if (step.keepalive) {
+				body.enqueue(encoder.encode(": keepalive\n\n"));
+				continue;
+			}
+			body.enqueue(encoder.encode(wire({ type: "thinking_delta", contentIndex: 0, delta: "…", partial })));
+			await events.next();
+		}
+		const last = schedule[schedule.length - 1].atMs;
+		at(last + 1_000);
+		body.enqueue(encoder.encode(`${wire({ type: "done", reason: "stop", message: partial })}data: [DONE]\n\n`));
+		body.close();
+		const message = await stream.result();
+		monitor.finish(message);
+		return { trace, message };
+	}
+
+	it("records no silence for a long reply whose frames keep arriving", async () => {
+		const { trace, message } = await streamAt(Array.from({ length: 12 }, (_, i) => ({ atMs: 1_000 + i * 15_000 })));
+
+		expect(trace.frames).toBeGreaterThanOrEqual(13);
+		expect(message.longestSilenceMs).toBeUndefined();
+	});
+
+	it("records a real gap between frames, counting gateway keepalives as pings", async () => {
+		const { trace, message } = await streamAt([
+			{ atMs: 1_000 },
+			{ atMs: 16_000 },
+			{ atMs: 31_000, keepalive: true },
+			{ atMs: 46_000, keepalive: true },
+			{ atMs: 96_000 },
+			{ atMs: 97_000 },
+		]);
+
+		expect(trace.pings).toBe(2);
+		expect(message.longestSilenceMs).toBe(80_000);
 	});
 });
 
