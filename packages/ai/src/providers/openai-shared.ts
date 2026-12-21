@@ -25,6 +25,7 @@ import {
 	removeBlankCoreWeaveProjectHeaders,
 } from "@oh-my-pi/pi-catalog/wire/coreweave";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { parseOpenCodeConsoleCredential, resolveOpenCodeConsoleBaseUrl } from "@oh-my-pi/pi-catalog/wire/opencode";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveOpenAISamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
@@ -383,6 +384,16 @@ export function resolveOpenAIRequestSetup(
 			}
 		} catch {
 			// Not JSON — use raw apiKey and catalog baseUrl.
+		}
+	}
+
+	if (model.provider === "opencode-go" || model.provider === "opencode-zen") {
+		// Console device-flow credentials are structured keys; send the token as
+		// a bearer to the Console gateway. Plain keys keep the bundled Zen/Go URLs.
+		const credential = parseOpenCodeConsoleCredential(rawApiKey);
+		if (credential) {
+			apiKey = credential.token;
+			baseUrl = resolveOpenCodeConsoleBaseUrl(model.api ?? "openai-completions", credential.apiEndpoint) ?? baseUrl;
 		}
 	}
 

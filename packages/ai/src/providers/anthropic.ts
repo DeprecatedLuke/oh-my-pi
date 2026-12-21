@@ -17,6 +17,7 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { parseGitHubCopilotApiKey, resolveCopilotTokenBilling } from "@oh-my-pi/pi-catalog/wire/github-copilot";
+import { parseOpenCodeConsoleCredential } from "@oh-my-pi/pi-catalog/wire/opencode";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	$env,
@@ -3344,7 +3345,14 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 				(isAnthropicSigningProxyUrl(baseUrl) || (compat.signingEndpoint && !compat.officialEndpoint)) &&
 				!isVertexRawPredictUrl(baseUrl ?? "") &&
 				!hostMatchesUrl(baseUrl, "githubCopilot")));
-	const oauthToken = isOAuth ?? isAnthropicOAuthToken(apiKey);
+	const consoleCredential =
+		model.provider === "opencode-go" || model.provider === "opencode-zen"
+			? parseOpenCodeConsoleCredential(apiKey)
+			: null;
+	// Console bearer tokens authenticate on the OpenCode gateway; never treat the
+	// structured key (or the token inside it) as Anthropic OAuth.
+	const requestApiKey = consoleCredential ? consoleCredential.token : apiKey;
+	const oauthToken = isOAuth ?? (!consoleCredential && isAnthropicOAuthToken(apiKey));
 	// The beta streams every tool eagerly, so it is skipped when a tool needs buffered input.
 	const needsFineGrainedToolStreamingBeta =
 		hasTools &&
@@ -3413,7 +3421,7 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 		? stripHeaderBetas(mergedRequestHeaders, promptCacheBetas)
 		: mergedRequestHeaders;
 	let defaultHeaders = buildAnthropicHeaders({
-		apiKey,
+		apiKey: requestApiKey,
 		baseUrl,
 		isOAuth: oauthToken,
 		extraBetas: betaFeatures,
@@ -3456,6 +3464,12 @@ export function buildAnthropicClientOptions(args: AnthropicClientOptionsArgs): A
 
 	if (model.provider === "cloudflare-ai-gateway") {
 		return result({ isOAuthToken: false, apiKey: null, authToken: null }, defaultHeaders);
+	}
+	// OpenCode Console device-flow credentials are bearer tokens on the Console
+	// gateway: keep the built `Authorization`, emit no `X-Api-Key`, and never
+	// let the structured key reach a header.
+	if (consoleCredential) {
+		return result({ isOAuthToken: false, apiKey: null, authToken: consoleCredential.token }, defaultHeaders);
 	}
 	// OpenCode Go/Zen and Umans authenticate API keys through `X-Api-Key` only (#6510).
 	if (model.provider === "opencode-go" || model.provider === "opencode-zen" || model.provider === "umans") {

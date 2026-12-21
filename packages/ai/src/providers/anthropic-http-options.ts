@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as tls from "node:tls";
 import { isOfficialAnthropicApiUrl } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { parseOpenCodeConsoleCredential, resolveOpenCodeConsoleBaseUrl } from "@oh-my-pi/pi-catalog/wire/opencode";
 import { $env, isEnoent } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import type { Api, Model } from "../types";
@@ -47,6 +48,14 @@ function foundryTlsOptionsCacheKey(): string {
 export function resolveAnthropicBaseUrl(model: Model<"anthropic-messages">, apiKey?: string): string | undefined {
 	if (model.provider === "github-copilot") {
 		return normalizeAnthropicBaseUrl(resolveGitHubCopilotBaseUrl(model.baseUrl, apiKey) ?? model.baseUrl);
+	}
+	if (model.provider === "opencode-go" || model.provider === "opencode-zen") {
+		// Console device-flow credentials route to the Console inference gateway.
+		const credential = parseOpenCodeConsoleCredential(apiKey);
+		const consoleBaseUrl = credential
+			? resolveOpenCodeConsoleBaseUrl("anthropic-messages", credential.apiEndpoint)
+			: undefined;
+		if (consoleBaseUrl) return consoleBaseUrl;
 	}
 	if (model.compat.firstPartyProvider) return resolveDirectAnthropicBaseUrl(model);
 	return normalizeAnthropicBaseUrl(model.baseUrl);

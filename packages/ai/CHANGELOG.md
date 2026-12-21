@@ -6,11 +6,13 @@
 
 - Added `thinkingTitles` to show short live titles of what Claude is working on instead of thinking summaries.
 - Image generation and editing now work through Stencil with `xai/grok-imagine-image-2.0` and `xai/grok-imagine-image`, with up to five reference images.
+- Added OpenCode Go usage for Console sign-ins, shown per account.
 
 ### Changed
 
 - Strict tools on Claude Opus 5.6 and Sonnet 5.6 are no longer held to the optional and union parameter limits of earlier models.
 - Private-use glyphs (such as nerd font icons) are now encoded for every model, not only Anthropic ones.
+- `/login opencode-go` and `/login opencode-zen` now sign in to OpenCode Console with a device code; existing API keys keep working.
 
 ### Fixed
 

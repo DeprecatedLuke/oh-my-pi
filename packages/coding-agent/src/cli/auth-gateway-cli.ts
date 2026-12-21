@@ -671,6 +671,7 @@ function composeProbeApiKey(provider: string, credential: CompletionProbeInput["
 	// Structured providers expect a JSON credential blob (`{ token, projectId, … }`) rather than the raw token.
 	if (authPolicyFor(provider)?.apiKeyFormat !== "structured") return credential.accessToken;
 	return JSON.stringify({
+		apiEndpoint: credential.apiEndpoint,
 		token: credential.accessToken,
 		enterpriseUrl: credential.enterpriseUrl,
 		projectId: credential.projectId,

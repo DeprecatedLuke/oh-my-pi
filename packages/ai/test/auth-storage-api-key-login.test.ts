@@ -205,15 +205,16 @@ describe("AuthStorage api-key login upsert", () => {
 		expect(await fixture.auth.keys.get("google", "session-gemini")).toBe("AIza-gemini-key");
 	});
 
-	it("uses a fresh OpenCode Go login over an existing env fallback", async () => {
-		getEnvApiKeySpy.mockImplementation(provider => (provider === "opencode-go" ? "old-opencode-key" : undefined));
+	it("uses a fresh DeepSeek login over an existing env fallback", async () => {
+		getEnvApiKeySpy.mockImplementation(provider => (provider === "deepseek" ? "old-deepseek-key" : undefined));
 
-		await fixture.auth.oauth.login("opencode-go", {
+		await fixture.auth.oauth.login("deepseek", {
 			onAuth: () => {},
-			onPrompt: async () => "new-opencode-key",
+			onPrompt: async () => "new-deepseek-key",
+			fetch: async () => Response.json({ object: "list", data: [] }),
 		});
 
-		expect(await fixture.auth.keys.get("opencode-go", "session-opencode-go-login")).toBe("new-opencode-key");
-		expect(await fixture.auth.keys.peek("opencode-go")).toBe("new-opencode-key");
+		expect(await fixture.auth.keys.get("deepseek", "session-deepseek-login")).toBe("new-deepseek-key");
+		expect(await fixture.auth.keys.peek("deepseek")).toBe("new-deepseek-key");
 	});
 });
