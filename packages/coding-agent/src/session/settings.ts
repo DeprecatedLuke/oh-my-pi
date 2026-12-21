@@ -1422,6 +1422,19 @@ export const cfgProvidersOpenaiCodexDaybreak = register({
 // callers without a session stream function (titles, commit messages, memories).
 effect(cfgProvidersOpenaiCodexDaybreak, enabled => configureCodexAccessPrograms(enabled));
 
+export const cfgProvidersAntigravityCliSandbox = register({
+	id: "providers.antigravity-cli.sandbox",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Antigravity CLI Sandbox",
+		description:
+			"Run agy inside bubblewrap so its own tools cannot touch the workspace. Without a working bwrap, agy runs unsandboxed.",
+	},
+});
+
 export const cfgProvidersCacheRetention = register({
 	id: "providers.cacheRetention",
 	type: "enum",

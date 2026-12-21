@@ -10,6 +10,8 @@
 - Added Mistral Vibe and API monthly budgets to usage reports.
 - Added `exclusive` to auth-gateway client entries, reserving a client's bound accounts from every other requester.
 - Antigravity CLI quota in `/usage`, read through the official agy binary.
+- Antigravity CLI sees tools under its own names and argument shapes, and on Linux runs in a bwrap sandbox when bwrap is available.
+- Antigravity CLI histories too long for one prompt are replayed in several prompts without dropping content.
 
 ### Changed
 
@@ -30,6 +32,8 @@
 - Fixed request monitors not seeing pi-native gateway stream events.
 - Fixed tools passed directly to a pi-native gateway model arriving without their parameters.
 - Fixed keyless Codex requests overwriting the caller's own authentication headers.
+- Interrupting an Antigravity CLI turn keeps its conversation, and tool calls it cannot run are refused without failing the turn.
+- Restoring an Antigravity CLI conversation no longer reuses history that holds a replaced image.
 
 ## [19.8.8] - 2026-12-21
 

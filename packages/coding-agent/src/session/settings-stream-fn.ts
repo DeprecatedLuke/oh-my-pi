@@ -42,6 +42,7 @@ import {
 	cfgProvidersGeminiStreamToolArguments,
 	cfgProvidersKimiApiFormat,
 	cfgProvidersMaxInFlightRequests,
+	cfgProvidersAntigravityCliSandbox,
 	cfgProvidersMuseCodeStoreResponses,
 	cfgProvidersOpenaiCodexDaybreak,
 	cfgProvidersOpenaiLiveSteering,
@@ -254,6 +255,9 @@ export function createSettingsAwareStreamFn(
 			// caller-supplied one.
 			...(slowModeContext?.disableServerSideFallback || cfgOffline.get(settings) ? { fallbacks: undefined } : {}),
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),
+			...(model.api === "antigravity-acp"
+				? { agySandbox: streamOptions?.agySandbox ?? cfgProvidersAntigravityCliSandbox.get(settings) }
+				: {}),
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
 		};
 		return base(model, context, merged);

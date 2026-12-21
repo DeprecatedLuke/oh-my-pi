@@ -800,6 +800,11 @@ export interface StreamOptions {
 	 */
 	storeResponses?: boolean;
 	/**
+	 * Antigravity CLI: run agy inside bwrap (Linux). Unset means on; when bwrap cannot run,
+	 * agy runs unsandboxed with a logged warning. Ignored by other providers.
+	 */
+	agySandbox?: boolean;
+	/**
 	 * Gemini: stream function-call arguments as they are generated, on models whose
 	 * catalog row accepts it (`compat.streamFunctionCallArguments`: Vertex and the
 	 * Interactions API, Gemini 3+). Off unless `true`: with it on, Gemini fails
@@ -1642,6 +1647,12 @@ export interface AntigravityCliCheckpoint {
 	executions: number;
 }
 
+/** A tool call in the form agy made it: its MCP tool name and agy-shaped arguments. */
+export interface AntigravityCliToolCall {
+	name: string;
+	arguments: Record<string, unknown>;
+}
+
 /**
  * Where an Antigravity CLI (`agy`) step ran. Written and read by the
  * `antigravity-acp` transport: when the transcript diverges from agy's own
@@ -1656,6 +1667,8 @@ export interface AntigravityCliPayload {
 	digest: string;
 	/** Present on the step that ended agy's turn. */
 	checkpoint?: AntigravityCliCheckpoint;
+	/** The step's tool call as agy made it, when omp runs it under another tool or argument shape. */
+	call?: AntigravityCliToolCall;
 }
 
 export type ProviderPayload =

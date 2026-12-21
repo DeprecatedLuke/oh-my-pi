@@ -1,12 +1,14 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
-import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import { matchesShakenText, shakeBlockRanges } from "@oh-my-pi/pi-utils/shake-text";
+import { parseSpillUrl, spillUrl } from "@oh-my-pi/pi-utils/spill-url";
 import * as AIError from "../../error";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
 	AntigravityCliPayload,
+	AntigravityCliToolCall,
 	DeveloperMessage,
 	ImageContent,
 	Message,
@@ -15,21 +17,23 @@ import type {
 	UserMessage,
 } from "../../types";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
-import type { McpContent, McpToolOutput } from "./mcp-bridge";
+import inputChunkTemplate from "./input-chunk.md" with { type: "text" };
+import inputFinalTemplate from "./input-final.md" with { type: "text" };
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
+import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
 import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
+import transcriptChunkTemplate from "./transcript-chunk.md" with { type: "text" };
+import transcriptFinalTemplate from "./transcript-final.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
-
-// agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
-const REPLAY_TEXT_LIMIT = 150_000;
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {
 	digest: string;
+	exactDigest: string;
 	role: Message["role"];
 	parts?: LedgerPart[];
 	/** Agy's native turn identity also survives local elision of the message's content. */
@@ -64,7 +68,10 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		messages.length > ledger.entries.length &&
 		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
 	) {
-		const tail = messages.slice(ledger.entries.length);
+		// A user-interrupted step stays in agy's own trajectory; omp keeps only its partial text.
+		const tail = messages
+			.slice(ledger.entries.length)
+			.filter(message => !(message.role === "assistant" && message.stopReason === "aborted"));
 		const first = tail[0];
 		const toolResult =
 			ledger.pendingToolCallId !== undefined &&
@@ -81,6 +88,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	// Hash only through the last checkpoint. Finalize copies so later prefixes retain the earlier bytes.
 	let hash: Bun.CryptoHasher | undefined;
 	let hashed = 0;
+	const images = new Set<string>();
 	let latest: AntigravityCliPayload | undefined;
 	let replayStart = 0;
 	for (let index = 0; index < messages.length; index++) {
@@ -89,8 +97,8 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
 		hash ??= new Bun.CryptoHasher("sha256");
-		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!);
-		if (hash.copy().digest("hex") !== payload.digest) continue;
+		while (hashed <= index) updateTranscriptHash(hash, messages[hashed++]!, images);
+		if (!matchesTranscriptDigest(payload.digest, hash.copy().digest("hex"), images)) continue;
 		latest = payload;
 		replayStart = hashed;
 	}
@@ -104,9 +112,22 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	};
 }
 
-function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Message): void {
+/** Feed `message`'s shape to `hash` and collect the images it shows the model. */
+function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Message, images?: Set<string>): void {
 	hash.update(stableStringifyJson(messageContent(message)));
 	hash.update("\n");
+	// Tool results keep agy's own copy, so their images may be re-rendered freely.
+	if (!images || message.role === "toolResult" || typeof message.content === "string") return;
+	for (const part of message.content) {
+		if (part.type === "image") images.add(imageFingerprint(part).slice(0, IMAGE_ID_LENGTH));
+	}
+}
+
+/** Whether a transcript still shows what `recorded` covered: the same shape, and no image it did not hold. */
+function matchesTranscriptDigest(recorded: string, shape: string, images: ReadonlySet<string>): boolean {
+	const [recordedShape, ids] = recorded.split(":");
+	const held = new Set(ids?.split(","));
+	return recordedShape === shape && [...images].every(id => held.has(id));
 }
 
 /** The agy conversation the newest Antigravity CLI step ran in. */
@@ -120,31 +141,48 @@ export function latestConversationId(messages: readonly Message[]): string | und
 	return undefined;
 }
 
-/** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
+/**
+ * Fingerprint the transcript's shape: user and developer content, tool call ids and names,
+ * and which call each tool result answers. agy keeps its own copy of tool results, tool
+ * arguments and its own steps, while omp rewrites those in place per request (secret
+ * redaction, imaging, pruning), so their bytes would break continuation of a live turn.
+ * Assistant messages from other providers keep their full content.
+ * The images shown follow as `:<id>,…`, so a restore tolerates an omitted image but not a replaced one.
+ */
 export function transcriptDigest(messages: readonly Message[]): string {
 	const hash = new Bun.SHA256();
-	for (const message of messages) updateTranscriptHash(hash, message);
+	const images = new Set<string>();
+	for (const message of messages) updateTranscriptHash(hash, message, images);
+	const shape = hash.digest("hex");
+	return images.size > 0 ? `${shape}:${[...images].join(",")}` : shape;
+}
+
+/** Fingerprint one message's shape, ignoring its images. */
+export function messageDigest(message: Message): string {
+	const hash = new Bun.SHA256();
+	updateTranscriptHash(hash, message);
 	return hash.digest("hex");
 }
 
 /** Record `messages` as the transcript the live conversation now holds. */
 export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
-	return messages.map(message => ({
-		digest: transcriptDigest([message]),
-		role: message.role,
-		parts:
-			message.role !== "toolResult" || message.content.some(part => part.type === "image")
-				? ledgerParts(message)
-				: undefined,
-		turnDigest:
-			message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
-				? message.providerPayload.digest
-				: undefined,
-		toolResult:
-			message.role === "toolResult"
-				? { id: message.toolCallId, name: message.toolName, isError: message.isError }
-				: undefined,
-	}));
+	return messages.map(message => {
+		const parts = ledgerParts(message);
+		return {
+			digest: messageDigest(message),
+			exactDigest: exactMessageDigest(message, parts),
+			role: message.role,
+			parts,
+			turnDigest:
+				message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
+					? message.providerPayload.digest
+					: undefined,
+			toolResult:
+				message.role === "toolResult"
+					? { id: message.toolCallId, name: message.toolName, isError: message.isError }
+					: undefined,
+		};
+	});
 }
 
 /** Local elisions keep the live conversation intact only when agy still holds the retained content. */
@@ -157,9 +195,14 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
 		if (message.compactedAt !== undefined) return true;
 	}
-	if (entry.digest === transcriptDigest([message])) return true;
-	if (!entry.parts) return false;
+	// agy keeps its own copy of the steps it produced; omp rewrites its copy per request
+	// (secret redaction, thinking elision), so only the tool calls must still line up.
+	if (message.role === "assistant" && message.api === "antigravity-acp") {
+		return entry.digest === messageDigest(message);
+	}
 	const parts = ledgerParts(message);
+	if (entry.exactDigest === exactMessageDigest(message, parts)) return true;
+	if (!entry.parts) return false;
 	const allowTextElision = message.role !== "toolResult";
 	if (matchesParts(parts, entry.parts, { allowTextElision }) === 0) return true;
 	if (!entry.parts.some(part => part.type === "image")) return false;
@@ -173,78 +216,274 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 }
 
 /**
- * Replay earlier turns as labelled history, then send trailing input directly. A replay without
- * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
- * Reject oversized replay instead of letting agy silently truncate its tail.
+ * agy truncates one prompt's text near this many UTF-8 bytes, keeping the start: agy 1.5.25 has
+ * truncated replay at 152,227 characters.
  */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+export const AGY_PROMPT_BYTES = 152_000;
+// agy wraps the prompt in `<USER_REQUEST>` and appends request metadata inside the same limit.
+const PROMPT_RESERVE_BYTES = 4_096;
+/** Maximum safe payload bytes for one ACP `session/prompt` call. */
+export const SINGLE_PROMPT_BUDGET = AGY_PROMPT_BYTES - PROMPT_RESERVE_BYTES;
+// Headroom for chunk headers/footers rendered from the static prompt templates.
+const CHUNK_FRAMING_RESERVE = 512;
+const MIN_SPLIT_SLICE_BYTES = 4_096;
+// Images travel as separate media parts outside `<USER_REQUEST>` text; charge a small marker cost.
+const IMAGE_BLOCK_BYTES = 256;
+// Reserve 30% of the model context window for agy's system prompt, tools, output, and headroom.
+const REPLAY_CONTEXT_FRACTION = 0.7;
+const CONSERVATIVE_BYTES_PER_TOKEN = 3;
+
+export interface ReplayBudgetOptions {
+	/** Hard upper bound across all chunks; exceeding it throws a context-overflow error instead of truncating. */
+	maxBytes?: number;
+	/** Per-prompt UTF-8 byte ceiling (defaults to {@link SINGLE_PROMPT_BUDGET}). */
+	chunkBytes?: number;
+}
+
+/**
+ * Maximum total UTF-8 bytes to replay verbatim into a model with `contextWindow` tokens.
+ * Above this ceiling, replay fails with a context-overflow error so omp compacts instead
+ * of silently dropping history.
+ */
+export function maxReplayBytes(contextWindow: number | null | undefined): number | undefined {
+	if (!contextWindow || contextWindow <= 0) return undefined;
+	return Math.max(
+		SINGLE_PROMPT_BUDGET,
+		Math.floor(contextWindow * REPLAY_CONTEXT_FRACTION * CONSERVATIVE_BYTES_PER_TOKEN),
+	);
+}
+
+/**
+ * Split standalone prompt blocks (e.g. an oversized live user message or late tool result)
+ * into sequential ACP prompts that each stay under {@link AGY_PROMPT_BYTES}, losing zero bytes.
+ */
+export function chunkInputBlocks(blocks: readonly ContentBlock[], options?: ReplayBudgetOptions): ContentBlock[][] {
+	if (blocks.length === 0) return [];
+	const limit = options?.chunkBytes ?? SINGLE_PROMPT_BUDGET;
+	const totalBytes = blockBytes(blocks);
+	if (options?.maxBytes !== undefined && totalBytes > options.maxBytes) {
+		throw contextOverflowError("input", totalBytes, options.maxBytes);
+	}
+	if (totalBytes <= limit) return [[...blocks]];
+	const bodyLimit = Math.max(256, limit - CHUNK_FRAMING_RESERVE);
+	const parts = packBlocks(blocks, bodyLimit);
+	if (parts.length <= 1) return parts;
+	const total = parts.length;
+	return parts.map((partBlocks, index) => {
+		const header =
+			index < total - 1
+				? prompt.render(inputChunkTemplate, { part: index + 1, total })
+				: prompt.render(inputFinalTemplate, { part: total, total });
+		return [{ type: "text", text: header }, ...partBlocks];
+	});
+}
+
+/**
+ * Replay earlier turns as labelled text and image blocks, then send trailing input directly.
+ * A replay without trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy
+ * to resume that turn. Everything is preserved verbatim without silent clipping or middle-dropping:
+ * - When the full transcript fits in one ACP prompt ({@link SINGLE_PROMPT_BUDGET}), returns
+ *   a single prompt with zero overhead.
+ * - When it exceeds one prompt but fits in the model's context budget (`options.maxBytes`),
+ *   splits losslessly across sequential prompts (`<= chunkBytes` each) so agy never silently
+ *   cuts the tail at {@link AGY_PROMPT_BYTES}.
+ * - When it exceeds `options.maxBytes`, throws a `prompt is too long` context-overflow error
+ *   so omp triggers compaction rather than silently discarding messages.
+ * Tool calls appear in the agy-facing form recorded on their step.
+ */
+export function replayPrompts(replay: readonly Message[], options?: ReplayBudgetOptions): ContentBlock[][] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const blocks: ContentBlock[] = [];
-	if (split > 0) {
-		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) {
-			const tag = message.role === "toolResult" ? "tool_result" : message.role;
-			const attrs =
-				message.role === "toolResult"
-					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
-					: "";
-			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
-			else
-				for (const part of message.content) {
-					switch (part.type) {
-						case "text":
-							blocks.push({ type: "text", text: part.text });
-							break;
-						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
-							break;
-						case "thinking":
-							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
-							break;
-						case "toolCall":
-							blocks.push({
-								type: "text",
-								text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
-							});
-							break;
-					}
+	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
+	if (split === 0) return chunkInputBlocks(input, options);
+	const resumed = input.length === 0;
+	if (resumed) input.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
+	const calls = new Map<string, AntigravityCliToolCall>();
+	for (const message of replay) {
+		if (message.role !== "assistant" || message.providerPayload?.type !== "antigravityCli") continue;
+		const call = message.providerPayload.call;
+		const id = message.content.find(part => part.type === "toolCall")?.id;
+		if (call && id) calls.set(id, call);
+	}
+	const history = replay.slice(0, split).flatMap(message => historyBlocks(message, calls));
+	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate) };
+	const close: ContentBlock = { type: "text", text: "## End of earlier conversation" };
+	const limit = options?.chunkBytes ?? SINGLE_PROMPT_BUDGET;
+	const totalBytes = blockBytes([open, ...history, close, ...input]);
+	if (options?.maxBytes !== undefined && totalBytes > options.maxBytes) {
+		throw contextOverflowError("replayed transcript", totalBytes, options.maxBytes);
+	}
+	if (totalBytes <= limit) return [[open, ...history, close, ...input]];
+
+	const bodyLimit = Math.max(256, limit - CHUNK_FRAMING_RESERVE);
+	const historyParts = packBlocks(history, bodyLimit);
+	const totalHistory = historyParts.length;
+	const lastHistory = historyParts[totalHistory - 1]!;
+	const finalHeader: ContentBlock =
+		totalHistory > 1
+			? {
+					type: "text",
+					text: prompt.render(transcriptFinalTemplate, { part: totalHistory, total: totalHistory }),
 				}
-			blocks.push({ type: "text", text: `</${tag}>` });
+			: open;
+	if (resumed || (totalHistory > 1 && blockBytes([finalHeader, ...lastHistory, close, ...input]) <= limit)) {
+		const prompts: ContentBlock[][] = [];
+		for (let index = 0; index < totalHistory - 1; index++) {
+			prompts.push([
+				{
+					type: "text",
+					text: prompt.render(transcriptChunkTemplate, { part: index + 1, total: totalHistory, multi: true }),
+				},
+				...historyParts[index]!,
+			]);
 		}
-		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
+		prompts.push([finalHeader, ...lastHistory, close, ...input]);
+		return prompts;
 	}
-	for (const message of replay.slice(split)) {
-		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
+
+	const prompts: ContentBlock[][] = [];
+	for (let index = 0; index < totalHistory; index++) {
+		const header: ContentBlock = {
+			type: "text",
+			text: prompt.render(transcriptChunkTemplate, {
+				part: index + 1,
+				total: totalHistory,
+				multi: totalHistory > 1,
+			}),
+		};
+		const tail = index === totalHistory - 1 ? [close] : [];
+		prompts.push([header, ...historyParts[index]!, ...tail]);
 	}
-	let bytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
-	}
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw AIError.attach(
-			new Error(
-				`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-			),
-			AIError.create(AIError.Flag.ContextOverflow),
-		);
-	}
+	return [...prompts, ...chunkInputBlocks(input, { chunkBytes: limit })];
+}
+
+function contextOverflowError(kind: string, totalBytes: number, maxBytes: number): Error {
+	return AIError.attach(
+		new Error(
+			`prompt is too long: ${kind} (${totalBytes} bytes) exceeds Antigravity CLI context budget (${maxBytes} bytes)`,
+		),
+		AIError.create(AIError.Flag.ContextOverflow),
+	);
+}
+
+/** One message as labelled blocks; `calls` maps a tool call id to the form agy received it in. */
+function historyBlocks(message: Message, calls: ReadonlyMap<string, AntigravityCliToolCall>): ContentBlock[] {
+	const tag = message.role === "toolResult" ? "tool_result" : message.role;
+	const attrs =
+		message.role === "toolResult"
+			? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(calls.get(message.toolCallId)?.name ?? message.toolName)} error=${message.isError}`
+			: "";
+	const blocks: ContentBlock[] = [{ type: "text", text: `<${tag}${attrs}>` }];
+	if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
+	else
+		for (const part of message.content) {
+			switch (part.type) {
+				case "text":
+					blocks.push({ type: "text", text: part.text });
+					break;
+				case "image":
+					blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+					break;
+				case "thinking":
+					blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
+					break;
+				case "toolCall": {
+					const call = calls.get(part.id) ?? part;
+					blocks.push({
+						type: "text",
+						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(call.name)}>${stableStringifyJson(call.arguments)}</tool_call>`,
+					});
+					break;
+				}
+			}
+		}
+	blocks.push({ type: "text", text: `</${tag}>` });
 	return blocks;
 }
 
-/** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */
-export function lateToolResultPrompt(result: ToolResultMessage): ContentBlock[] {
+/** Pack blocks sequentially into chunks `<= maxBytes`, splitting oversized text blocks on UTF-8 boundaries. */
+function packBlocks(blocks: readonly ContentBlock[], maxBytes: number): ContentBlock[][] {
+	const chunks: ContentBlock[][] = [];
+	let current: ContentBlock[] = [];
+	let currentBytes = 0;
+	const minSlice = Math.min(MIN_SPLIT_SLICE_BYTES, Math.max(4, Math.floor(maxBytes / 4)));
+	const flush = () => {
+		if (current.length === 0) return;
+		chunks.push(current);
+		current = [];
+		currentBytes = 0;
+	};
+	for (const block of blocks) {
+		if (block.type !== "text") {
+			if (current.length > 0 && currentBytes + IMAGE_BLOCK_BYTES > maxBytes) flush();
+			current.push(block);
+			currentBytes += IMAGE_BLOCK_BYTES;
+			continue;
+		}
+		const buf = Buffer.from(block.text, "utf8");
+		if (currentBytes + buf.length <= maxBytes) {
+			current.push(block);
+			currentBytes += buf.length;
+			continue;
+		}
+		if (buf.length <= maxBytes) {
+			flush();
+			current.push(block);
+			currentBytes = buf.length;
+			continue;
+		}
+		let offset = 0;
+		while (offset < buf.length) {
+			let room = maxBytes - currentBytes;
+			if (current.length > 0 && room < minSlice && buf.length - offset > room) {
+				flush();
+				room = maxBytes;
+			}
+			if (buf.length - offset <= room) {
+				current.push({ type: "text", text: buf.subarray(offset).toString("utf8") });
+				currentBytes += buf.length - offset;
+				break;
+			}
+			const end = splitUtf8Head(buf, offset, room);
+			current.push({ type: "text", text: buf.subarray(offset, end).toString("utf8") });
+			flush();
+			offset = end;
+		}
+	}
+	flush();
+	return chunks;
+}
+
+/** Find a valid UTF-8 split point in `(offset, offset + maxBytes]`, preferring a trailing newline. */
+function splitUtf8Head(buf: Buffer, offset: number, maxBytes: number): number {
+	let end = Math.min(offset + maxBytes, buf.length);
+	if (end >= buf.length) return buf.length;
+	while (end > offset && (buf[end]! & 0xc0) === 0x80) end--;
+	if (end <= offset) {
+		end = offset + 1;
+		while (end < buf.length && (buf[end]! & 0xc0) === 0x80) end++;
+		return end;
+	}
+	const minNewline = offset + Math.floor((end - offset) * 0.75);
+	for (let index = end - 1; index >= minNewline; index--) {
+		if (buf[index] === 0x0a) return index + 1;
+	}
+	return end;
+}
+
+export function blockBytes(blocks: readonly ContentBlock[]): number {
+	let total = 0;
+	for (const block of blocks) total += block.type === "text" ? Buffer.byteLength(block.text) : IMAGE_BLOCK_BYTES;
+	return total;
+}
+
+/**
+ * Supply the actual delayed result only after agy's old prompt has confirmed cancellation.
+ * `name` is the tool name agy called.
+ */
+export function lateToolResultPrompt(result: ToolResultMessage, name: string): ContentBlock[] {
 	return [
-		{
-			type: "text",
-			text: prompt.render(lateToolResultTemplate, {
-				toolName: result.toolName,
-				toolCallId: result.toolCallId,
-				isError: result.isError,
-			}),
-		},
+		{ type: "text", text: prompt.render(lateToolResultTemplate, { toolName: name, isError: result.isError }) },
 		...contentBlocks(result.content),
 		{ type: "text", text: "</tool_result>" },
 	];
@@ -264,10 +503,10 @@ export interface ToolResultDelivery {
 
 /**
  * Split a tool result between its MCP reply and ACP prompt blocks. agy offloads MCP images and
- * oversized MCP text to files the tool-less bridge agent cannot open, so that content travels
- * as a `<tool_result>` prompt block and the MCP reply points at it.
+ * oversized MCP text to files it cannot open, so that content travels as a `<tool_result>`
+ * prompt block and the MCP reply points at it. `name` is the tool name agy called.
  */
-export function toolResultDelivery(result: ToolResultMessage): ToolResultDelivery {
+export function toolResultDelivery(result: ToolResultMessage, name: string): ToolResultDelivery {
 	const texts: McpContent[] = [];
 	const images: ImageContent[] = [];
 	let textBytes = 0;
@@ -281,11 +520,8 @@ export function toolResultDelivery(result: ToolResultMessage): ToolResultDeliver
 	}
 	const whole = textBytes > MCP_INLINE_TEXT_BYTES;
 	if (!whole && images.length === 0) return { mcp: { content: texts, isError: result.isError }, prompt: [] };
-	const attrs = { toolCallId: result.toolCallId, toolName: result.toolName, isError: result.isError };
-	const reference: McpContent = {
-		type: "text",
-		text: prompt.render(toolResultReferenceTemplate, { ...attrs, whole }),
-	};
+	const attrs = { toolName: name, isError: result.isError, whole };
+	const reference: McpContent = { type: "text", text: prompt.render(toolResultReferenceTemplate, attrs) };
 	return {
 		mcp: { content: whole ? [reference] : [...texts, reference], isError: result.isError },
 		prompt: [
@@ -315,34 +551,124 @@ function contentBlocks(content: string | readonly UserContentBlock[]): ContentBl
 	);
 }
 
+const SHAKE_BLOCK_SENTINEL = "\0<shake-block>\0";
+const SHAKE_PLACEHOLDER_LINE = /^\[shaken ~\d+ tokens(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\]$/;
+const SHAKE_COMPACT_FOOTER_LINE =
+	/^\[… \d+ lines? compacted \(~\d+ tokens\)(?: — recover: ([^\s]+) \(region [1-9]\d*\))?\]$/;
+
+function isValidRecoveryRef(ref: string | undefined): boolean {
+	if (ref === undefined) return true;
+	const id = parseSpillUrl(ref);
+	return id !== undefined && ref === spillUrl(id);
+}
+
+/**
+ * Normalize shake-eligible fenced/XML blocks and their in-place shake placeholders or
+ * compaction footers to a single sentinel, while preserving all surrounding text verbatim.
+ */
+function canonicalizeShakeText(text: string): string {
+	const ranges = shakeBlockRanges(text);
+	let normalized = text;
+	if (ranges.length > 0) {
+		const chunks: string[] = [];
+		let cursor = 0;
+		for (const range of ranges) {
+			chunks.push(text.slice(cursor, range.start), SHAKE_BLOCK_SENTINEL);
+			cursor = range.end;
+		}
+		chunks.push(text.slice(cursor));
+		normalized = chunks.join("");
+	}
+	if (!normalized.includes("[shaken ~") && !normalized.includes("compacted (~")) return normalized;
+	const lines = normalized.split("\n");
+	const out: string[] = [];
+	for (const line of lines) {
+		const hasCr = line.endsWith("\r");
+		const trimmedCr = hasCr ? line.slice(0, -1) : line;
+		const placeholder = SHAKE_PLACEHOLDER_LINE.exec(trimmedCr);
+		if (placeholder && isValidRecoveryRef(placeholder[1])) {
+			out.push(hasCr ? `${SHAKE_BLOCK_SENTINEL}\r` : SHAKE_BLOCK_SENTINEL);
+			continue;
+		}
+		const footer = SHAKE_COMPACT_FOOTER_LINE.exec(trimmedCr);
+		if (footer && isValidRecoveryRef(footer[1]) && out.at(-1)?.replace(/\r$/, "") === SHAKE_BLOCK_SENTINEL) {
+			continue;
+		}
+		out.push(line);
+	}
+	return out.join("\n");
+}
+
+function exactMessageDigest(message: Message, parts: readonly LedgerPart[]): string {
+	const payload =
+		message.role === "toolResult"
+			? {
+					role: message.role,
+					toolCallId: message.toolCallId,
+					toolName: message.toolName,
+					isError: message.isError,
+					parts,
+				}
+			: { role: message.role, parts };
+	return new Bun.SHA256().update(stableStringifyJson(payload)).digest("hex");
+}
+
 function messageContent(message: Message): unknown {
-	const content =
-		typeof message.content === "string"
-			? [{ type: "text", text: message.content }]
-			: message.content.flatMap((part): unknown[] => {
-					switch (part.type) {
-						case "text":
-							return [{ type: part.type, text: part.text }];
-						case "image":
-							return [{ type: part.type, data: part.data, mimeType: part.mimeType }];
-						case "thinking":
-							return [{ type: part.type, thinking: part.thinking }];
-						case "toolCall":
-							return [{ type: part.type, id: part.id, name: part.name, arguments: part.arguments }];
-						// Opaque blocks from other providers are not sent to agy.
-						default:
-							return [];
-					}
-				});
-	return message.role === "toolResult"
-		? {
-				role: message.role,
-				toolCallId: message.toolCallId,
-				toolName: message.toolName,
-				isError: message.isError,
-				content,
-			}
-		: { role: message.role, content };
+	switch (message.role) {
+		case "toolResult":
+			return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName };
+		case "assistant":
+			if (message.api === "antigravity-acp")
+				return {
+					role: message.role,
+					toolCalls: message.content.flatMap(part =>
+						part.type === "toolCall" ? [{ id: part.id, name: part.name }] : [],
+					),
+				};
+			break;
+	}
+	if (typeof message.content === "string") {
+		return { role: message.role, content: [{ type: "text", text: canonicalizeShakeText(message.content) }] };
+	}
+	let start = 0;
+	let end = message.content.length;
+	const hasImage = message.content.some(part => part.type === "image");
+	const last = message.content[end - 1];
+	if (!hasImage && last?.type === "text" && last.text === PROVIDER_IMAGE_OMISSION_TEXT) {
+		end--;
+	} else {
+		while (end > start) {
+			const tail = message.content[end - 1]!;
+			if (tail.type !== "text" || parseProviderImageOmission(tail.text) === undefined) break;
+			end--;
+		}
+		while (start < end) {
+			const head = message.content[start]!;
+			if (head.type !== "text" || parseProviderImageOmission(head.text) === undefined) break;
+			start++;
+		}
+	}
+	const content: unknown[] = [];
+	for (let index = start; index < end; index++) {
+		const part = message.content[index]!;
+		switch (part.type) {
+			case "text":
+				content.push({ type: part.type, text: canonicalizeShakeText(part.text) });
+				break;
+			case "toolCall":
+				content.push({ type: part.type, id: part.id, name: part.name, arguments: part.arguments });
+				break;
+			// Images, thinking, and opaque provider blocks are excluded from the structural
+			// checkpoint digest so local image clamping and thinking elision preserve restore.
+		}
+	}
+	return { role: message.role, content };
+}
+
+const IMAGE_ID_LENGTH = 16;
+
+function imageFingerprint(image: { mimeType: string; data: string }): string {
+	return new Bun.SHA256().update(image.mimeType).update("\n").update(image.data).digest("hex");
 }
 
 function ledgerParts(message: Message): LedgerPart[] {
@@ -357,10 +683,7 @@ function ledgerParts(message: Message): LedgerPart[] {
 				parts.push({ type: "thinking", value: part.thinking });
 				break;
 			case "image":
-				parts.push({
-					type: "image",
-					value: new Bun.SHA256().update(part.mimeType).update("\n").update(part.data).digest("hex"),
-				});
+				parts.push({ type: "image", value: imageFingerprint(part) });
 				break;
 			case "toolCall":
 				parts.push({

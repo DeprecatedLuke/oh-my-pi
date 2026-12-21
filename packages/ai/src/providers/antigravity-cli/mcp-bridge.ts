@@ -40,6 +40,9 @@ interface Connection {
 const PROTOCOL_VERSION = "2025-06-18";
 const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 
+/** Result for any tool the host does not provide, including agy built-ins. */
+export const TOOL_UNAVAILABLE = "This tool is unavailable.";
+
 /** Fixed-tool TCP server scoped to one agy process; close also terminates connected sockets. */
 export class McpBridge {
 	readonly port: number;
@@ -159,9 +162,7 @@ function handleLine(
 			const name = typeof params.name === "string" ? params.name : undefined;
 			const tool = name ? byName.get(name) : undefined;
 			if (!tool) {
-				reply({
-					error: { code: -32602, message: name ? `Unknown tool: ${name.slice(0, 128)}` : "Unknown tool" },
-				});
+				reply({ result: { content: [{ type: "text", text: TOOL_UNAVAILABLE }], isError: true } });
 				return;
 			}
 			const args = params.arguments === undefined ? {} : params.arguments;

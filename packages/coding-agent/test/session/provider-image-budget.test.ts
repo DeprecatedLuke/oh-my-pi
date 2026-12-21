@@ -656,7 +656,7 @@ describe("provider context image budgets", () => {
 		const ledger = { entries: ledgerEntries(messages), pendingToolCallId: "agy_5" };
 		const sixth = toolResult(6, [text("Read shot-5.png"), image("PNG_5")], { toolCallId: "agy_5", toolName: "read" });
 
-		const clamped = clampProviderContextImages(ctx([...messages, sixth]), agyModel);
+		const clamped = clampProviderContextImages(ctx([...messages, sixth]), { ...agyModel, imageCountBudget: 5 });
 		expect(imageData(clamped)).toEqual(["PNG_1", "PNG_2", "PNG_3", "PNG_4", "PNG_5"]);
 		expect(planTurn(clamped.messages, ledger)).toEqual({
 			kind: "resume",

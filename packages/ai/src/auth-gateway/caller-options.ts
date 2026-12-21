@@ -116,6 +116,8 @@ const OPTION_TIERS = {
 	textVerbosity: "server",
 	// Writes request bodies to the gateway host's disk.
 	dumpRefusals: "server",
+	// Sandboxing protects the host that runs agy; a caller cannot turn it off.
+	agySandbox: "server",
 	// Lets text the model writes run as a tool call: the host's decision, never a caller's.
 	textToolCalls: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
