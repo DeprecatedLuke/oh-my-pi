@@ -10,6 +10,7 @@ import {
 	inferCaseHint,
 	labelCollidesWithAnySecret,
 	lookupFriendlyPlaceholderAlias,
+	MAX_FRIENDLY_NAME_LEN,
 	MIN_OBFUSCATE_SECRET_LEN,
 	PLACEHOLDER_RE,
 	placeholderWithoutFriendlyName,
@@ -203,6 +204,9 @@ function firstDifference(a: readonly RegexMatchSpan[], b: readonly RegexMatchSpa
 }
 
 const EMPTY_SECRET_VALUES: ReadonlySet<string> = new Set();
+const NO_VALUES: readonly string[] = [];
+/** Distinct logged strings whose derived forms are cached at once; see `#writeConcernsText`. */
+const MAX_NEEDLE_FORMS = 8192;
 /** Aggregate input code units held outside explicit batches. */
 const STANDALONE_SCAN_BUDGET = 4 * 1024 * 1024;
 const NON_ASCII_RE = /[^\x00-\x7F]/;
@@ -214,11 +218,14 @@ const MAX_PREFIX_REGEX_MEMO = 4096;
 const MAX_SHARED_EPOCHS = 64;
 
 /**
- * Batches a {@link TextScan} may sit unread before it is dropped. A request
- * runs a few batches over the same history, so history texts stay cached
- * while texts that left the context are released.
+ * How long a {@link TextScan} may sit unread before it is dropped. Advisors,
+ * subagents and side requests run their own history batches on the same
+ * instance, so retention counted in batches evicted the main history between
+ * two of its requests.
  */
-const SCAN_RETENTION_BATCHES = 8;
+const SCAN_IDLE_MS = 15 * 60_000;
+/** Minimum time between sweeps of idle scans. */
+const SCAN_SWEEP_INTERVAL_MS = 60_000;
 
 /**
  * Per-string results reused across {@link SecretObfuscator.batch} calls. Each
@@ -226,8 +233,8 @@ const SCAN_RETENTION_BATCHES = 8;
  * it can change.
  */
 interface TextScan {
-	/** Batch that last read this entry; idle entries are swept. */
-	batch: number;
+	/** Start of the batch that last read this entry; idle entries are swept. */
+	readAt: number;
 	/** Regex values in the raw text (a pure function of the text: regex entries never change). */
 	initialValues: ReadonlySet<string>;
 	/** Entries passing their declared probe gate on the unchanged input (not its expanded view). */
@@ -243,14 +250,24 @@ interface TextScan {
 	/** Registry revision and shared-values epoch `output` was computed under. */
 	outputRevision: number;
 	outputEpoch: number;
+	/** Contents of the shared-values set `output` was computed against; diffed on an epoch change to revalidate. */
+	outputShared: ReadonlySet<string> | undefined;
 	/** Last {@link SecretObfuscator.obfuscate} result for this text. */
 	output: string | undefined;
+	/** Lazily derived forms of the text and of `output` that revalidation compares logged writes against. */
+	lowerText: string | undefined;
+	sanitizedText: string | undefined;
+	lowerOutput: string | undefined;
+	sanitizedOutput: string | undefined;
 }
 
 /** History and short-lived tool/stream batches age their scans independently. */
 interface BatchScans {
 	entries: Map<string, TextScan>;
-	generation: number;
+	/** Start of the latest batch of this kind; stamps {@link TextScan.readAt}. */
+	startedAt: number;
+	/** When this kind's idle scans were last swept. */
+	sweptAt: number;
 }
 
 interface RegexScanMemo {
@@ -371,8 +388,8 @@ export class SecretObfuscator {
 	readonly #rawProbeDetector: RegExp | undefined;
 	readonly #caselessProbeDetector: RegExp | undefined;
 
-	readonly #historyScans: BatchScans = { entries: new Map(), generation: 0 };
-	readonly #transientScans: BatchScans = { entries: new Map(), generation: 0 };
+	readonly #historyScans: BatchScans = { entries: new Map(), startedAt: 0, sweptAt: 0 };
+	readonly #transientScans: BatchScans = { entries: new Map(), startedAt: 0, sweptAt: 0 };
 	/** Tool previews and direct collection/redaction pairs have no batch to own their scans. */
 	readonly #standaloneScans = new LRUCache<string, TextScan>({
 		max: 512,
@@ -383,6 +400,14 @@ export class SecretObfuscator {
 	/** Shared-values {@link SecretValueSet.contentKey} → epoch, so equal sets from different batches share memoized outputs. */
 	readonly #epochByContent = new Map<string, number>();
 	#epochCount = 0;
+	/** Contents of each remembered shared-values epoch, for diffing against the set a result was computed with. */
+	readonly #snapshotByEpoch = new Map<number, ReadonlySet<string>>();
+	#writtenMemo: { since: number; revision: number; strings: readonly string[] | undefined } | undefined;
+	#sharedDifferenceMemo:
+		| { previous: ReadonlySet<string>; current: ReadonlySet<string>; values: readonly string[] }
+		| undefined;
+	/** Lowercased and collision-normalized forms of recently logged writes, shared by every revalidation. */
+	readonly #needleForms = new Map<string, { lower: string; sanitized: string }>();
 
 	/** Placeholder ranges and expanded scan view of the last text `#collectRegexMatches` scanned. */
 	#lastRegexScan: RegexScanMemo | undefined;
@@ -742,6 +767,11 @@ export class SecretObfuscator {
 		return (this.#obfuscating || this.#forcingOutputRedaction) && this.hasSecrets();
 	}
 
+	/** Registry version; bumps on every effective registry write. */
+	get revision(): number {
+		return this.#revision.value;
+	}
+
 	/**
 	 * Toggle outbound obfuscation. When off, {@link obfuscate} is identity, while
 	 * placeholders minted earlier keep deobfuscating so prior turns stay readable.
@@ -922,6 +952,14 @@ export class SecretObfuscator {
 		const revision = this.#revision.value;
 		const epoch = this.#batchScans || cacheStandaloneScan(text) ? this.sharedEpoch(sharedValues) : undefined;
 		if (scan.outputRevision === revision && scan.outputEpoch === epoch) return scan.output!;
+		let shared: ReadonlySet<string> | undefined;
+		if (this.#batchScans && epoch !== undefined) {
+			// The caller's set may grow after this call; revalidation compares the contents the epoch names.
+			shared = this.#sharedSnapshot(epoch, sharedValues);
+			if (scan.output !== undefined && this.#outputStillValid(text, scan, shared, epoch, revision)) {
+				return scan.output;
+			}
+		}
 		const result = this.#obfuscateNow(text, sharedValues, scan);
 		// A call that minted is recomputed next time: its result may differ once the mint is known.
 		// Bound standalone output retention relative to the input charged to the cache.
@@ -933,8 +971,118 @@ export class SecretObfuscator {
 			scan.output = result;
 			scan.outputRevision = revision;
 			scan.outputEpoch = epoch;
+			scan.outputShared = shared;
+			scan.lowerOutput = undefined;
+			scan.sanitizedOutput = undefined;
 		}
 		return result;
+	}
+
+	/**
+	 * Whether `memo.output` is still what `#obfuscateNow` would return, decided from the
+	 * writes since it was computed: registry writes after `memo.outputRevision` and shared
+	 * values that joined or left the set. A write can only change the result when one of its
+	 * strings occurs in the text or output (case-insensitively), or when its collision-normalized
+	 * form occurs in the normalized text or output (a friendly label, whether already in the text or
+	 * minted into the output, colliding with it).
+	 * Updates the memo's stamps on success.
+	 */
+	#outputStillValid(
+		text: string,
+		memo: TextScan,
+		sharedValues: ReadonlySet<string>,
+		epoch: number,
+		revision: number,
+	): boolean {
+		let written: readonly string[] = NO_VALUES;
+		if (memo.outputRevision !== revision) {
+			const logged = this.#writtenSince(memo.outputRevision, revision);
+			if (logged === undefined) return false;
+			written = logged;
+		}
+		let shared: readonly string[] | undefined;
+		if (memo.outputEpoch !== epoch) {
+			const previous = memo.outputShared;
+			if (previous === undefined) return false;
+			shared = this.#sharedDifference(previous, sharedValues);
+		}
+		for (const value of written) if (this.#writeConcernsText(value, text, memo, true)) return false;
+		if (shared !== undefined)
+			for (const value of shared) if (this.#writeConcernsText(value, text, memo, true)) return false;
+		memo.outputRevision = revision;
+		memo.outputEpoch = epoch;
+		memo.outputShared = sharedValues;
+		return true;
+	}
+
+	/** {@link RegistryRevision.writtenSince}, shared by the many memos of one batch that carry the same revision. */
+	#writtenSince(since: number, revision: number): readonly string[] | undefined {
+		const cached = this.#writtenMemo;
+		if (cached !== undefined && cached.since === since && cached.revision === revision) return cached.strings;
+		const strings = this.#revision.writtenSince(since);
+		this.#writtenMemo = { since, revision, strings };
+		return strings;
+	}
+
+	/** Symmetric difference of two shared-values sets, shared by the many memos of one batch computed against the same set. */
+	#sharedDifference(previous: ReadonlySet<string>, current: ReadonlySet<string>): readonly string[] {
+		const cached = this.#sharedDifferenceMemo;
+		if (cached !== undefined && cached.previous === previous && cached.current === current) return cached.values;
+		const values: string[] = [];
+		for (const value of previous) if (!current.has(value)) values.push(value);
+		for (const value of current) if (!previous.has(value)) values.push(value);
+		this.#sharedDifferenceMemo = { previous, current, values };
+		return values;
+	}
+
+	/**
+	 * Whether the registry writes since `scan.collectedRevision` provably cannot change the
+	 * standalone collection of `text` (same occurrence test as {@link #outputStillValid}, without
+	 * an output). Updates the stamp on success.
+	 */
+	#collectedStillValid(text: string, scan: TextScan, revision: number): boolean {
+		const written = this.#writtenSince(scan.collectedRevision, revision);
+		if (written === undefined) return false;
+		for (const value of written) if (this.#writeConcernsText(value, text, scan, false)) return false;
+		scan.collectedRevision = revision;
+		return true;
+	}
+
+	#writeConcernsText(value: string, text: string, memo: TextScan, checkOutput: boolean): boolean {
+		if (value.length === 0) return false;
+		let forms = this.#needleForms.get(value);
+		if (forms === undefined) {
+			if (this.#needleForms.size >= MAX_NEEDLE_FORMS) this.#needleForms.clear();
+			forms = {
+				lower: value.toLowerCase(),
+				sanitized: sanitizeForCollisionCheck(value).slice(0, MAX_FRIENDLY_NAME_LEN),
+			};
+			this.#needleForms.set(value, forms);
+		}
+		memo.lowerText ??= text.toLowerCase();
+		if (memo.lowerText.includes(forms.lower)) return true;
+		if (checkOutput) {
+			memo.lowerOutput ??= memo.output === text ? memo.lowerText : memo.output!.toLowerCase();
+			if (memo.lowerOutput.includes(forms.lower)) return true;
+		}
+		if (forms.sanitized.length === 0) return false;
+		memo.sanitizedText ??= sanitizeForCollisionCheck(text);
+		if (memo.sanitizedText.includes(forms.sanitized)) return true;
+		if (!checkOutput || memo.output === text) return false;
+		memo.sanitizedOutput ??= sanitizeForCollisionCheck(memo.output!);
+		return memo.sanitizedOutput.includes(forms.sanitized);
+	}
+
+	/** An immutable copy of `values`, one per shared-values epoch, so results of one batch share it. */
+	#sharedSnapshot(epoch: number, values: ReadonlySet<string>): ReadonlySet<string> {
+		if (epoch === 0) return EMPTY_SECRET_VALUES;
+		let snapshot = this.#snapshotByEpoch.get(epoch);
+		if (snapshot === undefined) {
+			if (this.#snapshotByEpoch.size >= MAX_SHARED_EPOCHS) this.#snapshotByEpoch.clear();
+			snapshot = new Set(values);
+			this.#snapshotByEpoch.set(epoch, snapshot);
+		}
+		return snapshot;
 	}
 
 	/**
@@ -1033,8 +1181,8 @@ export class SecretObfuscator {
 	 * Run `run` as one outbound batch (collect, then redact, over one message
 	 * list) so each string is scanned once for both. Per-string scans and
 	 * outputs carry to later batches, so history re-sent every request is not
-	 * rescanned; strings no batch read for {@link SCAN_RETENTION_BATCHES}
-	 * batches of their own kind are dropped. In particular, tool and stream
+	 * rescanned; strings no batch of their own kind read for {@link SCAN_IDLE_MS}
+	 * are dropped. In particular, tool and stream
 	 * batches between provider requests cannot evict the history. Nested calls
 	 * join the outer batch (including a single settled assistant stream turn).
 	 */
@@ -1042,15 +1190,17 @@ export class SecretObfuscator {
 		if (this.#batchScans) return run();
 		const batch = kind === "history" ? this.#historyScans : this.#transientScans;
 		this.#batchScans = batch;
-		batch.generation++;
+		const now = Date.now();
+		batch.startedAt = now;
 		try {
 			return run();
 		} finally {
 			this.#batchScans = undefined;
-			if (batch.generation % SCAN_RETENTION_BATCHES === 0) {
-				const oldest = batch.generation - SCAN_RETENTION_BATCHES;
+			if (now - batch.sweptAt >= SCAN_SWEEP_INTERVAL_MS) {
+				batch.sweptAt = now;
+				const oldest = now - SCAN_IDLE_MS;
 				for (const [text, scan] of batch.entries) {
-					if (scan.batch <= oldest) batch.entries.delete(text);
+					if (scan.readAt < oldest) batch.entries.delete(text);
 				}
 			}
 		}
@@ -1125,6 +1275,8 @@ export class SecretObfuscator {
 		}
 
 		// 3. Process regex entries — discover new matches
+		// Text the last post-replace collection scanned: rescanning an identical string adds nothing.
+		let collected: string | undefined;
 		for (const entry of this.#regexEntries) {
 			if (!this.#entryMayMatch(entry, result)) continue;
 			entry.regex.lastIndex = 0;
@@ -1176,14 +1328,8 @@ export class SecretObfuscator {
 						origin = replaceRange(origin, match.start, match.end, "I".repeat(replacement.length));
 					}
 				} else {
-					if (match.scanMatchLength < MIN_OBFUSCATE_SECRET_LEN) {
-						// Tone down short regex matches to avoid obfuscating small
-						// words/fragments. Measure the regex's own match length in the
-						// canonical (placeholder-expanded) scan view, not the rewritten
-						// source span, so the threshold reflects how much content the regex
-						// actually matched.
-						continue;
-					}
+					// No length floor here, unlike plain literals: a regex entry is an explicit
+					// rule, and `/find-refusal` patterns target words shorter than the floor.
 					if (match.preserveInputPlaceholders) {
 						// The match straddled a prior-call placeholder. When the placeholder's
 						// own value already satisfies the regex on its own AND the surrounding
@@ -1217,7 +1363,8 @@ export class SecretObfuscator {
 					origin = replaceRange(origin, match.start, match.end, "F".repeat(placeholder.length));
 				}
 			}
-			if (entry.mode === "replace") {
+			if (entry.mode === "replace" && result !== collected) {
+				collected = result;
 				for (const secretValue of this.#collectRegexSecretValues(result)) {
 					this.#currentRegexSecretValues.add(secretValue);
 				}
@@ -1693,7 +1840,7 @@ export class SecretObfuscator {
 		const entries = batch?.entries ?? (cacheStandaloneScan(text) ? this.#standaloneScans : undefined);
 		const cached = entries?.get(text);
 		if (cached !== undefined) {
-			if (batch) cached.batch = batch.generation;
+			if (batch) cached.readAt = batch.startedAt;
 			if (cached.literalVersion !== literalVersion) {
 				cached.literalVersion = literalVersion;
 				cached.hasLiteral = this.#hasConfiguredLiteral(text);
@@ -1703,7 +1850,7 @@ export class SecretObfuscator {
 		// Clean text (the common case) is ruled out in one combined pass.
 		const mayNeedRedaction = this.#mayNeedRedaction(text);
 		const scan: TextScan = {
-			batch: batch?.generation ?? 0,
+			readAt: batch?.startedAt ?? 0,
 			initialValues: EMPTY_SECRET_VALUES,
 			redactionEntries: this.#unprobedRedactionEntries,
 			hasPlaceholderCandidate: mayNeedRedaction && text.includes("$$"),
@@ -1713,7 +1860,12 @@ export class SecretObfuscator {
 			collectedValues: undefined,
 			outputRevision: -1,
 			outputEpoch: -1,
+			outputShared: undefined,
 			output: undefined,
+			lowerText: undefined,
+			sanitizedText: undefined,
+			lowerOutput: undefined,
+			sanitizedOutput: undefined,
 		};
 		scan.initialValues = this.#collectRegexSecretValues(text, mayNeedRedaction, scan);
 		entries?.set(text, scan);
@@ -1735,10 +1887,15 @@ export class SecretObfuscator {
 			return scan.initialValues;
 		}
 		const reusable = this.#currentRegexSecretValues.size === 0 && this.#sharedRegexSecretValues.size === 0;
-		if (reusable && scan.collectedValues !== undefined && scan.collectedRevision === this.#revision.value) {
+		const revision = this.#revision.value;
+		if (
+			reusable &&
+			scan.collectedValues !== undefined &&
+			(scan.collectedRevision === revision ||
+				(this.#batchScans !== undefined && this.#collectedStillValid(text, scan, revision)))
+		) {
 			return scan.collectedValues;
 		}
-		const revision = this.#revision.value;
 		const values = new Set(scan.initialValues);
 		// Add regex values that only appear once replace-mode literals and regexes are applied.
 		this.#applyReplaceLiteralsCollectingRegexValues(text, values);

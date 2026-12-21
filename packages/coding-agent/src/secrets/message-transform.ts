@@ -6,10 +6,13 @@ import type {
 	Context,
 	Message,
 	ProviderPayload,
+	Tool,
 	ToolResultMessage,
+	TSchema,
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
@@ -563,9 +566,15 @@ function mapToolResultBlock(block: UserContentBlock, transform: (text: string) =
 	return block;
 }
 
-/** Details are tool-defined data, including dynamic keys (such as filenames). */
+const MEDIA_TYPE_RE = /^(?:image|audio|video)\//;
+/** Media inlined as a base64 URL: bytes, in which a pattern can only match by chance. */
+const MEDIA_DATA_URL_RE = /^data:(?:image|audio|video)\/[^,\s]*;base64,[A-Za-z0-9+/=]*$/;
+
+/** Details are tool-defined data, including dynamic keys (such as filenames). Media bytes pass through. */
 function mapToolResultDetails(value: unknown, transform: (text: string) => string): unknown {
-	if (typeof value === "string") return transform(value);
+	if (typeof value === "string") {
+		return value.startsWith("data:") && MEDIA_DATA_URL_RE.test(value) ? value : transform(value);
+	}
 	if (value === null || typeof value !== "object") return value;
 	if (Array.isArray(value)) return mapNativeArray(value, item => mapToolResultDetails(item, transform));
 	if (value instanceof Headers) {
@@ -587,7 +596,10 @@ function mapToolResultDetails(value: unknown, transform: (text: string) => strin
 		const child = value[key];
 		if (mappedKey === key && typeof child !== "string" && (child === null || typeof child !== "object")) continue;
 		const binaryField =
-			(key === "data" && (value.type === "image" || value.type === "audio")) ||
+			(key === "data" &&
+				(value.type === "image" ||
+					value.type === "audio" ||
+					(typeof value.mimeType === "string" && MEDIA_TYPE_RE.test(value.mimeType)))) ||
 			(key === "blob" && typeof value.mimeType === "string");
 		const next = binaryField ? child : mapToolResultDetails(child, transform);
 		if (mappedKey === key && next === child) continue;
@@ -751,7 +763,143 @@ registerMessageCacheInvalidator(message => {
 	if (message.role !== "toolResult") return;
 	const result: HistoryToolResult = message;
 	delete result[kToolHistoryScan];
+	// Details stowed out of memory sit behind a getter that would load them back.
+	const details: unknown = Object.getOwnPropertyDescriptor(message, "details")?.value;
+	if (typeof details === "object" && details !== null) detailsHistory.delete(details);
 });
+
+/** What history passes learned about one `details` object under one projection. */
+interface DetailsHistoryScan {
+	/** Regex values collected from the details, in collection order. */
+	readonly values: readonly string[];
+	/** Whether redaction could change some detail key or string. */
+	readonly dirty: boolean;
+	/** The last redaction, and the `contentKey` of the shared values it was made under. */
+	output?: { readonly fixedUnder: string; readonly details: unknown };
+}
+
+/**
+ * Details of settled history, scanned once per projection: they can be far larger than the content,
+ * so later requests must not walk them again. Relies on the message-cache immutability contract,
+ * whose invalidator above drops the entry.
+ */
+const detailsHistory = new WeakMap<object, WeakMap<object, DetailsHistoryScan>>();
+
+function collectDetailsHistory(obfuscator: SecretObfuscator, details: unknown, shared: SecretValueSet): void {
+	if (typeof details !== "object" || details === null) {
+		if (typeof details === "string") obfuscator.collectTextForObfuscation(details, shared);
+		return;
+	}
+	const projection = obfuscator.projectionKey;
+	let scan = detailsHistory.get(details)?.get(projection);
+	if (!scan) {
+		const collected = new SecretValueSet();
+		let dirty = false;
+		mapToolResultDetails(details, text => {
+			if (obfuscator.collectTextForObfuscation(text, collected)) dirty = true;
+			return text;
+		});
+		scan = { values: [...collected], dirty };
+		if (projection === obfuscator.projectionKey) {
+			let scans = detailsHistory.get(details);
+			if (!scans) detailsHistory.set(details, (scans = new WeakMap()));
+			scans.set(projection, scan);
+		}
+	}
+	for (const value of scan.values) shared.add(value);
+}
+
+/** Never changes `details`: the local transcript renders from the raw object. */
+function obfuscateDetailsHistory(obfuscator: SecretObfuscator, details: unknown, shared: SecretValueSet): unknown {
+	const redact = (text: string): string => obfuscator.obfuscate(text, shared);
+	if (typeof details !== "object" || details === null) return mapToolResultDetails(details, redact);
+	const projection = obfuscator.projectionKey;
+	const scan = detailsHistory.get(details)?.get(projection);
+	if (scan) {
+		if (!scan.dirty && shared.size === 0) return details;
+		if (scan.output?.fixedUnder === shared.contentKey) return scan.output.details;
+	}
+	const redacted = mapToolResultDetails(details, redact);
+	// A mint during the walk changes the projection, and with it what the next walk would return.
+	if (scan && projection === obfuscator.projectionKey)
+		scan.output = { fixedUnder: shared.contentKey, details: redacted };
+	return redacted;
+}
+
+/** What a computer call typed, and the safety messages it answers. */
+function mapComputerCallText(
+	block: AssistantMessage["content"][number],
+	transform: (text: string) => string,
+): AssistantMessage["content"][number] {
+	if (block.type !== "toolCall" || block.providerMetadata?.type !== "computer") return block;
+	const text = (value: unknown): unknown => (typeof value === "string" ? transform(value) : value);
+	const metadata = block.providerMetadata as unknown as Record<string, unknown>;
+	const mapped = mapNativeField(
+		mapNativeField(metadata, "actions", actions =>
+			mapNativeArray(actions, action =>
+				isRecord(action) && action.type === "type" ? mapNativeField(action, "text", text) : action,
+			),
+		),
+		"pendingSafetyChecks",
+		checks => mapNativeArray(checks, check => (isRecord(check) ? mapNativeField(check, "message", text) : check)),
+	);
+	return mapped === metadata
+		? block
+		: { ...block, providerMetadata: mapped as unknown as typeof block.providerMetadata };
+}
+
+/**
+ * Text a message carries beside its content. Most providers ignore it, but a gateway gets whole
+ * messages, and an aborted call's message is replayed as that call's result. Identifiers,
+ * signatures and the provider's own opaque state stay as they are.
+ */
+function mapMessageMetadata(message: Message, transform: (text: string) => string): Message {
+	if (message.role === "toolResult") {
+		const { providerMetadata } = message;
+		const mapped = providerMetadata && mapToolResultMetadata(providerMetadata, transform);
+		return mapped === providerMetadata ? message : { ...message, providerMetadata: mapped };
+	}
+	if (message.role === "user") {
+		const parentIrc = mapJsonStrings(message.parentIrc as unknown as JsonValue, transform);
+		return parentIrc === (message.parentIrc as unknown)
+			? message
+			: { ...message, parentIrc: parentIrc as unknown as typeof message.parentIrc };
+	}
+	if (message.role !== "assistant") return message;
+	const content = mapNativeArray(message.content, block =>
+		mapComputerCallText(block as AssistantMessage["content"][number], transform),
+	) as AssistantMessage["content"];
+	const map = <T>(value: T): T =>
+		value === undefined || value === null ? value : (mapJsonStrings(value as JsonValue, transform) as T);
+	const errorMessage = map(message.errorMessage);
+	const errorClassificationMessage = map(message.errorClassificationMessage);
+	const toolCallAbortMessages = map(message.toolCallAbortMessages);
+	const explanation = map(message.stopDetails?.explanation);
+	const inputTransformations = map(message.inputTransformations);
+	const stopDetails =
+		message.stopDetails && explanation !== message.stopDetails.explanation
+			? { ...message.stopDetails, explanation }
+			: message.stopDetails;
+	if (
+		content === message.content &&
+		errorMessage === message.errorMessage &&
+		errorClassificationMessage === message.errorClassificationMessage &&
+		toolCallAbortMessages === message.toolCallAbortMessages &&
+		stopDetails === message.stopDetails &&
+		inputTransformations === message.inputTransformations
+	) {
+		return message;
+	}
+	return {
+		...message,
+		content,
+		errorMessage,
+		errorClassificationMessage,
+		toolCallAbortMessages,
+		stopDetails,
+		inputTransformations,
+	};
+}
 
 /** SDK callers can also edit a message without going through the history owner. */
 function matchesToolTexts(message: ToolResultMessage, texts: readonly string[]): boolean {
@@ -821,7 +969,12 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
 			values.add(value);
 		}
 	};
+	const collectText = (text: string): string => {
+		addText(text);
+		return text;
+	};
 	for (const message of messages) {
+		mapMessageMetadata(message, collectText);
 		// File metadata replayed beside a native compaction block carries the
 		// same harness paths as the summary text, so its regex-secret values
 		// join the shared set.
@@ -855,6 +1008,7 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
 		}
 		if (target.role === "toolResult") {
 			collectToolHistory(obfuscator, target, values);
+			collectDetailsHistory(obfuscator, target.details, values);
 			continue;
 		}
 		for (const block of target.content) {
@@ -870,7 +1024,7 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  * notices (background job results, hook and extension messages) carry command
  * text and output just like tool results do.
  * Assistant replay is also scanned for plaintext (including in legacy history).
- * Inline image bytes are never walked.
+ * Tool-result `details` are redacted in the returned copy only. Inline image bytes are never walked.
  */
 export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	if (!obfuscator.obfuscates()) return messages;
@@ -879,9 +1033,11 @@ export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Messag
 
 function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	const sharedRegexSecretValues = collectMessageRegexSecretValues(obfuscator, messages);
+	const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
 	let changed = false;
 	const result = messages.map((message): Message => {
-		let current = message;
+		let current = mapMessageMetadata(message, redact);
+		if (current !== message) changed = true;
 		const compactionPayload = anthropicCompactionPayload(current);
 		if (compactionPayload !== undefined) {
 			const providerPayload = obfuscateAnthropicCompactionFiles(
@@ -913,17 +1069,21 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
 			changed = true;
 			return { ...current, content };
 		}
-		const target = current as UserFacingMessage;
+		if (current.role === "toolResult") {
+			const content = obfuscateToolHistory(obfuscator, current, sharedRegexSecretValues);
+			const details = obfuscateDetailsHistory(obfuscator, current.details, sharedRegexSecretValues);
+			if (content === current.content && details === current.details) return current;
+			changed = true;
+			return { ...current, content, ...(details !== current.details && { details }) };
+		}
+		const target = current as Exclude<UserFacingMessage, ToolResultMessage>;
 		if (typeof target.content === "string") {
 			const content = obfuscator.obfuscate(target.content, sharedRegexSecretValues);
 			if (content === target.content) return current;
 			changed = true;
 			return { ...target, content } as Message;
 		}
-		const content =
-			target.role === "toolResult"
-				? obfuscateToolHistory(obfuscator, target, sharedRegexSecretValues)
-				: obfuscateTextBlocks(obfuscator, target.content, sharedRegexSecretValues);
+		const content = obfuscateTextBlocks(obfuscator, target.content, sharedRegexSecretValues);
 		if (content === target.content) return current;
 		changed = true;
 		return { ...target, content } as Message;
@@ -932,11 +1092,50 @@ function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]
 }
 
 /**
- * Redact outbound provider context. Only conversation messages are rewritten;
- * the static system prompt and tool schemas pass through unchanged.
+ * Redact the prose of a request tool: its description, examples and schema
+ * annotations. Names and constraints (enum, const, default) stay as they are,
+ * because call arguments are validated before their placeholders are restored.
+ */
+function obfuscateTool(obfuscator: SecretObfuscator, tool: Tool): Tool {
+	const redact = (text: string): string => obfuscator.obfuscate(text);
+	const description = redact(tool.description);
+	const wireSchema = toolWireSchema(tool);
+	const schema = mapNativeSchema(wireSchema, redact);
+	const examples = tool.examples && mapJsonStrings(tool.examples as unknown as JsonValue, redact);
+	if (description === tool.description && schema === wireSchema && examples === tool.examples) return tool;
+	return {
+		...tool,
+		description,
+		parameters: schema === wireSchema ? tool.parameters : (schema as TSchema),
+		...(examples && { examples: examples as unknown as Tool["examples"] }),
+	};
+}
+
+/**
+ * Redact outbound provider context: conversation messages, system prompt blocks
+ * (which embed notes, context files and memories) and tool prose (which MCP
+ * servers and extensions write). Clean parts keep their reference.
  */
 export function obfuscateProviderContext(obfuscator: SecretObfuscator | undefined, context: Context): Context {
 	if (!obfuscator?.obfuscates()) return context;
-	const messages = obfuscateMessages(obfuscator, context.messages);
-	return messages === context.messages ? context : { ...context, messages };
+	// One history batch for the whole request, so the system prompt's scans are kept like the messages'.
+	return obfuscator.batch(() => {
+		const messages = obfuscateMessages(obfuscator, context.messages);
+		const systemPrompt = mapNativeArray(context.systemPrompt, block =>
+			obfuscator.obfuscate(block as string),
+		) as Context["systemPrompt"];
+		const tools = mapNativeArray(context.tools, tool => obfuscateTool(obfuscator, tool as Tool)) as Context["tools"];
+		const inactiveTools = mapNativeArray(context.inactiveTools, tool =>
+			obfuscateTool(obfuscator, tool as Tool),
+		) as Context["inactiveTools"];
+		if (
+			messages === context.messages &&
+			systemPrompt === context.systemPrompt &&
+			tools === context.tools &&
+			inactiveTools === context.inactiveTools
+		) {
+			return context;
+		}
+		return { ...context, messages, systemPrompt, tools, ...(inactiveTools && { inactiveTools }) };
+	}, "history");
 }

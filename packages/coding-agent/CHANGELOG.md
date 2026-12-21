@@ -24,6 +24,10 @@
 - Fixed a long-running auth gateway staying on an old Codex client version and hiding newer models.
 - Titles, summaries and other side requests on Antigravity CLI no longer disturb the main conversation, and handoffs reuse its prompt cache.
 - Fixed sessions failing on every request when a saved snapcompact image held a secret placeholder; its archived text is used instead.
+- Fixed secrets in the system prompt and tool descriptions reaching the model unredacted.
+- Fixed short regex entries in secrets files being ignored.
+- Fixed long sessions re-scanning the whole history for secrets after side requests or newly found secrets.
+- Fixed secrets in tool-result metadata, error text and inactive tool descriptions being sent unredacted to an auth gateway.
 
 ## [19.8.8] - 2026-12-21
 

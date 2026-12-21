@@ -20,6 +20,7 @@ import type {
 	ResponseToolSearchOutputItemParam,
 } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { isJsonSchemaValueValid } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { richTextFromProviderText, richTextToMarkdownView } from "@oh-my-pi/pi-coding-agent/atoms/format";
@@ -527,7 +528,7 @@ describe("SecretObfuscator message transforms", () => {
 		expect(obfuscateToolResult(obfuscator, masked)).toBe(masked);
 	});
 
-	it("obfuscates conversation messages but passes the system prompt and tool schemas through by reference", () => {
+	it("redacts secrets in the system prompt and tool prose, and keeps clean ones by reference", () => {
 		const parameters = type({ note: "string" }).describe(`write ${secret}`);
 		const context: Context = {
 			systemPrompt: [`workspace contains ${secret}`],
@@ -537,10 +538,27 @@ describe("SecretObfuscator message transforms", () => {
 
 		const obfuscated = obfuscateProviderContext(obfuscator, context);
 
-		expect(JSON.stringify(obfuscated.messages)).not.toContain(secret);
-		expect(obfuscator.deobfuscate(JSON.stringify(obfuscated.messages))).toContain(secret);
-		expect(obfuscated.systemPrompt).toBe(context.systemPrompt);
-		expect(obfuscated.tools).toBe(context.tools);
+		for (const part of [obfuscated.messages, obfuscated.systemPrompt]) {
+			expect(JSON.stringify(part)).not.toContain(secret);
+			expect(obfuscator.deobfuscate(JSON.stringify(part))).toContain(secret);
+		}
+		const [tool] = obfuscated.tools!;
+		expect(tool.description).not.toContain(secret);
+		expect(obfuscator.deobfuscate(tool.description)).toBe(`preserve ${secret}`);
+		const schema = JSON.stringify(toolWireSchema(tool));
+		expect(schema).not.toContain(secret);
+		expect(obfuscator.deobfuscate(schema)).toContain(`write ${secret}`);
+
+		// The provider's prompt cache is keyed on these bytes: nothing to redact means nothing rebuilt.
+		const clean: Context = {
+			systemPrompt: ["workspace"],
+			messages: context.messages,
+			tools: [{ name: "extension_tool", description: "preserve", parameters: type({ note: "string" }) }],
+		};
+		const passed = obfuscateProviderContext(obfuscator, clean);
+		expect(JSON.stringify(passed.messages)).not.toContain(secret);
+		expect(passed.systemPrompt).toBe(clean.systemPrompt);
+		expect(passed.tools).toBe(clean.tools);
 	});
 
 	it("redacts a background bash job's command and output in its agent-attributed notice", () => {
@@ -643,7 +661,12 @@ describe("SecretObfuscator message transforms", () => {
 
 	it.each([plain("esp"), rx("esp")])("ignores secrets shorter than 8 characters (%p)", entry => {
 		const input = "the response despite whitespace";
-		expect(new SecretObfuscator([entry]).obfuscate(input)).toBe(input);
+		const obfuscator = new SecretObfuscator([entry]);
+		const output = obfuscator.obfuscate(input);
+		// Only plain secrets have the floor: a regex entry is an explicit rule, and short ones must redact.
+		if (entry.type === "plain") expect(output).toBe(input);
+		else expect(output).not.toContain(entry.content);
+		expect(obfuscator.deobfuscate(output)).toBe(input);
 	});
 });
 
@@ -888,12 +911,14 @@ describe("SecretObfuscator placeholders", () => {
 			},
 		},
 		{
-			// `[A-Z]{6}` is below the short-match floor even when extended across the placeholder.
-			name: "skips sub-threshold obfuscate regex matches that straddle a generated placeholder",
+			// Regex entries have no length floor, so the raw bytes `[A-Z]{6}` needs from outside are redacted too.
+			name: "redacts short obfuscate regex matches that straddle a generated placeholder",
 			entries: [plain("SECRETUV"), rx("[A-Z]{6}")],
-			input: "XXSECRETUVYY",
-			absent: ["SECRETUV"],
-			shape: /^XX\$\$.+\$\$YY$/,
+			key: "K".repeat(43),
+			prime: "SECRETUV",
+			input: t => `XX${t}YY`,
+			absent: ["XX", "SECRETUV"],
+			keepsToken: true,
 			restored: "XXSECRETUVYY",
 		},
 		{

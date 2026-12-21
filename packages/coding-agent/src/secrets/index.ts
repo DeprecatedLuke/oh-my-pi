@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getSecretPlaceholderKeyPath, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { YAML } from "bun";
 import { type NamedSecretEntry, type SecretEntry, SecretObfuscator } from "./obfuscator";
 import { CONNECTION_URL_PASSWORD_RE, CREDENTIAL_PATTERNS, SECRET_ENV_PATTERNS } from "./patterns";
@@ -149,6 +150,11 @@ async function readPlaceholderKeyFile(keyPath: string, retry: boolean): Promise<
 
 type RawSecretEntry = Omit<SecretEntry, "friendlyName"> & { friendlyName?: unknown };
 
+/** Hand-authored secrets file basename (`<scope>/secrets.yml`). */
+const SECRETS_BASENAME = "secrets.yml";
+/** Managed secrets file basename; older `/fix-refusal` versions wrote it, and it still loads. */
+const MANAGED_SECRETS_BASENAME = "secrets-managed.yml";
+
 export * from "./detect";
 export * from "./id";
 export {
@@ -166,23 +172,36 @@ export { secretEntriesNeedPlaceholderKey, secretEntryNeedsPlaceholderKey } from 
 export * from "./store";
 
 /**
- * Load secrets from project-local and global secrets.yml files.
- * Project-local entries override global entries with matching content.
+ * Load secrets from global/project hand-authored files and their managed
+ * `secrets-managed.yml` siblings. Later scopes override earlier entries with
+ * matching content.
  */
 export async function loadSecrets(cwd: string, agentDir: string): Promise<SecretEntry[]> {
-	const projectPath = path.join(cwd, ".omp", "secrets.yml");
-	const globalPath = path.join(agentDir, "secrets.yml");
-
-	const globalEntries = await loadSecretsFile(globalPath);
-	const projectEntries = await loadSecretsFile(projectPath);
-
-	if (globalEntries.length === 0) return projectEntries;
-	if (projectEntries.length === 0) return globalEntries;
-
-	// Merge: project overrides global by content match
-	const projectContents = new Set(projectEntries.map(e => e.content));
-	const merged = [...globalEntries.filter(e => !projectContents.has(e.content)), ...projectEntries];
-	return merged;
+	const loaded = new Map<string, Promise<SecretEntry[]>>();
+	const load = (filePath: string): Promise<SecretEntry[]> => {
+		const normalizedPath = path.resolve(filePath);
+		let promise = loaded.get(normalizedPath);
+		if (!promise) {
+			promise =
+				path.basename(normalizedPath) === MANAGED_SECRETS_BASENAME
+					? loadManagedSecretsFile(normalizedPath)
+					: loadSecretsFile(normalizedPath);
+			loaded.set(normalizedPath, promise);
+		}
+		return promise;
+	};
+	const files = [
+		path.join(agentDir, SECRETS_BASENAME),
+		path.join(agentDir, MANAGED_SECRETS_BASENAME),
+		path.join(cwd, ".omp", SECRETS_BASENAME),
+		path.join(cwd, ".omp", MANAGED_SECRETS_BASENAME),
+	].map(load);
+	const groups = await Promise.all(files);
+	const byContent = new Map<string, SecretEntry>();
+	for (const group of groups) {
+		for (const entry of group) byContent.set(entry.content, entry);
+	}
+	return [...byContent.values()];
 }
 
 /** Minimum env var value length to consider as a secret. */
@@ -275,6 +294,8 @@ export async function buildSecretObfuscator({
 		namedSecrets?.length || secretEntriesNeedPlaceholderKey(entries)
 			? await getSecretPlaceholderKey(keyDir)
 			: await getExistingSecretPlaceholderKey(keyDir);
+	// Built-in credential-pattern entries come last so user-configured entries
+	// (plain literals, custom regexes) take precedence in the scan order.
 	if (includeScanner) entries.push(...builtinCredentialSecretEntries());
 	else if (entries.length === 0 && !namedSecrets?.length && placeholderKey !== undefined) {
 		entries.push({ type: "plain", mode: "replace", content: placeholderKey });
@@ -284,6 +305,34 @@ export async function buildSecretObfuscator({
 	const obfuscator = new SecretObfuscator(entries, placeholderKey ?? (() => getSecretPlaceholderKeySync(keyDir)));
 	for (const entry of namedSecrets ?? []) obfuscator.registerNamedSecret(entry.id, entry.value, entry);
 	return obfuscator;
+}
+
+/**
+ * Read a managed secrets file under its file lock: omp processes older than the
+ * `/find-refusal` rename may still append to it while this one reads.
+ */
+async function loadManagedSecretsFile(filePath: string): Promise<SecretEntry[]> {
+	const parentDir = path.dirname(filePath);
+	if (!(await isExistingDirectory(parentDir))) return [];
+	try {
+		return await withFileLock(filePath, async () => await loadSecretsFile(filePath));
+	} catch (err) {
+		if (isEnoent(err) || !(await isExistingDirectory(parentDir))) return [];
+		throw err;
+	}
+}
+
+async function isExistingDirectory(directory: string): Promise<boolean> {
+	try {
+		return (await fs.promises.stat(directory)).isDirectory();
+	} catch (err) {
+		if (isEnoent(err)) return false;
+		logger.warn("Failed to access managed secrets parent directory", {
+			path: directory,
+			error: String(err),
+		});
+		return false;
+	}
 }
 
 async function loadSecretsFile(filePath: string): Promise<SecretEntry[]> {
