@@ -93,6 +93,8 @@ export interface SettingsStreamSlowModeContext {
 	onLane?: (lane: string) => void;
 	/** Never inject the opt-in server-side fallback chain (per-call `model` workers never switch models). */
 	disableServerSideFallback?: boolean;
+	/** Persist oversized provider-capped tool-result text into the session artifact store (`local://N.log`). */
+	saveArtifact?: (content: string) => Promise<string | undefined>;
 }
 
 const THINKING_BUDGET_SETTINGS = [
@@ -263,7 +265,12 @@ export function createSettingsAwareStreamFn(
 			...(slowModeContext?.disableServerSideFallback || cfgOffline.get(settings) ? { fallbacks: undefined } : {}),
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),
 			...(model.api === "antigravity-acp"
-				? { agySandbox: streamOptions?.agySandbox ?? cfgProvidersAntigravityCliSandbox.get(settings) }
+				? {
+						agySandbox: streamOptions?.agySandbox ?? cfgProvidersAntigravityCliSandbox.get(settings),
+						...(streamOptions?.agySaveArtifact === undefined && slowModeContext?.saveArtifact
+							? { agySaveArtifact: slowModeContext.saveArtifact }
+							: {}),
+					}
 				: {}),
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
 		};
