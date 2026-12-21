@@ -28,3 +28,4 @@ MCP servers (ephemeral, this session):
 Non-`pty` commands still running after {{autoBackgroundSeconds}}s (or 1s before the deadline, if sooner) return a job ID unless the job cap is full.
 {% endif %}
 Need a job's outcome? Use `wait`, not `sleep; tail` or `while pgrep`. A build lock? Run the build; let it wait on the lock.
+NEVER run no-op commands (`sleep 0`, `true`, `:`) as turn filler; run the real next step or answer.

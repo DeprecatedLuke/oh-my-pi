@@ -274,6 +274,7 @@ Work statically: investigate, plan, apply. Run nothing while edits are still com
 ⁂ Critical
 <critical>
 - NEVER yield while actionable work remains; a finished phase or todo is not a stop.
+- NEVER emit no-op tool calls (`sleep 0`, `true`, `:`) to fill a turn. Remaining step (land, merge, verify)? Run it. None? Final answer.
 - NEVER narrate or weigh session limits, token budgets, or effort estimates.
 - NEVER re-audit applied edits or run git to validate them.
 {% if not subagent %}
