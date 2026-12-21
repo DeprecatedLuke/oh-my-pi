@@ -1,11 +1,56 @@
 /** Per-user discovery for terminal clients; sidebar chats never publish an endpoint. */
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { getBrowserRelayInstallRegistryFile } from "@oh-my-pi/pi-utils/dirs";
 import { getWslNetworkingMode } from "./wsl-networking";
 
+const LOOPBACK_IPV4_HEX = os.endianness() === "BE" ? "7F000001" : "0100007F";
+const TCP_LISTEN_STATE = "0A";
+
+export interface DiscoverRelayEndpointsOptions {
+	dir?: string;
+	procNetTcpPath?: string;
+}
+
 function discoveryDir(): string {
 	return path.join(path.dirname(getBrowserRelayInstallRegistryFile()), "endpoints");
+}
+
+/**
+ * Loopback IPv4 TCP ports in `TCP_LISTEN` on Linux, mapped to owning socket UIDs.
+ * Used when `process.kill(pid, 0)` returns `ESRCH` because the caller runs in a
+ * separate PID namespace sharing the host network namespace.
+ */
+async function readListeningLoopbackPorts(procNetTcpPath?: string): Promise<Map<number, Set<number>> | null> {
+	if (process.platform !== "linux" && procNetTcpPath === undefined) return null;
+	let content: string;
+	try {
+		content = await fs.readFile(procNetTcpPath ?? "/proc/net/tcp", "utf8");
+	} catch {
+		return null;
+	}
+	const ports = new Map<number, Set<number>>();
+	for (const line of content.split("\n")) {
+		const fields = line.trim().split(/\s+/);
+		// Format: sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid ...
+		if (fields.length < 8 || fields[3]?.toUpperCase() !== TCP_LISTEN_STATE) continue;
+		const local = fields[1];
+		const uidStr = fields[7];
+		if (!local || !uidStr) continue;
+		const sep = local.indexOf(":");
+		if (sep === -1 || local.slice(0, sep).toUpperCase() !== LOOPBACK_IPV4_HEX) continue;
+		const port = Number.parseInt(local.slice(sep + 1), 16);
+		const uid = Number.parseInt(uidStr, 10);
+		if (!Number.isInteger(port) || port < 1 || port > 65535 || !Number.isInteger(uid)) continue;
+		let uids = ports.get(port);
+		if (!uids) {
+			uids = new Set();
+			ports.set(port, uids);
+		}
+		uids.add(uid);
+	}
+	return ports;
 }
 
 /** Publish an OS-assigned port for this host's lifetime. */
@@ -41,8 +86,8 @@ async function ownsListener(pid: number, socket: string): Promise<boolean> {
 }
 
 /** Discover live local relay hosts, preferring the most recently started. */
-export async function discoverRelayEndpoints(): Promise<string[]> {
-	const dir = discoveryDir();
+export async function discoverRelayEndpoints(options?: DiscoverRelayEndpointsOptions): Promise<string[]> {
+	const dir = options?.dir ?? discoveryDir();
 	let names: string[];
 	let listeners: Map<number, string> | undefined;
 	try {
@@ -56,7 +101,8 @@ export async function discoverRelayEndpoints(): Promise<string[]> {
 	} catch {
 		return [];
 	}
-	const live: { port: number; started: number }[] = [];
+	const live: { port: number; started: number; pidAlive: boolean }[] = [];
+	let listeningPorts: Map<number, Set<number>> | null | undefined;
 	for (const name of names) {
 		const match = /^(\d+)-(\d+)$/.exec(name);
 		if (!match) continue;
@@ -64,18 +110,33 @@ export async function discoverRelayEndpoints(): Promise<string[]> {
 		const port = Number(match[2]);
 		if (pid < 1 || port < 1 || port > 65535) continue;
 		try {
+			let pidAlive = true;
 			if (listeners) {
 				const socket = listeners.get(port);
 				if (!socket || !(await ownsListener(pid, socket))) continue;
 			} else {
-				process.kill(pid, 0);
+				try {
+					process.kill(pid, 0);
+				} catch (error) {
+					// ESRCH can mean a separate PID namespace sharing the host network namespace; verify via the listening socket below.
+					if ((error as NodeJS.ErrnoException | undefined)?.code !== "ESRCH") continue;
+					pidAlive = false;
+				}
 			}
-			live.push({ port, started: (await fs.stat(path.join(dir, name))).mtimeMs });
+			const stat = await fs.stat(path.join(dir, name));
+			if (!pidAlive) {
+				if (listeningPorts === undefined)
+					listeningPorts = await readListeningLoopbackPorts(options?.procNetTcpPath);
+				if (!listeningPorts?.get(port)?.has(stat.uid)) continue;
+			}
+			live.push({ port, started: stat.mtimeMs, pidAlive });
 		} catch {
 			// The host may have exited or retired its record.
 		}
 	}
-	return live.sort((a, b) => b.started - a.started).map(({ port }) => `http://127.0.0.1:${port}`);
+	return live
+		.sort((a, b) => Number(b.pidAlive) - Number(a.pidAlive) || b.started - a.started)
+		.map(({ port }) => `http://127.0.0.1:${port}`);
 }
 
 /** A relay URL without the whitespace and trailing slashes a setting or an `app` may carry. */

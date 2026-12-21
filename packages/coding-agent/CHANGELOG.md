@@ -63,6 +63,7 @@
 - Fixed idle subagents being parked while they still own running background jobs.
 - Fixed `--continue` resuming a subagent transcript.
 - Fixed plugin tool findings missing next to a review verdict in task results.
+- Fixed browser relay discovery across Linux PID namespaces.
 
 ## [19.8.8] - 2026-12-21
 
