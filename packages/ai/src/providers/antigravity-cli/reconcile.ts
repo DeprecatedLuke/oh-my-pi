@@ -157,6 +157,11 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 		if (message.prunedAt !== undefined) return true;
 		if (message.toolName !== result.name || message.isError !== result.isError) return false;
 	}
+	// agy keeps its own copy of the steps it produced; omp rewrites its copy per request
+	// (secret redaction, thinking elision), so only the tool calls must still line up.
+	if (message.role === "assistant" && message.api === "antigravity-acp") {
+		return entry.digest === transcriptDigest([message]);
+	}
 	const parts = ledgerParts(message);
 	if (entry.exactDigest === exactMessageDigest(message, parts)) return true;
 	if (!entry.parts) return false;

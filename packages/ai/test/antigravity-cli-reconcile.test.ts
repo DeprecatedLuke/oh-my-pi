@@ -101,6 +101,49 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([messages[0], edited, result], ledger).kind).toBe("fresh");
 	});
 
+	describe("with a parked agy step that omp's secret redaction rewrites on the next request", () => {
+		const secret = "sk-live-9f8e7d6c";
+		const placeholder = `${"$$"}SECRET_1A2B${"$$"}`;
+		const parked = (call: ToolCall, thinking: string): AssistantMessage =>
+			assistantMessage([{ type: "thinking", thinking }, call], {
+				api: "antigravity-acp",
+				provider: "antigravity-cli",
+				stopReason: "toolUse",
+				providerPayload: { type: "antigravityCli", conversationId: "conv", digest: "d" },
+			});
+		const call: ToolCall = {
+			type: "toolCall",
+			id: "agy_2",
+			name: "bash",
+			arguments: { command: `curl -H 'Authorization: ${secret}' https://api.example.com` },
+		};
+		const thinking = `I will call the API with ${secret}.`;
+		const prefix = [...turn(), user("deploy")];
+		const ledger = { entries: ledgerEntries([...prefix, parked(call, thinking)]), pendingToolCallId: call.id };
+		const redact = (text: string) => text.replaceAll(secret, placeholder);
+
+		it("resumes with the pending tool result when only thinking text and tool arguments were rewritten", () => {
+			const rewritten = parked(
+				{ ...call, arguments: { command: redact(call.arguments.command as string) } },
+				redact(thinking),
+			);
+			const result = toolResultMessage(call.id, "deployed", { toolName: "bash" });
+
+			expect(planTurn([...prefix, rewritten, result], ledger)).toEqual({
+				kind: "resume",
+				toolResult: result,
+				input: [],
+			});
+		});
+
+		it("reseeds when the rewritten step calls a different tool under the same id", () => {
+			const renamed = { ...call, name: "write" };
+			const result = toolResultMessage(call.id, "deployed", { toolName: renamed.name });
+
+			expect(planTurn([...prefix, parked(renamed, redact(thinking)), result], ledger).kind).toBe("fresh");
+		});
+	});
+
 	it("resumes across multi-step, reminder-prefixed image-only, and stacked count+byte clamps", () => {
 		const reminder = { type: "text" as const, text: "<system-reminder>Today: 2026-12-05</system-reminder>" };
 		const messages: Message[] = [
