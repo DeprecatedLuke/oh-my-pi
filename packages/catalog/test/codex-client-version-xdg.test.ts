@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import {
 	__awaitCodexClientVersionRefreshForTests,
 	__resetCodexClientVersionCacheForTests,
+	adoptLatestCodexClientVersion,
 	getCodexClientVersion,
 } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
@@ -86,6 +88,34 @@ describe("Codex client version cache", () => {
 
 			__resetCodexClientVersionCacheForTests();
 			expect(getCodexClientVersion()).toBe("98.1.2");
+		} finally {
+			fetch.mockRestore();
+		}
+	});
+
+	it.skipIf(!xdgPlatform)("moves a long-lived process off the pin once the latest release is recorded", async () => {
+		const fetch = stubFetch("98.1.2");
+		try {
+			// A fresh container: no record, so the first read falls back to the pin.
+			expect(getCodexClientVersion()).toBe(CODEX_CLIENT_VERSION);
+			expect(await adoptLatestCodexClientVersion()).toBe(true);
+			expect(getCodexClientVersion()).toBe("98.1.2");
+			// The Codex roster's cache namespace follows, so the next discovery pass refetches.
+			expect(resolveModelCacheProviderId("openai-codex")).toBe("openai-codex:models-v2:98.1.2");
+			expect(await adoptLatestCodexClientVersion()).toBe(false);
+		} finally {
+			fetch.mockRestore();
+		}
+	});
+
+	it.skipIf(!xdgPlatform)("keeps the version when a fresh record is not newer, without refetching", async () => {
+		const recordPath = path.join(process.env.XDG_CACHE_HOME!, "omp", "codex-client-version.json");
+		await Bun.write(recordPath, JSON.stringify({ version: "99.0.0", checkedAt: Date.now() }));
+		const fetch = stubFetch("1.0.0");
+		try {
+			expect(await adoptLatestCodexClientVersion()).toBe(false);
+			expect(getCodexClientVersion()).toBe("99.0.0");
+			expect(fetch).not.toHaveBeenCalled();
 		} finally {
 			fetch.mockRestore();
 		}

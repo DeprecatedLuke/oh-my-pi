@@ -39,6 +39,7 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import { adoptLatestCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
 import { getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
@@ -393,7 +394,13 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// per-account catalogs) leaves that provider's model cache fresh, so the
 	// default `online-if-uncached` pass would skip the fetch and miss the change
 	// for up to a cache TTL. Periodic rebuilds stay cached.
+	// Each pass first moves the process onto the latest Codex client version:
+	// the backend hides SKUs gated above the version we present from `/models`
+	// and `/responses`, and a process otherwise keeps the version it booted with
+	// (the pin, in a fresh container). The version keys Codex's cache namespace,
+	// so a move makes this pass refetch the Codex roster.
 	const rebuildCatalog = createSerializedRebuilder(async force => {
+		await adoptLatestCodexClientVersion();
 		await registry.refresh(force ? "online" : "online-if-uncached");
 		index = indexModelsByRequestId(
 			gatewayRoutableModels(registry),

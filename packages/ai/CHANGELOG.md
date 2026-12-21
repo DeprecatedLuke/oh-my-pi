@@ -27,6 +27,7 @@
 - Fixed auth-gateway outage errors to show a readable message and honor Retry-After.
 - Fixed request monitors not seeing pi-native gateway stream events.
 - Fixed tools passed directly to a pi-native gateway model arriving without their parameters.
+- Fixed keyless Codex requests overwriting the caller's own authentication headers.
 
 ## [19.8.8] - 2026-12-21
 

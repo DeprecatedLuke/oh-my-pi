@@ -26,6 +26,7 @@ import {
 	USER_AGENT,
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import { parseToolCallArguments, replayableToolCallArguments } from "../utils/tool-call-arguments";
 import { getEnvApiKey } from "../env-api-key";
@@ -4381,8 +4382,10 @@ function createCodexHeaders(
 	routedRequest?: Pick<RequestBody, "model" | "service_tier">,
 ): Headers {
 	const headers = new Headers(initHeaders ?? {});
-	headers.delete("x-api-key");
-	headers.set("Authorization", `Bearer ${accessToken}`);
+	if (accessToken !== NO_AUTH_SENTINEL) {
+		headers.delete("x-api-key");
+		headers.set("Authorization", `Bearer ${accessToken}`);
+	}
 	if (accountId) headers.set(OPENAI_HEADERS.ACCOUNT_ID, accountId);
 	// codex-rs sends the hint on every ChatGPT-OAuth request and WebSocket
 	// handshake; this provider only ever speaks to the Codex backend.
