@@ -24,6 +24,7 @@ const OPTION_TIERS = {
 	stopSequences: "client",
 	maxTokens: "client",
 	prewarm: "client",
+	cacheReplay: "client",
 	reasoning: "client",
 	disableReasoning: "client",
 	forceReasoningOff: "client",
@@ -81,6 +82,7 @@ const OPTION_TIERS = {
 	apiKey: "server",
 	credentialId: "server",
 	oauthIdentity: "server",
+	estimatedPromptTokens: "server",
 	fetch: "server",
 	cwd: "server",
 	providerOptions: "server",
@@ -111,7 +113,6 @@ const OPTION_TIERS = {
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
 	fallbacks: "server",
-	disableServerSideFallback: "server",
 	textVerbosity: "server",
 	// Writes request bodies to the gateway host's disk.
 	dumpRefusals: "server",

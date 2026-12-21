@@ -69,13 +69,15 @@ export interface UserMessageMetrics {
  *
  * Broad English coverage: f-/s-word families and their censored variants,
  * mild swears, intelligence-based insults, body-part insults, British/
- * Australian/Irish slang, religious exclamations, chat acronyms, and
- * frustration interjections. Curated to exclude racial, homophobic, and
- * other identity slurs.
- *
- * Plain lowercase words, matched case-insensitively on word boundaries.
+ * Australian/Irish slang, religious exclamations, and chat acronyms.
+ * Curated to exclude racial, homophobic, and other identity slurs, and
+ * words whose dominant use in a coding corpus is technical rather than
+ * profane (`dummy` data, `blast` radius, config `knob`, `trash` bin,
+ * CRUD, `garbage` files) or plain opinion (`useless`, `awful`, `meh`,
+ * `hate`). Pure frustration interjections (`ugh`, `argh`, `grr`) are
+ * scored as anguish instead.
  */
-export const PROFANITY: readonly string[] = [
+const PROFANITY: readonly string[] = [
 	// f-word family
 	"fuck",
 	"fucks",

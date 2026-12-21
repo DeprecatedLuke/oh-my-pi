@@ -3,6 +3,7 @@ import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText, shakeBlockRanges } from "@oh-my-pi/pi-utils/shake-text";
 import { parseSpillUrl, spillUrl } from "@oh-my-pi/pi-utils/spill-url";
+import * as AIError from "../../error";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
@@ -314,8 +315,11 @@ export function replayPrompts(replay: readonly Message[], options?: ReplayBudget
 }
 
 function contextOverflowError(kind: string, totalBytes: number, maxBytes: number): Error {
-	return new Error(
-		`prompt is too long: ${kind} (${totalBytes} bytes) exceeds Antigravity CLI context budget (${maxBytes} bytes)`,
+	return AIError.attach(
+		new Error(
+			`prompt is too long: ${kind} (${totalBytes} bytes) exceeds Antigravity CLI context budget (${maxBytes} bytes)`,
+		),
+		AIError.create(AIError.Flag.ContextOverflow),
 	);
 }
 

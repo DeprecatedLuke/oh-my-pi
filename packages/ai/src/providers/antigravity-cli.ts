@@ -247,7 +247,8 @@ async function runStep(
 		sandbox: options.agySandbox,
 	};
 	const sessions = options.providerSessionState;
-	const key = sessionKey(options.sessionId ?? "default");
+	const sessionId = options.sessionId ?? "default";
+	const key = sessionKey(sessionId);
 	const cwd = stepOptions.cwd ?? process.cwd();
 	if (sessions) {
 		const existing = sessions.get(key);
@@ -256,7 +257,7 @@ async function runStep(
 				? existing
 				: pooledOneShotMaps.has(sessions)
 					? checkoutOneShotHost(account, cwd, agyToolsKey(context.tools), stepOptions.credentialVersion)
-					: new AgyHost();
+					: new AgyHost({}, { id: sessionId, key, states: sessions });
 		if (host !== existing) sessions.set(key, host);
 		await host.step(model, context, stepOptions, writer);
 		return;
@@ -279,14 +280,19 @@ async function runStep(
 	const isEphemeralOneShot = implicitKey === undefined;
 	implicitKey ??= `request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
-	clearTimeout(retained?.idle);
-	delete retained?.idleSince;
 	const host =
 		retained?.host ??
 		(isEphemeralOneShot
 			? checkoutOneShotHost(account, cwd, agyToolsKey(context.tools), stepOptions.credentialVersion)
 			: new AgyHost());
 	const entry = retained ?? { host };
+	// The host rejects an overlapping step; it must not touch the running request's idle deadline.
+	if (host.hasActiveStep) {
+		await host.step(model, context, stepOptions, writer);
+		return;
+	}
+	clearTimeout(retained?.idle);
+	delete retained?.idleSince;
 	// Register before publishing any terminal event: callers can immediately
 	// start the next stream when toolUse resolves, before our finally runs.
 	implicitSessions.set(implicitKey, entry);
@@ -302,6 +308,13 @@ async function runStep(
 	}
 }
 
+/**
+ * Close and forget an implicit host once its idle deadline passes. A parked
+ * tool renews that deadline until MAX_PENDING_MS, then the host is closed
+ * even if the tool is still unanswered. Closing settles the held call and
+ * stops the process without deleting on-disk history. A stale timer does not
+ * retire a replacement session.
+ */
 function retireWhenIdle(key: string, entry: RetainedHost): void {
 	const idleSince = (entry.idleSince ??= Date.now());
 	entry.idle = setTimeout(() => {

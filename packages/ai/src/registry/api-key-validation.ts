@@ -1,6 +1,11 @@
 import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import systemOneQuestionsFile from "../prompts/judge/systemone.json" with { type: "json" };
+import { judgeQuestions } from "../judgment/question-file";
 import { OpenAIHttpError, ProviderHttpError } from "../error/classes";
 import type { FetchImpl } from "../types";
+
+const VALIDATION_QUESTIONS = judgeQuestions(systemOneQuestionsFile);
 
 type OpenAICompatibleValidationOptions = {
 	provider: string;
@@ -43,6 +48,15 @@ type ModelListValidationOptions = {
 	fetch?: FetchImpl;
 };
 
+type SystemOneValidationOptions = {
+	provider: string;
+	apiKey: string;
+	url: string;
+	model: string;
+	signal?: AbortSignal;
+	fetch?: FetchImpl;
+};
+
 type ErrorEnvelope = {
 	details: string;
 	code: string | undefined;
@@ -76,7 +90,10 @@ async function readErrorEnvelope(response: Response): Promise<ErrorEnvelope> {
 		bodyJson = undefined;
 	}
 	const { code } = OpenAIHttpError.parseEnvelope(bodyJson, details);
-	return { details, code };
+	if (code) return { details, code };
+	const detail = isRecord(bodyJson) ? bodyJson.detail : undefined;
+	const systemOneCode = isRecord(detail) ? detail.error_type : undefined;
+	return { details, code: typeof systemOneCode === "string" ? systemOneCode : undefined };
 }
 
 async function createApiKeyValidationError(
@@ -159,6 +176,38 @@ export async function validateAnthropicCompatibleApiKey(options: AnthropicCompat
 			model: options.model,
 			messages: [{ role: "user", content: "ping" }],
 			max_tokens: 1,
+		}),
+		signal,
+	});
+
+	if (response.ok) {
+		return;
+	}
+
+	throw await createApiKeyValidationError(options.provider, response);
+}
+
+/**
+ * Validate an API key against a System One decisions endpoint.
+ *
+ * Model catalogs are often public, so a key check must exercise inference:
+ * one yes/no question.
+ */
+export async function validateSystemOneApiKey(options: SystemOneValidationOptions): Promise<void> {
+	const timeoutSignal = AbortSignal.timeout(VALIDATION_TIMEOUT_MS);
+	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+	const fetchImpl = options.fetch ?? fetch;
+
+	const response = await fetchImpl(options.url, {
+		method: "POST",
+		headers: {
+			"Content-Type": "application/json",
+			Authorization: `Bearer ${options.apiKey}`,
+		},
+		body: JSON.stringify({
+			model: options.model,
+			state: "API key validation.",
+			questions: { valid: VALIDATION_QUESTIONS.valid },
 		}),
 		signal,
 	});
