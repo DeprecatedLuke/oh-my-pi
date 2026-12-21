@@ -113,9 +113,13 @@ export interface PickedModel {
 const RETRY_BACKOFF_MAX_DELAY_MS = 8_000;
 const RETRY_BACKOFF_JITTER_RATIO = 0.25;
 
-/** Calculates capped exponential retry delay with downward jitter. */
-export function calculateRetryBackoffDelayMs(baseDelayMs: number, attempt: number): number {
-	const cappedDelayMs = Math.min(Math.max(0, baseDelayMs) * 2 ** Math.max(0, attempt - 1), RETRY_BACKOFF_MAX_DELAY_MS);
+/** Calculates capped exponential retry delay with downward jitter; `maxDelayMs` caps the growth (default 8s). */
+export function calculateRetryBackoffDelayMs(
+	baseDelayMs: number,
+	attempt: number,
+	maxDelayMs = RETRY_BACKOFF_MAX_DELAY_MS,
+): number {
+	const cappedDelayMs = Math.min(Math.max(0, baseDelayMs) * 2 ** Math.max(0, attempt - 1), maxDelayMs);
 	const jitter = 1 - Math.random() * RETRY_BACKOFF_JITTER_RATIO;
 	return cappedDelayMs * jitter;
 }

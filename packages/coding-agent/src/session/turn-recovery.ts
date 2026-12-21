@@ -34,7 +34,14 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	minimumSupportedEffort,
 } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import {
+	formatDuration,
+	isUnexpectedSocketCloseMessage,
+	logger,
+	prompt,
+	sleepLong,
+	sleepUntil,
+} from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
@@ -148,6 +155,13 @@ const MALFORMED_FUNCTION_CALL_MAX_RETRIES = 3;
 const SCHEMA_ENFORCEMENT_MAX_RETRIES = 3;
 const STREAM_STALL_CONTINUE_MAX_RETRIES = 3;
 const GENERIC_ABORT_MAX_RETRIES = 2;
+/**
+ * An auth-gateway outage (its pod restarting, an ingress with no upstream) fails every
+ * model alike and clears on its own: it is retried on a time window, not `retry.maxRetries`,
+ * with backoff growing to {@link GATEWAY_OUTAGE_MAX_BACKOFF_MS}.
+ */
+const GATEWAY_OUTAGE_WINDOW_MS = 5 * 60_000;
+const GATEWAY_OUTAGE_MAX_BACKOFF_MS = 30_000;
 const SIBLING_UNBLOCK_BUFFER_MS = 1_000;
 /** Bounds best-effort usage-limit bookkeeping so a stalled report or sibling probe cannot hold the terminal agent_end event. */
 const USAGE_LIMIT_BOOKKEEPING_TIMEOUT_MS = 3_000;
@@ -180,6 +194,15 @@ const GENERIC_ABORT_MESSAGES: Record<string, true> = {
 	"The operation was aborted": true,
 	"The operation was aborted.": true,
 };
+
+/**
+ * Whether `message` failed with one of {@link GENERIC_ABORT_MESSAGES}. Some providers
+ * report it as a stringified error, `"Error: Request was aborted"`.
+ */
+function isGenericAbort(message: AssistantMessage): boolean {
+	const errorMessage = message.errorMessage?.trim().replace(/^Error:\s*/i, "");
+	return errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, errorMessage);
+}
 
 function hasNonWhitespace(value: string): boolean {
 	return NON_WHITESPACE_RE.test(value);
@@ -513,6 +536,8 @@ export class TurnRecovery {
 	/** Fallback candidates the context-fit guard skipped while handling the current retryable error. */
 	#contextFitRejections: string[] = [];
 	#genericAbortStreak = 0;
+	/** The current saga's auth-gateway outage: when it began and how many of its attempts it caused. */
+	#gatewayOutage: { startedAtMs: number; attempts: number } | undefined;
 	/**
 	 * Selectors a classifier refusal has already moved off in the current retry saga; see the walk
 	 * bound below. Cleared in `resolveRetry()`, which every end of a saga goes through (an answer,
@@ -1198,6 +1223,7 @@ export class TurnRecovery {
 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
+		this.#gatewayOutage = undefined;
 		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
 		if (this.#retryResolve) {
@@ -2099,9 +2125,7 @@ export class TurnRecovery {
 
 		const id = this.#classifyRetryMessage(message);
 		if (message.stopReason === "aborted" && AIError.is(id, AIError.Flag.Abort)) return true;
-		if (message.errorMessage === undefined || !Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)) {
-			return false;
-		}
+		if (!isGenericAbort(message)) return false;
 
 		message.errorId = AIError.create(AIError.Flag.Abort);
 		return true;
@@ -2241,8 +2265,7 @@ export class TurnRecovery {
 	 */
 	classifyResolvedInterruptedToolTurn(message: AssistantMessage): "reasonless-abort" | "stream-stall" | undefined {
 		const id = this.#classifyRetryMessage(message);
-		const genericAbort =
-			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage);
+		const genericAbort = isGenericAbort(message);
 		const reasonlessAbort =
 			(message.stopReason === "aborted" || message.stopReason === "error") &&
 			!this.#host.abortInProgress() &&
@@ -3026,6 +3049,12 @@ export class TurnRecovery {
 			refusalWalk?: boolean;
 			/** The retry policy retries the failed model if this hop does not switch. */
 			sameModelRetryAvailable?: boolean;
+			/**
+			 * Cooldown is advisory: when no same-model retry follows, walk cooling candidates after
+			 * the available ones instead of ending the turn. Withheld once the retry budget is spent,
+			 * so chains naming each other cannot alternate through budget resets.
+			 */
+			cooldownLastResort?: boolean;
 		},
 	): Promise<boolean> {
 		const latestAssistant = options?.preserveFailedTurn
@@ -3056,9 +3085,19 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
+		// A cooldown recorded by another session (e.g. a transient timeout on the only chain
+		// entry) must not strand this one when a long usage-limit wait would end the turn.
+		const lastResort = options?.cooldownLastResort === true && options.sameModelRetryAvailable !== true;
+		const available: Array<{ role: string; selectors: RetryFallbackSelector[] }> = [];
+		const cooling: Array<{ role: string; selectors: RetryFallbackSelector[] }> = [];
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
-			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
-				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
+			const candidates = this.findRetryFallbackCandidates(role, currentSelector, undefined, options);
+			const suppressed = candidates.filter(selector => this.isRetryFallbackSelectorSuppressed(selector));
+			available.push({ role, selectors: candidates.filter(selector => !suppressed.includes(selector)) });
+			if (lastResort) cooling.push({ role, selectors: suppressed });
+		}
+		for (const { role, selectors } of [...available, ...cooling]) {
+			for (const selector of selectors) {
 				// A refusal walk visits any one model at most once per turn. Without this a
 				// pair of chains naming each other alternates: each hop is a model the walk
 				// has already been refused on, and the budget no longer stops it.
@@ -3251,6 +3290,7 @@ export class TurnRecovery {
 		const id = this.#classifyRetryMessage(message);
 		if (AIError.is(id, AIError.Flag.Abort) || AIError.is(id, AIError.Flag.UserInterrupt)) return false;
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit))) return false;
+		if (AIError.isAuthGatewayOutage(message.errorMessage)) return false;
 		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).
 		const contextWindow = model.contextWindow ?? 0;
 		const textAmbiguousOverflow = AIError.isTextAmbiguousContextOverflow(id, message, contextWindow);
@@ -3450,6 +3490,7 @@ export class TurnRecovery {
 		if (this.#retryAttempt === 0) {
 			this.#genericAbortStreak = 0;
 			this.#retryCancelRequested = false;
+			this.#gatewayOutage = undefined;
 			this.#retryContinuation++;
 		}
 		this.#retryAttempt++;
@@ -3489,12 +3530,22 @@ export class TurnRecovery {
 				: schemaEnforcementFailure
 					? Math.min(retrySettings.maxRetries, SCHEMA_ENFORCEMENT_MAX_RETRIES)
 					: retrySettings.maxRetries;
+		// A gateway outage spends its own time window, not the attempt budget; once
+		// the gateway answers again, only the other errors count against the budget.
+		const gatewayOutage = AIError.isAuthGatewayOutage(errorMessage);
+		if (gatewayOutage) {
+			this.#gatewayOutage ??= { startedAtMs: Date.now(), attempts: 0 };
+			this.#gatewayOutage.attempts++;
+		}
+		const gatewayOutageElapsedMs = this.#gatewayOutage ? Date.now() - this.#gatewayOutage.startedAtMs : 0;
+		const budgetAttempt = this.#retryAttempt - (this.#gatewayOutage?.attempts ?? 0);
 		// The transport already spent this model's retry budget on the status:
 		// no same-model replay, but the fallback chain still gets its turn.
 		const transportRetriesExhausted = AIError.is(id, AIError.Flag.RetriesExhausted);
+		const gatewayOutageExhausted = gatewayOutage && gatewayOutageElapsedMs >= GATEWAY_OUTAGE_WINDOW_MS;
 		const retryBudgetExhausted =
 			transportRetriesExhausted ||
-			this.#retryAttempt > maxRetries ||
+			(gatewayOutage ? gatewayOutageExhausted : budgetAttempt > maxRetries) ||
 			this.#genericAbortStreak > GENERIC_ABORT_MAX_RETRIES;
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		const oldProviderLimitFor = (model: Model | undefined): boolean =>
@@ -3529,7 +3580,16 @@ export class TurnRecovery {
 		let parsedRetryAfterMs = staleUsageLimit ? undefined : this.#parseRetryAfterMsFromError(errorMessage);
 		let delayMs = staleOpenAIResponsesReplayError
 			? 0
-			: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, this.#retryAttempt);
+			: gatewayOutage
+				? Math.min(
+						calculateRetryBackoffDelayMs(
+							retrySettings.baseDelayMs,
+							this.#gatewayOutage?.attempts ?? 1,
+							GATEWAY_OUTAGE_MAX_BACKOFF_MS,
+						),
+						Math.max(0, GATEWAY_OUTAGE_WINDOW_MS - gatewayOutageElapsedMs),
+					)
+				: calculateRetryBackoffDelayMs(retrySettings.baseDelayMs, budgetAttempt);
 		// Transient rate/concurrency caps stay on the same credential, but must
 		// honor their reason-specific windows. The default exponential base
 		// (≈500ms, capped at 8s) otherwise re-hits the cap and burns the retry
@@ -3897,6 +3957,7 @@ export class TurnRecovery {
 				allowModelFallback &&
 				retrySettings.modelFallback &&
 				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
+				!AIError.isAuthGatewayOutage(errorMessage) &&
 				!staleUsageLimit &&
 				!thinkingLoop &&
 				!sameModelSteerReplay &&
@@ -3931,6 +3992,7 @@ export class TurnRecovery {
 						refusalWalk: classifierRefusal,
 						preserveFailedTurn,
 						wrapAround: longUsageLimitFallback,
+						cooldownLastResort: !retryBudgetExhausted,
 						// Deferring a chain candidate only pays when the code below makes
 						// another attempt on this model that can succeed. Each term is a
 						// branch below that, with no switch, ends the turn instead (a spent
@@ -4038,12 +4100,16 @@ export class TurnRecovery {
 			if (!switchedModel && !switchedCredential) {
 				const attempt = this.#retryAttempt - 1;
 				// A transport-exhausted failure was never retried here; its own message already says what happened.
+				const outageTerminal = gatewayOutageExhausted
+					? `Auth gateway still unavailable after ${formatDuration(gatewayOutageElapsedMs)} (${attempt} ${attempt === 1 ? "retry" : "retries"}): ${terminalError}`
+					: undefined;
 				message.errorMessage =
-					transportRetriesExhausted && attempt === 0
+					outageTerminal ??
+					(transportRetriesExhausted && attempt === 0
 						? terminalError
-						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`;
+						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalError}`);
 				await this.#closeRetrySaga(
-					{ success: false, attempt, finalError: withFitSkipped(terminalError) },
+					{ success: false, attempt, finalError: withFitSkipped(outageTerminal ?? terminalError) },
 					{ terminalTurn: message, retryErrors: { status: "superseded" } },
 				);
 				return false;
@@ -4135,7 +4201,7 @@ export class TurnRecovery {
 		await this.#host.emitSessionEvent({
 			type: "auto_retry_start",
 			attempt: this.#retryAttempt,
-			maxAttempts: maxRetries,
+			maxAttempts: gatewayOutage ? Math.max(maxRetries, this.#retryAttempt) : maxRetries,
 			delayMs,
 			errorMessage,
 			errorId: message.errorId,

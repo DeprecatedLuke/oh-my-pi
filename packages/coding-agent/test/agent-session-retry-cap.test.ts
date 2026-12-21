@@ -1813,6 +1813,92 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	describe("auth-gateway outage", () => {
+		const OUTAGE: MockResponse = { stopReason: "error", errorMessage: "auth-gateway 503: Service Unavailable" };
+		const OUTAGE_SETTINGS = { "retry.baseDelayMs": 500, "retry.maxRetries": 2 };
+
+		it("waits out a restart with growing backoff past retry.maxRetries, then succeeds", async () => {
+			const { session, requested, events } = await run({
+				settings: OUTAGE_SETTINGS,
+				replies: ({ n }) => (n <= 6 ? OUTAGE : { content: ["gateway back"] }),
+			});
+
+			expect(requested).toHaveLength(7);
+			const delays = events("auto_retry_start").map(event => event.delayMs);
+			expect(delays).toHaveLength(6);
+			for (let i = 1; i < delays.length; i++) expect(delays[i]).toBeGreaterThan(delays[i - 1]);
+			// Past the 8s cap ordinary errors back off to.
+			expect(delays.at(-1)).toBeGreaterThan(8_000);
+			expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
+			expect(lastAssistant(session).content).toContainEqual({ type: "text", text: "gateway back" });
+		});
+
+		it("honours the gateway's Retry-After", async () => {
+			const { requested, events } = await run({
+				settings: OUTAGE_SETTINGS,
+				replies: [{ ...OUTAGE, errorMessage: `${OUTAGE.errorMessage} retry-after-ms=20000` }, { content: ["ok"] }],
+			});
+
+			expect(requested).toHaveLength(2);
+			expect(events("auto_retry_start").map(event => event.delayMs)).toEqual([20_000]);
+		});
+
+		it("surfaces a terminal error once the outage window is spent", async () => {
+			const { session, requested, events } = await run({ settings: OUTAGE_SETTINGS, replies: [OUTAGE] });
+
+			const waited = events("auto_retry_start").reduce((total, event) => total + event.delayMs, 0);
+			expect(waited).toBeGreaterThan(290_000);
+			expect(waited).toBeLessThanOrEqual(300_000);
+			expect(requested.length).toBeGreaterThan(OUTAGE_SETTINGS["retry.maxRetries"] + 1);
+			expect(lastAssistant(session).errorMessage).toStartWith("Auth gateway still unavailable after");
+			expect(events("auto_retry_end")).toEqual([
+				expect.objectContaining({
+					success: false,
+					finalError: expect.stringContaining("auth-gateway 503: Service Unavailable"),
+				}),
+			]);
+		});
+
+		it("stops waiting when the user cancels the retry", async () => {
+			const { session, requested, events } = retrySession({
+				settings: OUTAGE_SETTINGS,
+				replies: [OUTAGE],
+				clock: false,
+			});
+			// Keep the harness clock advancing for the elapsed backoffs.
+			const wait = mockSchedulerWaitWithClock();
+			const advance = wait.getMockImplementation();
+			if (!advance) throw new Error("Expected the harness scheduler clock");
+			const backoffs: number[] = [];
+			const hanging = Promise.withResolvers<void>();
+			wait.mockImplementation(async (delayMs, options) => {
+				const signal = options?.signal;
+				if (delayMs >= 100 && signal) {
+					backoffs.push(delayMs);
+					// The first two backoffs elapse; the third hangs until cancelled.
+					if (backoffs.length === 3) {
+						hanging.resolve();
+						const cancelled = Promise.withResolvers<never>();
+						signal.addEventListener("abort", () => cancelled.reject(signal.reason), { once: true });
+						await cancelled.promise;
+					}
+				}
+				return advance(delayMs, options);
+			});
+
+			const prompting = turn(session, "Go");
+			await hanging.promise;
+			session.abortRetry();
+			await prompting;
+
+			expect(requested).toHaveLength(3);
+			expect(backoffs).toHaveLength(3);
+			expect(events("auto_retry_end")).toEqual([
+				expect.objectContaining({ success: false, finalError: "Retry cancelled" }),
+			]);
+		});
+	});
+
 	it.each([
 		["sub", 2, 1],
 		["main", 2, 0],
@@ -1858,6 +1944,19 @@ describe("AgentSession retry delay cap", () => {
 		expect(events("retry_fallback_applied")).toEqual([]);
 		expect(lastAssistant(session).errorMessage).toBe("Retry budget exhausted after 2 retries: Request was aborted");
 		expect(session.isRetrying).toBe(false);
+	});
+
+	it("retries an empty turn whose provider reports the abort as a stringified error", async () => {
+		const { session, events } = await run({
+			replies: [{ stopReason: "error", errorMessage: "Error: Request was aborted" }, { content: ["recovered"] }],
+			settings: TRANSIENT,
+		});
+
+		expect(events("auto_retry_start")).toHaveLength(1);
+		expect(lastAssistant(session)).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: "recovered" }],
+		});
 	});
 
 	it("does not retry reasonless aborted turns that have partial content", async () => {

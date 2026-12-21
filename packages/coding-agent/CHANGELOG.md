@@ -45,6 +45,9 @@
 - Fixed secrets from dotenv files read in a session being sent to the model unredacted after resuming or forking it later.
 - Fixed security scans, vibe workers and already running subagents not redacting secrets you name or paste.
 - Fixed repeated `reasoning_extraction` refusals being retried until the retry budget ran out.
+- Fixed auth-gateway outages switching models or ending the turn early; the same model is retried for up to 5 minutes.
+- Fixed turns ending on a long usage limit when the only fallback models were cooling down.
+- Fixed empty turns that fail with `Error: Request was aborted` not being retried.
 
 ## [19.8.8] - 2026-12-21
 
