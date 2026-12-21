@@ -27,6 +27,7 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { withIsolatedAntigravitySession } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
@@ -1076,6 +1077,23 @@ async function requestRemoteSummary(
 	return remote.summary;
 }
 
+/**
+ * Runs a local summarization one-shot with a fresh `providerSessionState` and
+ * unique `sessionId` when `model.api === "antigravity-acp"`, disposing every
+ * created state in `finally`. One-shot summary prompts carry a single synthetic
+ * user message with no tools (and split-turn compaction runs history +
+ * turn-prefix summaries concurrently); sharing the live session's `AgyHost`
+ * would clobber its conversation ledger and collide on in-flight requests.
+ */
+function withIsolatedCompactionAcpSession<T>(
+	model: Model,
+	oneshotKind: string,
+	options: SummaryOptions | undefined,
+	run: (sessionOverrides: Pick<SimpleStreamOptions, "sessionId" | "providerSessionState">) => Promise<T>,
+): Promise<T> {
+	return withIsolatedAntigravitySession(model, `compact:${oneshotKind}`, options, run);
+}
+
 /** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
 function completeSummaryPrompt(
 	promptText: string,
@@ -1086,31 +1104,32 @@ function completeSummaryPrompt(
 	options: SummaryOptions | undefined,
 	oneshotKind: string,
 ): Promise<AssistantMessage> {
-	return instrumentedCompleteSimple(
-		model,
-		{
-			systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
-			messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
-		},
-		{
-			maxTokens,
-			signal,
-			apiKey,
-			reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
-			initiatorOverride: options?.initiatorOverride,
-			metadata: options?.metadata,
-			fetch: options?.fetch,
-			sessionId: options?.sessionId,
-			promptCacheKey: options?.promptCacheKey,
-			providerSessionState: options?.providerSessionState,
-			codexCompaction: localCodexCompaction(options),
-		},
-		{
-			telemetry: options?.telemetry,
-			oneshotKind,
-			completeImpl: options?.completeImpl,
-			retry: summaryOneshotRetry(options),
-		},
+	return withIsolatedCompactionAcpSession(model, oneshotKind, options, sessionOverrides =>
+		instrumentedCompleteSimple(
+			model,
+			{
+				systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
+				messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
+			},
+			{
+				maxTokens,
+				signal,
+				apiKey,
+				reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
+				initiatorOverride: options?.initiatorOverride,
+				metadata: options?.metadata,
+				fetch: options?.fetch,
+				promptCacheKey: options?.promptCacheKey,
+				...sessionOverrides,
+				codexCompaction: localCodexCompaction(options),
+			},
+			{
+				telemetry: options?.telemetry,
+				oneshotKind,
+				completeImpl: options?.completeImpl,
+				retry: summaryOneshotRetry(options),
+			},
+		),
 	);
 }
 
@@ -1374,33 +1393,38 @@ async function generateShortSummary(
 			);
 			outcome = { kind: "text", text };
 		} else {
-			const response = await instrumentedCompleteSimple(
+			const response = await withIsolatedCompactionAcpSession(
 				model,
-				{
-					systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
-					messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
-				},
-				{
-					maxTokens,
-					signal,
-					apiKey,
-					// Display-only summary under a 512-token cap: reasoning would consume the
-					// whole budget. The full summary keeps the session's effort.
-					disableReasoning: true,
-					initiatorOverride: options?.initiatorOverride,
-					metadata: options?.metadata,
-					fetch: options?.fetch,
-					sessionId: options?.sessionId,
-					promptCacheKey: options?.promptCacheKey,
-					providerSessionState: options?.providerSessionState,
-					codexCompaction: localCodexCompaction(options),
-				},
-				{
-					telemetry: options?.telemetry,
-					oneshotKind: "compaction_short_summary",
-					completeImpl: options?.completeImpl,
-					retry: summaryOneshotRetry(options),
-				},
+				"compaction_short_summary",
+				options,
+				sessionOverrides =>
+					instrumentedCompleteSimple(
+						model,
+						{
+							systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
+							messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
+						},
+						{
+							maxTokens,
+							signal,
+							apiKey,
+							// Display-only summary under a 512-token cap: reasoning would consume the
+							// whole budget. The full summary keeps the session's effort.
+							disableReasoning: true,
+							initiatorOverride: options?.initiatorOverride,
+							metadata: options?.metadata,
+							fetch: options?.fetch,
+							promptCacheKey: options?.promptCacheKey,
+							...sessionOverrides,
+							codexCompaction: localCodexCompaction(options),
+						},
+						{
+							telemetry: options?.telemetry,
+							oneshotKind: "compaction_short_summary",
+							completeImpl: options?.completeImpl,
+							retry: summaryOneshotRetry(options),
+						},
+					),
 			);
 			switch (response.stopReason) {
 				case "aborted":

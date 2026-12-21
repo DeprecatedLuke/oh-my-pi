@@ -45,6 +45,7 @@ import {
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import { claudeCacheKeepaliveHeldUntil } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
+import { supportsOutputTokenLimit } from "@oh-my-pi/pi-catalog/compat/output-limits";
 import { type PromptCacheRefresh, promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
@@ -223,11 +224,14 @@ function answers(message: AssistantMessage, model: Model<Api>): boolean {
 }
 
 /**
- * Whether replaying the request leaves its cache entry untouched. Anthropic
- * Messages and Converse budget-based reasoning derive a wire budget from
- * `max_tokens`; lowering the cap can change that budget and the cache key.
+ * Whether replaying the request is safe and leaves its cache entry untouched.
+ * Transports that cannot enforce a wire output cap (`supportsOutputTokenLimit`)
+ * would run an unbounded generation on replay; Anthropic Messages and Converse
+ * budget-based reasoning derive a wire budget from `max_tokens`, so lowering
+ * the cap can change that budget and the cache key.
  */
 export function isReplayable(model: Model<Api>, options: SimpleStreamOptions | undefined): boolean {
+	if (!supportsOutputTokenLimit(model)) return false;
 	if (model.api === "anthropic-messages" || model.api === "bedrock-converse-stream") {
 		const reasoningRequested =
 			model.reasoning &&

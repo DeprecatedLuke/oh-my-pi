@@ -21,6 +21,7 @@
 - Tern shows the live `Thinking…` row with Hide Thinking Blocks on, without showing reasoning text or leaving a row in history ([#23830](https://github.com/can1357/oh-my-pi/issues/23830)).
 - In Tern, a `/btw` question asked after a mid-turn aside now appears below it instead of above
 - Fixed a long-running auth gateway staying on an old Codex client version and hiding newer models.
+- Titles, summaries and other side requests on Antigravity CLI no longer disturb the main conversation, and handoffs reuse its prompt cache.
 
 ## [19.8.8] - 2026-12-21
 

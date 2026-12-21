@@ -982,6 +982,23 @@ describe("async speculative compaction", () => {
 			expect(lastCompaction()?.summary).toContain("handoff plan 2");
 			expect(generateHandoffDocument).toHaveBeenCalledTimes(2);
 		});
+
+		it("skips speculative, deferred, and bridge compaction on antigravity-acp models", async () => {
+			model = { ...model, api: "antigravity-acp", provider: "antigravity-cli" } as Model;
+			authStorage.keys.setRuntime("antigravity-cli", "test-key");
+			maintenance = createMaintenance({ methodOrder: ["handoff", "soft"], generateHandoffDocument });
+
+			maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+			await maintenance.speculationCompletion();
+			expect(maintenance.speculationState).toBe("idle");
+
+			expect(defer(THRESHOLD)).toBe(false);
+			expect(maintenance.speculationState).toBe("idle");
+
+			expect(maintenance.bridgeCompactionEstimate(THRESHOLD)).toBeUndefined();
+			expect(await maintenance.startBridgeCompaction()).toBe("failed-unaccepted");
+			expect(generateHandoffDocument).not.toHaveBeenCalled();
+		});
 	});
 });
 

@@ -67,6 +67,58 @@ afterEach(() => {
 });
 
 describe("title generator", () => {
+	it("isolates antigravity-acp title attempts with a request-local providerSessionState and releases it", async () => {
+		const acpModel = {
+			...sonnet(),
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+			id: "gemini-3-flash",
+		} as Model<Api>;
+		const released: string[] = [];
+		const getApiKeySessions: Array<string | undefined> = [];
+		const resolverSessions: Array<string | undefined> = [];
+		const complete = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+			expect(options?.sessionId).toMatch(/^title:/);
+			expect(options?.sessionId).not.toBe("caller-session");
+			expect(options?.providerSessionState).toBeInstanceOf(Map);
+			options?.providerSessionState?.set("antigravity-acp", {
+				close: () => {
+					released.push("close");
+				},
+				releaseSession: async id => {
+					released.push(id);
+				},
+			});
+			return textReply("<title>Isolated ACP Title</title>") as never;
+		});
+
+		const reg = {
+			getAvailable: () => [acpModel],
+			getApiKey: async (_m: Model<Api>, sid?: string) => {
+				getApiKeySessions.push(sid);
+				return "test-key";
+			},
+			getApiKeyForProvider: async () => "test-key",
+			authStorage: { rotateSessionCredential: async () => false },
+			resolver: (_m: Model<Api>, sid?: string) => {
+				resolverSessions.push(sid);
+				return async () => "test-key";
+			},
+		} as never;
+
+		const title = await generateSessionTitle(
+			"Investigate the resolver",
+			reg,
+			tinySettings(acpModel),
+			"caller-session",
+		);
+		expect(title).toBe("Isolated ACP Title");
+		expect(getApiKeySessions).toEqual(["caller-session"]);
+		expect(resolverSessions).toEqual(["caller-session"]);
+		const usedSessionId = complete.mock.calls[0]?.[2]?.sessionId;
+		expect(released).toEqual([usedSessionId!]);
+	});
+
 	it("sends a single user turn without forcing a tool call and returns the marker-wrapped title", async () => {
 		const complete = mockComplete("<title>Structured Title</title>");
 

@@ -2944,12 +2944,25 @@ export class SessionMaintenance {
 		}
 		const model = this.#model;
 		if (!model) return;
-		const method = resolveSpeculationMethod(model, settings, {
+		const method = this.#resolveSpeculationMethod(model, settings);
+		if (!method) return;
+		this.#startSpeculationRun(contextTokens, method);
+	}
+
+	/**
+	 * Speculation method for `model`, or undefined when background speculation cannot share the live
+	 * prompt cache. On `antigravity-acp`, a forked side conversation gets a new agy Conversation ID
+	 * and 0% cache hit, so real compaction reuses the live host instead of speculating in parallel.
+	 */
+	#resolveSpeculationMethod(
+		model: Model,
+		settings: CompactionSettings = this.#compactionSettings,
+	): "remote" | "handoff" | "soft" | undefined {
+		if (model.api === "antigravity-acp") return undefined;
+		return resolveSpeculationMethod(model, settings, {
 			skipRemote: this.#remoteSpeculationFailed(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),
 		});
-		if (!method) return;
-		this.#startSpeculationRun(contextTokens, method);
 	}
 
 	/** Install and launch one background speculation run for `method`. */
@@ -3016,14 +3029,7 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model) return undefined;
 		const methodOrder = resolveCompactionMethodOrder(settings.methodOrder).filter(method => method !== "soft");
-		const method = resolveSpeculationMethod(
-			model,
-			{ ...settings, methodOrder },
-			{
-				skipRemote: this.#remoteSpeculationFailed(model),
-				spotlightAvailable: this.#isSpotlightAvailable(),
-			},
-		);
+		const method = this.#resolveSpeculationMethod(model, { ...settings, methodOrder });
 		return method === "soft" ? undefined : method;
 	}
 
@@ -3103,10 +3109,7 @@ export class SessionMaintenance {
 		if (this.#host.extensionRunner?.hasHandlers("session_before_compact")) return false;
 		const model = this.#model;
 		if (!model) return false;
-		const method = resolveSpeculationMethod(model, settings, {
-			skipRemote: this.#remoteSpeculationFailed(model),
-			spotlightAvailable: this.#isSpotlightAvailable(),
-		});
+		const method = this.#resolveSpeculationMethod(model, settings);
 		if (!method) return false;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		const graceCapTokens = Math.min(
@@ -3167,6 +3170,7 @@ export class SessionMaintenance {
 			const document = await this.#host.generateHandoffDocument(AUTO_HANDOFF_THRESHOLD_FOCUS, {
 				model,
 				autoTriggered: true,
+				speculative: true,
 				signal,
 				...(pendingMessage < 0 ? {} : { messages: liveMessages.slice(0, pendingMessage) }),
 				onAttempt,

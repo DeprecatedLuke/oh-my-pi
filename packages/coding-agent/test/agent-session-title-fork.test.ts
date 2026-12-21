@@ -25,7 +25,7 @@ const CARD_REPLY = '<title nf="nf-md-flask" emoji="🧪" code="FLAKY">Fix flaky 
 const CARD_TITLE = "🧪 FLAKY: Fix flaky park tests";
 
 /** `side` answers side turns: the title fork. */
-interface SessionOptions extends Pick<TestSessionOptions, "settings" | "config" | "modelRegistry"> {
+interface SessionOptions extends Pick<TestSessionOptions, "model" | "settings" | "config" | "modelRegistry"> {
 	main?: MockModelOptions;
 	side?: MockModelOptions;
 }
@@ -33,6 +33,7 @@ interface SessionOptions extends Pick<TestSessionOptions, "settings" | "config" 
 function createSession({
 	main = { responses: [{ content: ["Reading the park tests first."] }] },
 	side = { handler: { content: [CARD_REPLY] } },
+	model,
 	settings,
 	config,
 	modelRegistry,
@@ -40,6 +41,7 @@ function createSession({
 	const sideModel = createMockModel(side);
 	const { session, mock } = harness.create({
 		mock: main,
+		model,
 		modelRegistry,
 		// The default `nf+emoji` follows the global theme's symbol preset, which an
 		// earlier file in the suite can leave on nerd glyphs; the card under test is emoji.
@@ -362,5 +364,23 @@ describe("AgentSession auto-titling", () => {
 		expect(target.sessionName).toBe("Tokenizer TypeError");
 		expect(titleInputs).toHaveLength(replies.length);
 		expect(titleInputs.at(-1)).toContain("TypeError thrown by the tokenizer");
+	});
+
+	it("skips title forking and falls back to the title model on antigravity-acp", async () => {
+		harness.authStorage.keys.setRuntime("antigravity-cli", "test-key");
+		const { target, side } = createSession({
+			model: { ...createMockModel().model, api: "antigravity-acp", provider: "antigravity-cli" } as ai.Model,
+			main: {
+				responses: [{ content: ["Reading the park tests first."] }],
+			},
+			settings: { "title.icons": "boring" },
+		});
+		const titleInputs = stubTitleModel("<title>Fix flaky park tests</title>");
+
+		await promptTitled(target, FIRST_MESSAGE);
+
+		expect(side.calls).toHaveLength(0);
+		expect(titleInputs).toEqual([`<user>\n${FIRST_MESSAGE}\n</user>`]);
+		expect(target.sessionName).toBe("Fix flaky park tests");
 	});
 });

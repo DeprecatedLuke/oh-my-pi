@@ -14747,7 +14747,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#titleGenerationInFlightFor === sessionId) return false;
 		input.tried = true;
 		this.#deferredTitle = { sessionId, declined: false, replied: false, words: 0 };
-		if (this.#cardsAutoTitles() && this.model !== undefined) this.#forkTitle(input);
+		// Forking an antigravity-acp conversation cannot share the live prompt cache,
+		// so fall back to the title model instead of cold-replaying the transcript.
+		if (this.#cardsAutoTitles() && this.model !== undefined && this.model.api !== "antigravity-acp")
+			this.#forkTitle(input);
 		else this.#titleWithTitleModel(input);
 		return true;
 	}

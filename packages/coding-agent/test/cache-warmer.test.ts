@@ -331,6 +331,25 @@ describe("cache warming scheduling math", () => {
 			baseUrl: "https://example.invalid",
 		});
 		expect(isReplayable(openai, { reasoning: Effort.High })).toBe(true);
+		expect(isReplayable({ ...openai, omitMaxOutputTokens: true }, { reasoning: Effort.High })).toBe(false);
+
+		const codex = makeModel<"openai-codex-responses">({
+			id: "gpt-6.3-astra",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+		});
+		expect(isReplayable(codex, { reasoning: Effort.High })).toBe(false);
+		expect(isReplayable(codex, undefined)).toBe(false);
+
+		const antigravity = makeModel<"antigravity-acp">({
+			id: "gemini-4-neon",
+			api: "antigravity-acp",
+			provider: "antigravity-cli",
+			baseUrl: "https://antigravity.google",
+		});
+		expect(isReplayable(antigravity, { reasoning: Effort.High })).toBe(false);
+		expect(isReplayable(antigravity, undefined)).toBe(false);
 	});
 });
 

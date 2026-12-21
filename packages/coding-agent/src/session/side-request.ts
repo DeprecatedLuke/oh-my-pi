@@ -15,6 +15,7 @@ import {
 	type ToolChoice,
 	type UserMessage,
 } from "@oh-my-pi/pi-ai";
+import { withIsolatedAntigravitySession } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -138,11 +139,18 @@ export async function completeSideRequest(
 			toolChoice: request.toolChoice,
 			temperature: request.temperature,
 		};
-		const response = await instrumentedCompleteSimple(
+		const preparedOptions = options.prepareStreamOptions?.(streamOptions, model.provider) ?? streamOptions;
+		const response = await withIsolatedAntigravitySession(
 			model,
-			context,
-			options.prepareStreamOptions?.(streamOptions, model.provider) ?? streamOptions,
-			{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
+			`side:${request.oneshotKind}`,
+			preparedOptions,
+			sessionOverrides =>
+				instrumentedCompleteSimple(
+					model,
+					context,
+					{ ...preparedOptions, ...sessionOverrides },
+					{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
+				),
 		);
 		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response, request.prompt);

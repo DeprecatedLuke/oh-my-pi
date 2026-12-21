@@ -23,7 +23,14 @@ import {
 	type TextBackend,
 	TextJudge,
 } from "@oh-my-pi/pi-ai";
-import type { ImageContent, Usage } from "@oh-my-pi/pi-ai/types";
+import type {
+	AssistantMessage,
+	ImageContent,
+	ProviderSessionState,
+	SimpleStreamOptions,
+	Usage,
+} from "@oh-my-pi/pi-ai/types";
+import * as streamModule from "@oh-my-pi/pi-ai/stream";
 import { ConfigurationError, ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv } from "./helpers";
@@ -1634,6 +1641,138 @@ describe("chat judgment backend images", () => {
 			expect(requests).toHaveLength(1);
 		} finally {
 			fetchSpy.mockRestore();
+		}
+	});
+});
+
+describe("chat judgment backend antigravity-acp session isolation", () => {
+	const agyModel = model("gemini-2.5-flash", "antigravity-acp", "antigravity-cli", "http://127.0.0.1:0");
+	const stdModel = model("gpt-4o-mini", "openai-completions", "openai", "https://api.openai.com/v1");
+	const emptyUsage = {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+
+	function assistantReply(text: string, overrides: Partial<AssistantMessage> = {}): AssistantMessage {
+		return {
+			role: "assistant",
+			content: [{ type: "text", text }],
+			api: agyModel.api,
+			provider: agyModel.provider,
+			model: agyModel.id,
+			usage: emptyUsage,
+			stopReason: "stop",
+			timestamp: Date.now(),
+			...overrides,
+		};
+	}
+
+	it("isolates sessionId and providerSessionState and releases on normal completion", async () => {
+		const captured: Array<SimpleStreamOptions | undefined> = [];
+		const released: string[] = [];
+		const spy = spyOn(streamModule, "completeSimple").mockImplementation(async (_m, _c, opts) => {
+			captured.push(opts);
+			const state: ProviderSessionState = {
+				close() {},
+				releaseSession(sid: string) {
+					released.push(sid);
+				},
+			};
+			opts?.providerSessionState?.set("antigravity-acp", state);
+			return assistantReply("yes");
+		});
+
+		try {
+			const res = await chatTextBackend(agyModel, { apiKey: "k", sessionId: "caller-session" }).complete(
+				{ system: "Judge.", user: "Is it ok?" },
+				{},
+			);
+			expect(res.text).toBe("yes");
+			expect(captured).toHaveLength(1);
+			const isolatedId = captured[0]?.sessionId;
+			expect(isolatedId).toBeDefined();
+			expect(isolatedId).not.toBe("caller-session");
+			expect(isolatedId?.startsWith("judge:")).toBe(true);
+			expect(captured[0]?.providerSessionState).toBeInstanceOf(Map);
+			expect(released).toEqual([isolatedId!]);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("releases isolated session on transient error retry and on thrown error", async () => {
+		const seenSessionIds: string[] = [];
+		const seenMaps: Array<Map<string, ProviderSessionState> | undefined> = [];
+		const released: string[] = [];
+		let attempt = 0;
+
+		const spy = spyOn(streamModule, "completeSimple").mockImplementation(async (_m, _c, opts) => {
+			attempt++;
+			seenSessionIds.push(opts?.sessionId ?? "");
+			seenMaps.push(opts?.providerSessionState);
+			opts?.providerSessionState?.set("antigravity-acp", {
+				close() {},
+				releaseSession(sid: string) {
+					released.push(sid);
+				},
+			});
+			if (attempt === 1) {
+				return assistantReply("", { stopReason: "error", errorMessage: "503 Service Unavailable" });
+			}
+			if (attempt === 2) {
+				return assistantReply("no");
+			}
+			throw new Error("fatal transport failure");
+		});
+
+		try {
+			const res = await chatTextBackend(agyModel, { apiKey: "k", sessionId: "caller-session" }).complete(
+				{ system: "Judge.", user: "Retry me." },
+				{},
+			);
+			expect(res.text).toBe("no");
+			expect(seenSessionIds).toHaveLength(2);
+			expect(seenSessionIds[0]).not.toBe("caller-session");
+			expect(seenSessionIds[1]).not.toBe("caller-session");
+			expect(seenSessionIds[0]).not.toBe(seenSessionIds[1]);
+			expect(seenMaps[0]).not.toBe(seenMaps[1]);
+			expect(released).toEqual(seenSessionIds);
+
+			await expect(
+				chatTextBackend(agyModel, { apiKey: "k", sessionId: "caller-session" }).complete(
+					{ system: "Judge.", user: "Throw." },
+					{},
+				),
+			).rejects.toThrow("fatal transport failure");
+			expect(seenSessionIds).toHaveLength(3);
+			expect(released).toEqual(seenSessionIds);
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
+	it("preserves caller sessionId and omits providerSessionState for non-antigravity-acp models", async () => {
+		const captured: Array<SimpleStreamOptions | undefined> = [];
+		const spy = spyOn(streamModule, "completeSimple").mockImplementation(async (_m, _c, opts) => {
+			captured.push(opts);
+			return assistantReply("yes", { api: stdModel.api, provider: stdModel.provider, model: stdModel.id });
+		});
+
+		try {
+			const res = await chatTextBackend(stdModel, { apiKey: "k", sessionId: "caller-session" }).complete(
+				{ system: "Judge.", user: "Standard model." },
+				{},
+			);
+			expect(res.text).toBe("yes");
+			expect(captured).toHaveLength(1);
+			expect(captured[0]?.sessionId).toBe("caller-session");
+			expect(captured[0]?.providerSessionState).toBeUndefined();
+		} finally {
+			spy.mockRestore();
 		}
 	});
 });
