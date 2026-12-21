@@ -147,7 +147,7 @@ function jobItem(paint: WaitPaint, job: JobSnapshot, term: WaitTermJobs, rowWidt
 			? ""
 			: `${sep(theme)}${theme.fg(job.exitCode === 0 ? "muted" : "error", `exit ${job.exitCode}`)}`;
 	const icon = `${jobIcon(paint, job.status, live)}${exit}`;
-	const type = badge(theme, job.type, STATUS_COLOR[job.status]);
+	const type = badge(theme, job.agentType ?? job.type, STATUS_COLOR[job.status]);
 	const completion =
 		running && job.completionPercent !== undefined
 			? `${sep(theme)}${theme.fg("accent", `${job.completionPercent}%`)}`
@@ -284,7 +284,7 @@ function compactRows(paint: WaitPaint, sorted: readonly JobSnapshot[]): string[]
 		]
 			.filter(Boolean)
 			.join(" ");
-		const lead = `${jobIcon(paint, "running", live)} ${badge(theme, job.type, STATUS_COLOR[job.status])} `;
+		const lead = `${jobIcon(paint, "running", live)} ${badge(theme, job.agentType ?? job.type, STATUS_COLOR[job.status])} `;
 		rows.push(...jobTileRows(theme, jobTile(job, live), width, { lead, meta, full: false }));
 	}
 	const quiet = running - shownWidgets.length;

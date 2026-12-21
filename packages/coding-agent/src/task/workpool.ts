@@ -429,7 +429,7 @@ export class WorkPool {
 				}
 				return this.#settleTurn(agent, batch, result);
 			},
-			{ id: batch.id, agentId: agent.id, ownerId: this.ownerId },
+			{ id: batch.id, agentId: agent.id, agentType: this.policy.agentName, ownerId: this.ownerId },
 		);
 		batch.jobId = jobId;
 		agent.jobId = jobId;

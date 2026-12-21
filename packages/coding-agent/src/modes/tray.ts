@@ -956,7 +956,7 @@ function jobLane(job: AsyncJob, now: number): TapeLane {
 		name,
 		kind: "job",
 		status,
-		meta: `${job.id} · ${job.type}`,
+		meta: `${job.id} · ${job.agentType ?? job.type}`,
 		spans: [
 			{
 				t0: job.startTime,

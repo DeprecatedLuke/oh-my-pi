@@ -588,6 +588,32 @@ interface Nesting {
 	readonly depth: number;
 }
 
+/**
+ * A tool's extracted data as its registered `final` view draws it, under a `Tool: <name>` label;
+ * no rows when the tool has no such view or nothing was extracted.
+ */
+function finalViewRows(cx: RowContext, tool: string, data: readonly unknown[], cp: Line): Line[] {
+	const view = subprocessToolView(tool);
+	if (!view?.final || data.length === 0) return [];
+	const lines: Line[] = [[...cp, seg(`Tool: ${tool}`, "dim")]];
+	for (const line of textLines(view.final(data, cx.expanded))) lines.push([...cp, ...line]);
+	return lines;
+}
+
+/**
+ * The rows of every extension-registered view (all but `yield` and `task`, which draw their own).
+ * A review verdict draws its own block and ends the card, so a plugin tool's data surfaced next to
+ * it (issue-tracker entries a reviewer filed) would otherwise vanish.
+ */
+function reviewExtraRows(cx: RowContext, extracted: Record<string, unknown[]> | undefined, cp: Line): Line[] {
+	const lines: Line[] = [];
+	for (const tool in extracted) {
+		if (tool === "yield" || tool === "task") continue;
+		lines.push(...finalViewRows(cx, tool, extracted[tool]!, cp));
+	}
+	return lines;
+}
+
 /** A settled agent: its status row, then brief, output, artifacts and error. */
 export function resultRows(
 	cx: RowContext,
@@ -665,6 +691,7 @@ export function resultRows(
 	const review = reviewVerdict(yieldRecords(result.extractedToolData?.yield));
 	if (review) {
 		lines.push(...reviewRows(cx, review, cp));
+		lines.push(...reviewExtraRows(cx, result.extractedToolData, cp));
 		return lines;
 	}
 	let custom = false;
@@ -692,11 +719,10 @@ export function resultRows(
 			}
 			continue;
 		}
-		const view = subprocessToolView(tool);
-		if (view?.final && data.length > 0) {
+		const viewRows = finalViewRows(cx, tool, data, cp);
+		if (viewRows.length > 0) {
 			custom = true;
-			lines.push([...cp, seg(`Tool: ${tool}`, "dim")]);
-			for (const line of textLines(view.final(data, cx.expanded))) lines.push([...cp, ...line]);
+			lines.push(...viewRows);
 		}
 	}
 	if (custom && outcome.missingYield) {
@@ -843,6 +869,7 @@ export function progressRows(
 			const review = reviewVerdict(yieldRecords(extracted.yield));
 			if (review) {
 				lines.push(...reviewRows(cx, review, cp));
+				lines.push(...reviewExtraRows(cx, extracted, cp));
 				return lines;
 			}
 		}

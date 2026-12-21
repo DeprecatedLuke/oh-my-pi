@@ -62,7 +62,7 @@ import {
 	formatAdvisorContextPrompt,
 	formatAdvisorMemoryPrompt,
 } from "./advisor/watchdog";
-import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
+import { AsyncJobManager, type AsyncJobManagerApi, forwardAsyncJobChanges } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
 import { loadCapability, reset as resetCapabilities } from "./capability";
@@ -2921,6 +2921,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					maxRunningJobs: () => Math.min(100, cfgAsyncMaxJobs.get(settings)),
 				})
 			: undefined;
+	const unsubscribeAsyncJobChanges = asyncJobManager ? forwardAsyncJobChanges(asyncJobManager, eventBus) : undefined;
 	if (asyncJobManager) {
 		const usagePurpose =
 			(purpose: string): ModelJobWidgetAuthorOptions["onUsage"] =>
@@ -6988,6 +6989,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					}
 					unregisterUnlessParked();
 					unsubscribeCredentialDisabled();
+					unsubscribeAsyncJobChanges?.();
 					unbindSessionEffects?.();
 					restoreProviderToggles?.();
 					unsubscribeMcpNotifications?.();
@@ -7447,6 +7449,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (hasRegistered) unregisterUnlessParked();
 			} else {
 				if (hasRegistered) unregisterUnlessParked();
+				unsubscribeAsyncJobChanges?.();
 				if (asyncJobManager) {
 					if (AsyncJobManager.instance() === asyncJobManager) {
 						AsyncJobManager.setInstance(undefined);

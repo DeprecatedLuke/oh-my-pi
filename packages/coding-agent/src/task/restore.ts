@@ -228,6 +228,6 @@ async function startRevival(
 			}
 			return structuredOutput ? { text, structured: structuredOutput } : text;
 		},
-		{ id, agentId: id, ownerId: ref.parentId },
+		{ id, agentId: id, agentType: agentName, ownerId: ref.parentId },
 	);
 }

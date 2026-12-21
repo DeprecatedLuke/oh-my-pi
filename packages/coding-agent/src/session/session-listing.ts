@@ -1195,7 +1195,33 @@ export async function findMostRecentSession(
 	storage: SessionStorage = new FileSessionStorage(),
 ): Promise<string | null> {
 	const sessions = await scanSessionDir(sessionDir, storage, false);
-	return sessions.find(session => !isForeignSession(session))?.path ?? null;
+	for (const session of sessions) {
+		if (isForeignSession(session)) continue;
+		if (!(await isSubagentSessionFile(session.path, storage))) return session.path;
+	}
+	return null;
+}
+
+/**
+ * A subagent/task transcript lives inside a parent session's artifacts directory
+ * (`<parentSessionFile-without-.jsonl>/<id>.jsonl`), so the parent `.jsonl` is a sibling of
+ * the transcript's own directory. Such a transcript is never a user-resumable session.
+ *
+ * Detection is path-based, not content-based: the `session_init` entry the executor writes
+ * embeds the full system prompt and routinely exceeds the prefix read window (37 KB seen in
+ * the wild), so a fixed-prefix content scan silently misses it. The artifacts-dir invariant is
+ * exact — a top-level session at `<dir>/<ts>_<id>.jsonl` never has a `<dir>.jsonl` sibling — and
+ * it heals breadcrumbs persisted before the breadcrumb-suppression write-side fix.
+ */
+export async function isSubagentSessionFile(
+	sessionFile: string,
+	storage: SessionStorage = new FileSessionStorage(),
+): Promise<boolean> {
+	try {
+		return await storage.exists(`${path.dirname(path.resolve(sessionFile))}.jsonl`);
+	} catch {
+		return false;
+	}
 }
 
 /** Where the conversation of a resumed session file went on (see {@link findSessionContinuation}). */

@@ -480,6 +480,29 @@ describe("proc:// background jobs", () => {
 		}
 	});
 
+	it("tags a task job with the agent it runs in the proc:// listing, its own read and the card details", async () => {
+		const manager = new AsyncJobManager({});
+		const pending = Promise.withResolvers<string>();
+		const id = manager.register("task", "Map the code", () => pending.promise, {
+			id: "Mapper",
+			agentId: "Mapper",
+			agentType: "scout",
+			ownerId: "Main",
+		});
+		const session = toolSession(undefined, manager, { launch: false });
+		try {
+			const proc = new ProcProtocolHandler();
+			const list = await proc.resolve(parseProc(), { session });
+			expect(list.content).toMatch(/^Mapper \[scout\] running up /);
+			expect(list.details?.proc).toMatchObject({ jobs: [{ id, type: "task", agentType: "scout" }] });
+			const single = await proc.resolve(parseProc(id), { session });
+			expect(single.content).toStartWith("Mapper [scout] — running — Map the code");
+		} finally {
+			pending.resolve("done");
+			await manager.dispose();
+		}
+	});
+
 	it("keeps listing jobs and agents when the daemon hangs, flagging agents with no live turn", async () => {
 		const daemonSpy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(
 			stubClient(async () => {

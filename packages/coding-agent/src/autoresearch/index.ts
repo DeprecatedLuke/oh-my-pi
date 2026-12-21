@@ -3,6 +3,7 @@ import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { AsyncJobManager } from "../async/job-manager";
 import type { ExtensionContext, ExtensionFactory } from "../extensibility/extensions";
 import { shouldShowDashboard } from "../ui/apps/autoresearch/model";
 import commandResumeTemplate from "./command-resume.md" with { type: "text" };
@@ -253,6 +254,15 @@ export const createAutoresearchExtension: ExtensionFactory = api => {
 		if (!runtime.autoresearchMode) return;
 		if (ctx.hasPendingMessages()) {
 			runtime.autoResumeArmed = false;
+			return;
+		}
+		// Background jobs still running: don't resume autoresearch yet. Their
+		// completion delivers a follow-up turn whose agent_end re-runs this
+		// handler, so the run resumes once background work has settled. Leave
+		// autoResumeArmed / the pending-run cursor untouched so the resume
+		// intent survives the wait.
+		const jobManager = AsyncJobManager.instance();
+		if (jobManager && (jobManager.getRunningJobs().length > 0 || jobManager.hasPendingDeliveries())) {
 			return;
 		}
 		const { session } = await loadActiveSession(ctx);

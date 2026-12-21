@@ -87,6 +87,8 @@ export interface JobSnapshot {
 	 * on collision, else the job id itself. See {@link AsyncJob.agentId}.
 	 */
 	agentUrlId?: string;
+	/** The agent a task job runs (`scout`, `task`); listings show it in place of `type`. See {@link AsyncJob.agentType}. */
+	agentType?: string;
 	/**
 	 * Whether this job's turn published `<agentUrlId>.md`. False where the job
 	 * body reported that it wrote none, so `agent://` still holds an earlier

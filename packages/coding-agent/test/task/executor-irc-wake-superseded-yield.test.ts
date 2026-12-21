@@ -28,7 +28,7 @@ import { TempDir, untilAborted } from "@oh-my-pi/pi-utils";
 const CHILD = "Child";
 const ACCEPTED = '{"report":"accepted verdict"}';
 const SCHEMA = { type: "object", properties: { report: { type: "string" } }, required: ["report"] };
-const agentDef: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
+const agentDef: AgentDefinition = { name: "scout", description: "test", systemPrompt: "test", source: "bundled" };
 
 describe("IRC wake turn with a yield superseded by a background job result", () => {
 	let tempDir: TempDir;
@@ -162,6 +162,7 @@ describe("IRC wake turn with a yield superseded by a background job result", () 
 		await yielded.promise;
 		const wakeJob = manager.getJob(CHILD);
 		expect(wakeJob?.ownerId).toBe("Parent");
+		expect(wakeJob?.agentType).toBe("scout");
 		const outcome = wakeJob!.promise.then(
 			() => ({ status: wakeJob!.status, text: wakeJob!.resultText ?? "" }),
 			(error: unknown) => ({ status: "failed", text: error instanceof Error ? error.message : String(error) }),

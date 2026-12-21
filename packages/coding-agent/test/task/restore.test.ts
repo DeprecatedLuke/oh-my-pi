@@ -174,6 +174,7 @@ describe("restoreSession (omp --restore)", () => {
 			message: "Cut task",
 			softRequestBudget: 100,
 		});
+		expect(manager.getJob("Cut")?.agentType).toBe("scout");
 		await manager.getJob("Cut")!.promise;
 		await manager.drainDeliveries({ filter: { ownerId: MAIN_AGENT_ID } });
 		expect(delivered).toEqual(["Cut"]);

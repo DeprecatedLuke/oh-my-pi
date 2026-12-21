@@ -28,6 +28,7 @@ function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined):
 		startTime: job.startTime,
 		endTime: job.endTime,
 		agentId: job.agentId,
+		agentType: job.agentType,
 		ownerId: job.ownerId,
 		...(typeof completionPercent === "number" && Number.isFinite(completionPercent) ? { completionPercent } : {}),
 	};

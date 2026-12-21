@@ -234,6 +234,13 @@ export interface AsyncJob {
 	 */
 	agentId?: string;
 	/**
+	 * For `type: "task"` jobs: the subagent type (e.g. "solver", "explore",
+	 * "task") selected via the `agent` parameter. Used to render a more
+	 * informative tag in job listings (e.g. `[solver]` instead
+	 * of the generic `[task]`). Undefined for bash jobs and legacy callers.
+	 */
+	agentType?: string;
+	/**
 	 * Whether this job's turn published the agent's `<agentId>.md` output. A
 	 * follow-up turn that neither yielded nor produced a message result writes
 	 * none, so `agent://<agentId>` still holds an earlier turn's output; job
@@ -436,6 +443,8 @@ export interface AsyncJobRegisterOptions {
 	onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	/** Register the job in queued state; see {@link AsyncJob.queued}. */
 	queued?: boolean;
+	/** Subagent type for task jobs (e.g. "solver", "explore"); see AsyncJob.agentType. */
+	agentType?: string;
 	/** Register the job as backing a foreground call; see {@link AsyncJob.foreground}. */
 	foreground?: boolean;
 	/** The process the job runs; see {@link AsyncJob.process}. */
@@ -867,6 +876,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			process: options?.process,
 			widgetInputs: options?.widgetInputs,
 			queued: options?.queued === true,
+			agentType: options?.agentType,
 			...(options?.foreground ? { foreground: true } : {}),
 			...(options?.deliveryGroup ? { deliveryGroup: options.deliveryGroup } : {}),
 		};

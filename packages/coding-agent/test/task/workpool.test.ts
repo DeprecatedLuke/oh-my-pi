@@ -288,6 +288,7 @@ describe("WorkPool dispatch", () => {
 		// The turn result survives, but the poisoned worker is gone locally and terminal in the registry,
 		// so a later persisted-agent scan must not resurrect it as parked.
 		expect(workpool.batches[0]?.status).toBe("completed");
+		expect(session.asyncJobManager?.getJob(workpool.batches[0]!.jobId)?.agentType).toBe("scout");
 		expect(workpool.agents.length).toBe(0);
 		expect(disposed).toBe(true);
 		expect(AgentRegistry.global().get(workerId)).toMatchObject({ status: "aborted", session: null });

@@ -112,6 +112,13 @@ describe("runtime thread services: async jobs", () => {
 		expect(await probe("deliveries")).toEqual([{ jobId: id, text: "all done", status: "completed", isRow: true }]);
 	});
 
+	it("keeps the agent a worker-registered task job runs, on main and back in the worker", async () => {
+		const manager = newManager();
+		const probe = await startWorker();
+		expect(await probe("registerTask", manager, "WorkerTask", "scout")).toBe("scout");
+		expect(manager.getJob("WorkerTask")?.agentType).toBe("scout");
+	});
+
 	it("keeps handed-off worker output readable from either thread until eviction", async () => {
 		const manager = newManager();
 		const gone = Promise.withResolvers<void>();

@@ -4306,6 +4306,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					{
 						id,
 						agentId: id,
+						agentType: agent.name,
 						ownerId,
 						widgetInputs: createTaskWidgetInputs({
 							manager,

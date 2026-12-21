@@ -47,7 +47,7 @@ function jobRow(cx: PaintContext, job: ProcJob): string {
 					: "success",
 	);
 	const color = job.status === "failed" ? "error" : job.status === "cancelled" ? "warning" : "accent";
-	return `${icon} ${badge(theme, job.type, color)} ${theme.fg("toolOutput", safeText(job.id))} ${theme.fg("dim", safeText(jobLabel(job)))} ${theme.fg("dim", formatDuration(job.durationMs))}`;
+	return `${icon} ${badge(theme, job.agentType ?? job.type, color)} ${theme.fg("toolOutput", safeText(job.id))} ${theme.fg("dim", safeText(jobLabel(job)))} ${theme.fg("dim", formatDuration(job.durationMs))}`;
 }
 
 /** A body quoted under a dim rail: its non-blank lines (3 collapsed, 12 expanded), each cut to 110 cells. */

@@ -126,6 +126,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
 	readonly agentId?: string;
+	readonly agentType?: string;
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -162,6 +163,7 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;
 		this.agentId = wire.agentId;
+		this.agentType = wire.agentType;
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
@@ -360,6 +362,7 @@ export class RemoteAsyncJobManager
 			slug: options?.slug,
 			ownerId: options?.ownerId,
 			agentId: options?.agentId,
+			agentType: options?.agentType,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
 			foreground: options?.foreground,

@@ -2511,7 +2511,8 @@ const COLUMN_WIDTH_MIN = 4;
 function renderJobLine(job: AsyncJobSnapshotItem, now: number): string {
 	const duration = formatDuration(Math.max(0, (job.endTime ?? now) - job.startTime));
 	const status = formatJobStatus(job.status);
-	return `${currentTheme().fg("dim", job.id)} ${currentTheme().fg("dim", `[${job.type}]`)} ${status} ${currentTheme().fg("dim", `(${duration})`)}`;
+	const tag = job.type === "task" && job.agentType && job.agentType !== "task" ? job.agentType : job.type;
+	return `${currentTheme().fg("dim", job.id)} ${currentTheme().fg("dim", `[${tag}]`)} ${status} ${currentTheme().fg("dim", `(${duration})`)}`;
 }
 
 function formatJobStatus(status: AsyncJobSnapshotItem["status"]): string {

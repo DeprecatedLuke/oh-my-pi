@@ -1840,6 +1840,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				agentId,
 				queued: true,
 				ownerId: this.session.getAgentId?.() ?? undefined,
+				agentType: spawnParams.agent,
 				deliveryGroup: options.deliveryGroup,
 				widgetInputs: createTaskWidgetInputs({
 					manager,

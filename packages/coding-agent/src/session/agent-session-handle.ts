@@ -153,6 +153,8 @@ export interface AgentSessionHandle {
 	readonly hindsightActive: boolean;
 	/** Secret obfuscator in force for this session; absent on a proxied cross-thread handle. */
 	readonly obfuscator?: SecretObfuscator;
+	/** Whether the session still owes a background job's delivery; absent on a proxied cross-thread handle. */
+	hasPendingAsyncWork?(): boolean;
 	/** Subscribe to every session event; returns the unsubscribe function. */
 	subscribe(listener: AgentSessionEventListener): () => void;
 	/** Subscribe to authoritative running/idle transitions; returns the unsubscribe function. */

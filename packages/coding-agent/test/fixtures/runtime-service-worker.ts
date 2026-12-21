@@ -108,6 +108,15 @@ const probe: RuntimeProbe = async (op, ...args) => {
 			return true;
 		case "register":
 			return registerBody(manager(args[0]), String(args[1]), args[2] === true);
+		case "registerTask": {
+			const jobs = manager(args[0]);
+			const id = jobs.register("task", "worker task", async () => "ok", {
+				id: String(args[1]),
+				ownerId: "Worker",
+				agentType: String(args[2]),
+			});
+			return jobs.getJob(id)?.agentType;
+		}
 		case "registerOutput": {
 			const jobs = manager(args[0]);
 			const journal = new LineJournal();

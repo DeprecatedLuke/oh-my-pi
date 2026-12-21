@@ -281,6 +281,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"resolvedModelIdentity",
 	]),
 	agent: "agent",
+	agentType: "agent",
 	spawns: "spawns",
 	...fields("id", [
 		"id",

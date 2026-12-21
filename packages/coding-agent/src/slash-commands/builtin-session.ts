@@ -279,7 +279,7 @@ function renderJobsText(session: AgentSession, full: boolean): string {
 		// A spawned subagent's task job takes the agent's id as its id and label: name it once.
 		const agent = row.agent && row.agent.id !== job.id ? ` ${row.agent.id}` : "";
 		rows.push(
-			`${guide}[${job.id}] ${job.type} (${job.status}) — ${formatCoarseDuration((job.endTime ?? now) - job.startTime)}${agent}`,
+			`${guide}[${job.id}] ${job.agentType ?? job.type} (${job.status}) — ${formatCoarseDuration((job.endTime ?? now) - job.startTime)}${agent}`,
 		);
 		// What the job is for leads; full mode follows it with what the command does and the whole command.
 		const lines = full ? [job.intent, job.caption, job.command ?? job.label] : [jobDisplayLabel(job)];

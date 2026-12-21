@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
-import { asyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/async-job-views";
+import { asyncJobSnapshot, asyncJobTree } from "@oh-my-pi/pi-coding-agent/session/async-job-views";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -86,4 +86,19 @@ it("snapshots a running task's completionPercent from its own agent's progress r
 	done.resolve("ok");
 	await manager.waitForAll();
 	expect(asyncJobSnapshot(manager, "main").recent.find(job => job.id === jobId)?.completionPercent).toBeUndefined();
+});
+
+it("names the agent a task job runs while it runs and once it settled", async () => {
+	const manager = new AsyncJobManager({ onJobComplete: () => {} });
+	const done = Promise.withResolvers<string>();
+	const scout = manager.register("task", "Map", () => done.promise, { ownerId: "main", agentType: "scout" });
+	const bash = manager.register("bash", "sleep 60", () => done.promise, { ownerId: "main" });
+
+	const { running } = asyncJobSnapshot(manager, "main");
+	expect(running.find(job => job.id === scout)?.agentType).toBe("scout");
+	expect(running.find(job => job.id === bash)?.agentType).toBeUndefined();
+
+	done.resolve("ok");
+	await manager.waitForAll();
+	expect(asyncJobTree(manager, "main").recent.find(job => job.id === scout)?.agentType).toBe("scout");
 });

@@ -286,6 +286,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[], live 
 			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
 			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
 			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
+			...(current?.agentType ? { agentType: current.agentType } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
 	});
@@ -503,7 +504,7 @@ export function buildJobResult(
 	if (completed.length > 0) {
 		lines.push(`## Completed (${completed.length})\n`);
 		for (const j of completed) {
-			lines.push(`### ${j.id} [${j.type}] — ${j.status}`);
+			lines.push(`### ${j.id} [${j.agentType ?? j.type}] — ${j.status}`);
 			if (j.intent) lines.push(`Intent: ${j.intent}`);
 			lines.push(`Label: ${j.label}`);
 			const handles = taskAgentHandles(j.id, j, j.agentUrlId);
@@ -581,7 +582,7 @@ export function buildJobResult(
 						suffix += job?.outputs ? "; last output time unavailable" : "; no output since launch";
 				}
 			}
-			lines.push(`- \`${j.id}\` [${j.type}] — ${intent}${j.label}${suffix}`);
+			lines.push(`- \`${j.id}\` [${j.agentType ?? j.type}] — ${intent}${j.label}${suffix}`);
 			if (tail?.block) lines.push(tail.block);
 			if (tail?.quietText) lines.push(tail.quietText);
 			if (tail?.alsoNew) lines.push(tail.alsoNew);

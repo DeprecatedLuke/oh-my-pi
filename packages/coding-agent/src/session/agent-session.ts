@@ -4822,6 +4822,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** True while this session owns running background jobs or undelivered results; parking it would cancel them. */
+	hasPendingAsyncWork(): boolean {
+		const manager = this.#asyncJobManager;
+		if (!manager) return false;
+		const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
+		return manager.getRunningJobs(ownerFilter).length > 0 || manager.hasPendingDeliveries(ownerFilter);
+	}
+
 	/**
 	 * Whether a steer is being prepared or waits in the agent queue. The task executor checks this
 	 * at a terminal `yield`: an admitted steer extends the run instead of being replayed after it.

@@ -21,6 +21,8 @@ import { type ReadArgs, registerReadScheme } from "./read";
 export interface ProcJob {
 	readonly id: string;
 	readonly type: string;
+	/** The agent a task job runs, shown in place of `type`. */
+	readonly agentType?: string;
 	readonly status: "running" | "completed" | "failed" | "cancelled";
 	readonly label: string;
 	readonly intent?: string;
@@ -163,7 +165,7 @@ function JobItem(props: { readonly job: ProcJob }): JSXNode {
 	return (
 		<item
 			key={job.id}
-			label={[{ s: "accent", t: job.type }, { t: " " }, { s: "toolOutput", t: safeText(job.id) }]}
+			label={[{ s: "accent", t: job.agentType ?? job.type }, { t: " " }, { s: "toolOutput", t: safeText(job.id) }]}
 			detail={[{ s: "muted", t: safeText(jobLabel(job)) }]}
 			value={[{ s: "muted", t: formatDuration(job.durationMs) }]}
 			tone={jobTone(job.status)}

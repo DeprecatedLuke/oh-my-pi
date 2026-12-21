@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import {
 	type AgentLifecycleApi,
 	AgentLifecycleManager,
@@ -16,6 +17,7 @@ import {
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createTestSession, disposeTestSessions } from "../helpers/t-agent-session-7";
 
 interface SessionStub {
 	session: AgentSession;
@@ -169,6 +171,34 @@ describe("AgentLifecycleManager", () => {
 		expect(registry.get("2-Sub")).toMatchObject({ status: "parked", session: null, sessionFile: "/tmp/2-Sub.jsonl" });
 		expect(stub.disposeCalls()).toBe(1);
 		expect(lifecycle.has("2-Sub")).toBe(true);
+	});
+
+	it("does not park an idle subagent while it owns a running background job, and parks it once the job is done", async () => {
+		const jobs = new AsyncJobManager({});
+		const finish = Promise.withResolvers<string>();
+		const { session } = createTestSession({
+			config: { agentId: "Bg-Sub", agentKind: "sub", asyncJobManager: jobs },
+		});
+		try {
+			const jobId = jobs.register("bash", "long build", () => finish.promise, { ownerId: "Bg-Sub" });
+			registerIdleSub("Bg-Sub", session);
+			lifecycle.adopt("Bg-Sub", { idleTtlMs: 0 });
+
+			await lifecycle.park("Bg-Sub");
+			// Parking disposes the session, which would cancel the job and lose its result.
+			expect(registry.get("Bg-Sub")).toMatchObject({ status: "idle", session });
+			expect(jobs.getRunningJobs({ ownerId: "Bg-Sub" }).map(job => job.id)).toEqual([jobId]);
+
+			finish.resolve("built");
+			await jobs.waitForAll();
+			jobs.acknowledgeDeliveries([jobId]);
+			await lifecycle.park("Bg-Sub");
+			expect(registry.get("Bg-Sub")).toMatchObject({ status: "parked", session: null });
+		} finally {
+			finish.resolve("");
+			await disposeTestSessions();
+			await jobs.dispose();
+		}
 	});
 
 	it("never parks Main or an agent adopted with idleTtlMs <= 0", async () => {

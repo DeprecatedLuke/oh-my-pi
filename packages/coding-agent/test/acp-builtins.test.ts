@@ -501,7 +501,13 @@ describe("ACP builtin slash commands", () => {
 				agents: [{ id: "Worker", parentId: "Main" }],
 				running: [
 					job("j1", "npm install", { ownerId: "Main", startTime: now - 5000 }),
-					job("Worker", "Worker", { type: "task", ownerId: "Main", agentId: "Worker", startTime: now - 4000 }),
+					job("Worker", "Worker", {
+						type: "task",
+						agentType: "scout",
+						ownerId: "Main",
+						agentId: "Worker",
+						startTime: now - 4000,
+					}),
 					job("j3", "cargo build", { ownerId: "Worker", startTime: now - 3000 }),
 				],
 				recent: [
@@ -517,7 +523,7 @@ describe("ACP builtin slash commands", () => {
 			expect(await run("/jobs", runtime)).toEqual(CONSUMED);
 			const lines = output[0].split("\n");
 			expect(lines.slice(lines.indexOf("```text") + 1, lines.lastIndexOf("```"))).toEqual([
-				expect.stringMatching(/^\[Worker\] task \(running\) — \S+$/),
+				expect.stringMatching(/^\[Worker\] scout \(running\) — \S+$/),
 				expect.stringMatching(/^└─ \[j3\] bash \(running\) — \S+$/),
 				"     cargo build",
 				expect.stringMatching(/^\[j1\] bash \(running\)/),

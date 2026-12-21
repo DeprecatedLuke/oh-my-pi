@@ -63,6 +63,8 @@ export interface JobsPanelJob {
 	readonly ownerId?: string;
 	/** Registry id of the subagent a task job runs. */
 	readonly agentId?: string;
+	/** The agent a task job runs, shown in place of `type`. */
+	readonly agentType?: string;
 }
 
 /** Running and recently settled jobs of an agent and its subagents. */
@@ -303,7 +305,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				kind: "job",
 				place: entry,
 				status: job.status,
-				type: job.type,
+				type: job.agentType ?? job.type,
 				age: formatDuration(jobAge(job, at)),
 				label: job.agentId !== undefined && job.intent ? `${job.agentId}: ${job.intent}` : jobTitle(job),
 			};
@@ -388,7 +390,7 @@ function jobTab(
 		badge: age,
 		tone: STATUS_TONE[job.status],
 		aria: `${label}, ${state}, ${age}`,
-		title: [label, job.caption, `${state} · ${job.type} · ${job.id}`].filter(Boolean).join("\n"),
+		title: [label, job.caption, `${state} · ${job.agentType ?? job.type} · ${job.id}`].filter(Boolean).join("\n"),
 		close: cancellable && job.status === "running" ? `Cancel job: ${title}` : undefined,
 	};
 }

@@ -18,12 +18,14 @@
 - Added `retry.cyberFallbackModels` to choose which model takes over when a provider refuses a subagent or advisor turn.
 - Added the `patch` tool, `patch://` URLs, and the `patch-tool` value of `task.isolation.merge`, which store isolated subagent edits as durable patches and apply them to clean repositories.
 - Edits of an aborted or failed isolated task are kept as a recovery patch.
+- Added the `async:jobs:changed` extension event with the number of running background jobs.
 
 ### Changed
 
 - Claude Opus 5.6 and Sonnet 5.6 turns that fail schema enforcement are now discarded and retried at most three times.
 - Attached images are dropped automatically after a snapcompact compaction.
 - Changed refusal fallbacks to apply only to subagents and advisors; the main agent stays on its model.
+- Background task lists (`/jobs`, `proc://`, `wait`) show which agent runs, such as `[scout]`, instead of `[task]`.
 
 ### Fixed
 
@@ -54,6 +56,9 @@
 - Fixed failed assistant turns being sent to the advisor.
 - Fixed advice on a final turn being treated as if the agent were still running.
 - Fixed the advisor objecting to what a project is for, and reporting edits as missing from an outdated transcript.
+- Fixed idle subagents being parked while they still own running background jobs.
+- Fixed `--continue` resuming a subagent transcript.
+- Fixed plugin tool findings missing next to a review verdict in task results.
 
 ## [19.8.8] - 2026-12-21
 
