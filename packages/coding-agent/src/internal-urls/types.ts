@@ -82,9 +82,16 @@ export interface SchemeWritePolicy {
 	 *   returns with `{ create: true }`; the handler has no `write` hook.
 	 * - `handler`: {@link ProtocolHandler.write} performs it (messages, stdin, settings, remote
 	 *   hosts) for `write` and for bash redirects, which deliver a handle's bytes as one
-	 *   write on close; file-editing tools refuse the URL even when it locates a backing file.
+	 *   write on close; file-editing tools refuse the URL even when it locates a backing file,
+	 *   unless {@link SchemeWritePolicy.fileEdits} opts in.
 	 */
 	via: "file" | "handler";
+	/**
+	 * With `via: "handler"`: whole-content `write` still goes through the handler (validation,
+	 * normalization), but `edit`/`ast_edit` patch the file {@link ProtocolHandler.locate} returns
+	 * (file-backed note schemes). Requires a mutable file-backed spec with `locate()`.
+	 */
+	fileEdits?: true;
 	/**
 	 * `text`: model-authored text; `write` strips copied hashline display prefixes and, unless the
 	 * scheme is a `device`, rejects content that ends with a read-truncation notice.
@@ -147,6 +154,8 @@ export interface SchemeSpec {
 	imageQuestion?: true;
 	/** Mistyped spellings are aliases of `scheme://x`: single-slash `scheme:/x` and a path-prefixed `/cwd/scheme://x` (local://). */
 	singleSlashAlias?: true;
+	/** Selector-less reads of the located file start after its leading YAML frontmatter (retrieval-description headers). */
+	hideFrontmatter?: true;
 	write?: SchemeWritePolicy;
 }
 

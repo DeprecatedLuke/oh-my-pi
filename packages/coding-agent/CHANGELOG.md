@@ -19,6 +19,7 @@
 - Added the `patch` tool, `patch://` URLs, and the `patch-tool` value of `task.isolation.merge`, which store isolated subagent edits as durable patches and apply them to clean repositories.
 - Edits of an aborted or failed isolated task are kept as a recovery patch.
 - Added the `async:jobs:changed` extension event with the number of running background jobs.
+- Extension URL schemes can let `edit` patch their files in place (`fileEdits`) and hide YAML frontmatter from reads (`hideFrontmatter`).
 
 ### Changed
 
