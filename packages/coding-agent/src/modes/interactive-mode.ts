@@ -1365,6 +1365,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#pendingSubmission: (SubmittedUserInput & { submittedAt: number }) | undefined;
 	#pendingSubmissionDispose: (() => void) | undefined;
 	#findRefusalAbort?: AbortController;
+	#rewriteAbort?: AbortController;
 	/** Settles the `working` reported when the pending submission was accepted; see {@link holdAcceptedRun}. */
 	#settleAcceptedRun: (() => void) | undefined;
 	#pendingSubmissionPreservesDraft = false;
@@ -7575,6 +7576,24 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	abortFindRefusal(): void {
 		this.#findRefusalAbort?.abort();
+	}
+
+	beginRewrite(): AbortSignal {
+		this.#rewriteAbort?.abort();
+		this.#rewriteAbort = new AbortController();
+		return this.#rewriteAbort.signal;
+	}
+
+	endRewrite(): void {
+		this.#rewriteAbort = undefined;
+	}
+
+	isRewriting(): boolean {
+		return !!this.#rewriteAbort && !this.#rewriteAbort.signal.aborted;
+	}
+
+	abortRewrite(): void {
+		this.#rewriteAbort?.abort();
 	}
 
 	showNewVersionNotification(newVersion: string): void {

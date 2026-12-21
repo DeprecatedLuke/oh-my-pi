@@ -1250,6 +1250,10 @@ export class InputController {
 				safeAbort("find-refusal", () => this.ctx.abortFindRefusal?.());
 				aborted = true;
 			}
+			if (this.ctx.isRewriting?.()) {
+				safeAbort("rewrite", () => this.ctx.abortRewrite?.());
+				aborted = true;
+			}
 			if (aborted) return;
 		}
 

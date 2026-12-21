@@ -14,6 +14,7 @@
 - Added `secrets.modelFiles` to use different secrets files for different models.
 - Added `secrets.revealInTranscript` (on by default) to show redacted words as their original text on your screen only.
 - Added `/find-refusal` and `/find-refusal-stacking` to list redaction patterns for whatever made the model refuse.
+- Added `/rewrite` to edit the current context with the `uncensored` model and continue in a new session.
 
 ### Changed
 
