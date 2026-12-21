@@ -9,6 +9,7 @@
 - `generate_image` now works with only a Stencil login, using Grok Imagine Image 2.0 when no other image provider is available.
 - Mid-turn asides can be minimized to one line with `Alt+S` (`app.btw.fold`) or, in Tern, the minimize button. They also minimize on their own when you send another aside or the agent finishes its turn; a request passed to the agent stays visible
 - In Tern, `Alt+S` also minimizes a `/btw` note when it is newer than the latest aside
+- Added Perl syntax highlighting and structural summaries.
 
 ### Changed
 

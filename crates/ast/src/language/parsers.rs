@@ -36,6 +36,9 @@ pub fn language_json() -> TSLanguage {
 pub fn language_markdown() -> TSLanguage {
 	tree_sitter_md::LANGUAGE.into()
 }
+pub fn language_perl() -> TSLanguage {
+	tree_sitter_perl::LANGUAGE.into()
+}
 pub fn language_python() -> TSLanguage {
 	tree_sitter_python::LANGUAGE.into()
 }

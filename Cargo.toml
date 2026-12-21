@@ -497,6 +497,7 @@ tree-sitter-javascript = "0.25"
 tree-sitter-json = "0.24"
 tree-sitter-lua = "0.5"
 tree-sitter-md = "0.5"
+tree-sitter-perl = { git = "https://github.com/PRRPCHT/tree-sitter-perl-next", tag = "v0.1.0", package = "tree-sitter-perl-next" }
 tree-sitter-python = "0.25"
 tree-sitter-regex = "0.25"
 tree-sitter-ruby = "0.23"

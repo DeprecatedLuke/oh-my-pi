@@ -5944,6 +5944,7 @@ dependencies = [
  "tree-sitter-javascript",
  "tree-sitter-json",
  "tree-sitter-md",
+ "tree-sitter-perl-next",
  "tree-sitter-python",
  "tree-sitter-regex",
  "tree-sitter-ruby",
@@ -9006,6 +9007,15 @@ name = "tree-sitter-md"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-perl-next"
+version = "0.1.0"
+source = "git+https://github.com/PRRPCHT/tree-sitter-perl-next?tag=v0.1.0#58fe2f092295eba509ab91887a2ec27b99d748c4"
 dependencies = [
  "cc",
  "tree-sitter-language",
