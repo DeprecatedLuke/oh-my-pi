@@ -8,13 +8,14 @@
  * land inside a frame's escape sequence; without one they go straight to
  * stdout and identity comes from the environment.
  */
+import { isTerminalHeadless } from "@oh-my-pi/pi-utils/env";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { releaseTerminalOutput } from "@oh-my-pi/pi-utils/terminal-output-guard";
 import { type DetectedTerminal, detectTerminal } from "./caps/detect";
 import type { TerminalCapabilities } from "./contract";
 import type { ProcessTerminalDriver } from "./index";
 import type { TerminalIdentity, TerminalStdinListenerMap } from "./io";
-import { sendNotification, type TerminalNotification } from "./notify";
+import { isNotificationSuppressed, sendNotification, type TerminalNotification } from "./notify";
 
 let active: ProcessTerminalDriver | null = null;
 let restore: (() => Promise<void>) | undefined;
@@ -107,6 +108,17 @@ export function notifyTerminal(message: string | TerminalNotification): void {
 	}
 	const { notify, richNotifications } = environmentTerminal().identity;
 	sendNotification(message, { protocol: notify, rich: richNotifications, env: Bun.env, write: writeTerminalSequence });
+}
+
+/**
+ * Ring the terminal bell (`BEL`) whatever notification protocol the terminal
+ * negotiated: the audible alert for callers that want a bell on every terminal,
+ * including OSC 9/99 ones whose desktop notification is silent. Honors
+ * `PI_NOTIFICATIONS` suppression and stays silent while the terminal is headless.
+ */
+export function ringTerminalBell(): void {
+	if (isNotificationSuppressed(Bun.env) || isTerminalHeadless()) return;
+	writeTerminalSequence("\x07");
 }
 
 /**

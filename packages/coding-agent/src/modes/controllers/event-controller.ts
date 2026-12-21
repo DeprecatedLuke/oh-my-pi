@@ -4,7 +4,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { batch, isSettled, type Signal, signal } from "@oh-my-pi/pi-tui";
-import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { notifyTerminal, ringTerminalBell } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, isRecord, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
@@ -3836,6 +3836,15 @@ export class EventController {
 		// keeps the two notifications mutually exclusive for one settled turn.
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		if (last?.stopReason === "aborted" || last?.stopReason === "error") return;
+
+		// "bell" rings an audible terminal bell on every terminal; "on" sends the
+		// richer desktop notification (which already collapses to a BEL on
+		// bell-only terminals). Both fire only here, where the turn has reached the
+		// user with no background work pending.
+		if (notify === "bell") {
+			ringTerminalBell();
+			return;
+		}
 
 		const sessionName = this.ctx.sessionManager.getSessionName();
 		notifyTerminal({

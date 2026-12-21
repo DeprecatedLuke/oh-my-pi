@@ -1926,7 +1926,7 @@ export const cfgMagicKeyword = Object.fromEntries(
 export const cfgCompletionNotify = register({
 	id: "completion.notify",
 	type: "enum",
-	values: ["on", "off"] as const,
+	values: ["on", "off", "bell"] as const,
 	default: "on",
 	ui: {
 		tab: "interaction",
