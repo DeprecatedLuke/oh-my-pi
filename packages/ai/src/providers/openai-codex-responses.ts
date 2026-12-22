@@ -251,6 +251,8 @@ export interface OpenAICodexCompactionBody extends CodexLiteShapedBody {
 /** Transport controls for a provider-native Codex V2 compaction stream. */
 export interface OpenAICodexCompactionStreamOptions extends OpenAICodexResponsesOptions {
 	apiKey: string;
+	/** Open a dedicated disposable WebSocket so background compaction never collides with live turns. */
+	isolateCompactionTransport?: boolean;
 }
 
 /** Inputs for synthesizing Codex request identity outside the normal stream path. */
@@ -1373,11 +1375,20 @@ function createCodexRequestContext(
 		websocketState.modelsEtag = sharedWebsocketState.modelsEtag;
 	}
 	const metadataSessionId = transportSessionId ?? crypto.randomUUID();
-	const metadataSession = getOrCreateCodexMetadataSessionState(metadataSessionId, providerSessionState);
 	const compaction = options?.codexCompaction;
+	const standaloneCompaction = compaction?.phase === "standalone_turn";
+	const sharedMetadataSession = getOrCreateCodexMetadataSessionState(metadataSessionId, providerSessionState);
+	const metadataSession: CodexMetadataSessionState =
+		isolatedTransportState && standaloneCompaction
+			? {
+					sessionId: sharedMetadataSession.sessionId,
+					threadId: sharedMetadataSession.threadId,
+					windowId: sharedMetadataSession.windowId,
+					turnStates: new Map(),
+				}
+			: sharedMetadataSession;
 	const requestKind: OpenAICodexRequestKind = compaction ? "compaction" : "turn";
 	const startNewTurn = resolveCodexStartNewTurn(metadataSession, requestKind, compaction, contextOptions.startNewTurn);
-	const standaloneCompaction = compaction?.phase === "standalone_turn";
 	clearCodexTurnStatesForNewTurn(metadataSession, startNewTurn, compaction);
 	// Standalone compaction owns a throwaway turn. Every live cell is isolated by
 	// the same credential/backend/model/Lite key as its transport session.
@@ -1641,7 +1652,7 @@ export async function openCodexCompactionEventStream(
 	options: OpenAICodexCompactionStreamOptions,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const requestSetup = createRequestSetup(options);
-	let requestContext: CodexRequestContext;
+	let requestContext: CodexRequestContext | undefined;
 	let initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
 		requestBodyForState: RequestBody;
@@ -1649,11 +1660,12 @@ export async function openCodexCompactionEventStream(
 	};
 	try {
 		requestContext = createCodexRequestContext(model, toCodexRequestBody(body), options, {
-			isolateCompactionTransport: false,
+			isolateCompactionTransport: options.isolateCompactionTransport === true,
 		});
 		initial = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 	} catch (error) {
 		requestSetup.requestAbortController.abort();
+		requestContext?.isolatedTransportState?.close();
 		throw error;
 	}
 
@@ -1732,6 +1744,7 @@ async function* streamCodexCompactionEvents(
 			requestContext.turnState.value = previousTurnState;
 			if (websocketState) websocketState.modelsEtag = previousModelsEtag;
 		}
+		requestContext.isolatedTransportState?.close();
 	}
 }
 

@@ -153,7 +153,7 @@ export class SessionHandoff {
 			const requestSessionId = reuseLiveSession ? cacheSessionId : `${cacheSessionId}:side:${Snowflake.next()}`;
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,
-				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal),
+				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
 				this.#host.sideRequestOptions(model, requestSessionId, {
 					preferWebsockets: false,
 					initiatorOverride: "agent",

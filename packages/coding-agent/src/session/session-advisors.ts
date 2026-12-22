@@ -388,6 +388,14 @@ interface ActiveAdvisor {
 	retryFallback?: AdvisorRetryFallbackState;
 	retryFallbackPendingSuccess: boolean;
 	/**
+	 * Routed model and effective thinking level a fallback hop has already left
+	 * in the current failing batch. A failed model's suppression cooldown can
+	 * expire while the batch is still recovering, and every switch resets the
+	 * runtime's consecutive-failure count, so a chain that points back at it
+	 * would ping-pong forever. Reset with the batch's recovery budgets.
+	 */
+	retryFallbackWalkTried: Set<string>;
+	/**
 	 * Consecutive provider-block waits (usage limit or timed rate limit), bounded
 	 * by retry.maxRetries. Reset on turn success, abandonment, and conversation
 	 * reset — never on exhaustion of a non-latching rate limit, so the runtime's
@@ -1199,6 +1207,7 @@ export class SessionAdvisors {
 			// A reset aborts any pending provider-block wait; clear its budget so the new
 			// conversation starts with a fresh retry allowance (issue #11947).
 			this.#resetRecoveryBudgets(a);
+			this.#resetFallbackWalk(a);
 			this.#releaseRefusalPin(a);
 			// Resets the emission guard and every tool-side note state together.
 			a.adviseTool.resetDeliveredNotes();
@@ -1847,6 +1856,7 @@ export class SessionAdvisors {
 						// A completed turn ended the provider-block episode — start the next
 						// block's bounded wait budget fresh.
 						this.#resetRecoveryBudgets(advisorRef);
+						this.#resetFallbackWalk(advisorRef);
 						const fallback = advisorRef.retryFallback;
 						if (!advisorRef.retryFallbackPendingSuccess || !fallback) return;
 						advisorRef.retryFallbackPendingSuccess = false;
@@ -1863,6 +1873,10 @@ export class SessionAdvisors {
 					advisorRef.recorder.abandonTurn();
 					// The dropped batch ends this episode; the next batch gets a fresh budget.
 					this.#resetRecoveryBudgets(advisorRef);
+					this.#resetFallbackWalk(advisorRef);
+					// A dropped batch never reports success: clear the flag here so it
+					// cannot hold the restore guard's mid-run check for a later review.
+					advisorRef.retryFallbackPendingSuccess = false;
 				},
 				notifyFailure: error => {
 					this.#advisorStatuses.set(slug, { name: advisorName, status: "error" });
@@ -1916,6 +1930,7 @@ export class SessionAdvisors {
 				reviewOwed: carried?.get(slug)?.reviewOwed ?? false,
 				pendingCoveredTurn: 0,
 				retryFallbackPendingSuccess: false,
+				retryFallbackWalkTried: new Set(),
 				providerWaitRetries: 0,
 				credentialSwitches: undefined,
 				cyberWalkTried: new Set(),
@@ -2164,6 +2179,7 @@ export class SessionAdvisors {
 			// Match the conversation-boundary re-prime: a reset must not carry a
 			// pending wait's provider-block budget into the reset conversation.
 			this.#resetRecoveryBudgets(a);
+			this.#resetFallbackWalk(a);
 			if (compacted) this.#releaseRefusalPin(a);
 		}
 	}
@@ -2301,7 +2317,6 @@ export class SessionAdvisors {
 			return;
 		}
 		if (this.#host.isRetryFallbackSelectorSuppressed(originalSelector)) return;
-
 		const resolvedPrimary = resolveModelOverride(
 			[originalSelector.raw],
 			this.#host.modelRegistry,
@@ -2309,7 +2324,13 @@ export class SessionAdvisors {
 		);
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
-		if (!primaryModel || !this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
+		if (!primaryModel) return;
+		if (
+			advisor.retryFallbackWalkTried.size > 0 &&
+			advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(primaryModel, fallback.originalThinkingLevel))
+		)
+			return;
+		if (!this.#canReplayAdvisorHistory(advisor, primaryModel)) return;
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, advisor.providerSessionId, { signal });
 		if (!apiKey) return;
 		signal.throwIfAborted();
@@ -2377,7 +2398,12 @@ export class SessionAdvisors {
 			const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
 				currentModel.provider,
 				advisor.providerSessionId,
-				{ error: message, modelId: currentModel.id, signal },
+				{
+					error: message,
+					modelId: currentModel.id,
+					signal,
+					credentialId: assistantFailure?.credentialId,
+				},
 			);
 			if (rotation.switched && this.#spendCredentialSwitch(advisor, currentModel.provider)) return true;
 		}
@@ -2482,6 +2508,10 @@ export class SessionAdvisors {
 			return waitOrDecline();
 		}
 
+		const fallbackPrimarySelector =
+			advisor.retryFallback !== undefined
+				? parseRetryFallbackSelector(advisor.retryFallback.originalSelector, this.#host.modelRegistry)
+				: undefined;
 		for (const role of chainKeys) {
 			for (const selector of this.#host.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
 				if (this.#host.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2491,6 +2521,20 @@ export class SessionAdvisors {
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;
+				const requestedThinkingLevel = this.#advisorFallbackThinkingLevel(advisor, candidate, selector);
+				if (
+					advisor.retryFallbackWalkTried.size > 0 &&
+					(advisor.retryFallbackWalkTried.has(this.#advisorFallbackWalkKey(candidate, requestedThinkingLevel)) ||
+						(selector.thinkingLevel === undefined &&
+							fallbackPrimarySelector !== undefined &&
+							selector.provider === fallbackPrimarySelector.provider &&
+							selector.id === fallbackPrimarySelector.id &&
+							advisor.retryFallbackWalkTried.has(
+								this.#advisorFallbackWalkKey(candidate, advisor.retryFallback!.originalThinkingLevel),
+							)))
+				) {
+					continue;
+				}
 				const apiKey = await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
 				if (!apiKey) continue;
 				signal.throwIfAborted();
@@ -2578,6 +2622,17 @@ export class SessionAdvisors {
 		return false;
 	}
 
+	/** A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor. */
+	#advisorFallbackThinkingLevel(
+		advisor: ActiveAdvisor,
+		candidate: Model,
+		selector: RetryFallbackSelector,
+	): ThinkingLevel | undefined {
+		return selector.thinkingLevel === AUTO_THINKING
+			? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
+			: (selector.thinkingLevel ?? advisor.thinkingLevel);
+	}
+
 	/** Switch the advisor onto a fallback candidate and record the pin/revert state. */
 	async #applyAdvisorFallbackCandidate(args: {
 		advisor: ActiveAdvisor;
@@ -2590,12 +2645,14 @@ export class SessionAdvisors {
 	}): Promise<void> {
 		const { advisor, candidate, selector, role, currentSelector, primaryRefused, message } = args;
 		const originalThinkingLevel = advisor.thinkingLevel;
-		// A `:auto` fallback entry follows the primary's resolved effort, like an `auto` advisor.
-		const requestedThinkingLevel =
-			selector.thinkingLevel === AUTO_THINKING
-				? automaticThinkingLevel(candidate, this.#autoAdvisorThinkingLevel())
-				: (selector.thinkingLevel ?? originalThinkingLevel);
-		const nextThinkingLevel = this.#setAdvisorModel(advisor, candidate, requestedThinkingLevel);
+		// Keyed before the swap, so the candidate's thinking level cannot leak into it.
+		const leftKey = this.#advisorFallbackWalkKey(advisor.agent.requireModel(), originalThinkingLevel);
+		const nextThinkingLevel = this.#setAdvisorModel(
+			advisor,
+			candidate,
+			this.#advisorFallbackThinkingLevel(advisor, candidate, selector),
+		);
+		advisor.retryFallbackWalkTried.add(leftKey);
 		if (advisor.retryFallback) {
 			advisor.retryFallback.lastAppliedThinkingLevel = nextThinkingLevel;
 			advisor.retryFallback.autoThinking = selector.thinkingLevel === AUTO_THINKING;
@@ -2645,6 +2702,16 @@ export class SessionAdvisors {
 	/** Whether `retry.cyberFallbackModels` maps `model` to a replacement. */
 	#isClassifierRefusalMapped(model: { provider: string; id: string }): boolean {
 		return matchRetryCyberFallbackModels(cfgRetryCyberFallbackModels.get(this.#host.settings), model) !== undefined;
+	}
+
+	/** Start the next batch with a fresh fallback walk; only a true batch end calls this. */
+	#resetFallbackWalk(advisor: ActiveAdvisor): void {
+		advisor.retryFallbackWalkTried.clear();
+	}
+
+	/** Identity of one advisor fallback-walk request shape: routed model plus effective thinking level. */
+	#advisorFallbackWalkKey(model: Model, thinkingLevel: ThinkingLevel | undefined): string {
+		return `${formatModelStringWithRouting(model)}:${resolveThinkingLevelForModel(model, thinkingLevel) ?? ThinkingLevel.Inherit}`;
 	}
 
 	/** Resume only on a newly unblocked or newly added candidate for the paused request. */
