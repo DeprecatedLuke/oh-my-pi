@@ -12,5 +12,6 @@ it("validates zhipu-coding-plan keys through chat completions", async () => {
 		messages: [{ role: "user", content: "ping" }],
 		max_tokens: 1,
 		temperature: 0,
+		stream: false,
 	});
 });

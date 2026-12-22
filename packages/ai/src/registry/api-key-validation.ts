@@ -125,6 +125,8 @@ export async function validateOpenAICompatibleApiKey(options: OpenAICompatibleVa
 			messages: [{ role: "user", content: "ping" }],
 			[options.maxTokensField ?? "max_tokens"]: options.maxTokens ?? 1,
 			temperature: 0,
+			// Only the status is read: an endpoint that streams by default would leave a stream running.
+			stream: false,
 		}),
 		signal,
 	});
