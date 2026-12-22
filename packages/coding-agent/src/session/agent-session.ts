@@ -636,6 +636,7 @@ import {
 	type SessionDumpLiveState,
 } from "./session-dump-format";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
+import { canForkPromptCache } from "./fork-cache";
 import { completionRecord, journalCompletion } from "./model-usage-journal";
 import {
 	type BranchSummaryEntry,
@@ -14809,10 +14810,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#titleGenerationInFlightFor === sessionId) return false;
 		input.tried = true;
 		this.#deferredTitle = { sessionId, declined: false, replied: false, words: 0 };
-		// Forking an antigravity-acp conversation cannot share the live prompt cache,
-		// so fall back to the title model instead of cold-replaying the transcript.
-		if (this.#cardsAutoTitles() && this.model !== undefined && this.model.api !== "antigravity-acp")
-			this.#forkTitle(input);
+		// Fall back to the title model rather than replaying the full transcript on a cold fork.
+		if (this.#cardsAutoTitles() && this.model && canForkPromptCache(this.model)) this.#forkTitle(input);
 		else this.#titleWithTitleModel(input);
 		return true;
 	}

@@ -2933,16 +2933,11 @@ export class SessionMaintenance {
 		this.#startSpeculationRun(contextTokens, method);
 	}
 
-	/**
-	 * Speculation method for `model`, or undefined when background speculation cannot share the live
-	 * prompt cache. On `antigravity-acp`, a forked side conversation gets a new agy Conversation ID
-	 * and 0% cache hit, so real compaction reuses the live host instead of speculating in parallel.
-	 */
+	/** Resolve speculation with the same cache eligibility as the context-usage display. */
 	#resolveSpeculationMethod(
 		model: Model,
 		settings: CompactionSettings = this.#compactionSettings,
 	): "remote" | "handoff" | "soft" | undefined {
-		if (model.api === "antigravity-acp") return undefined;
 		return resolveSpeculationMethod(model, settings, {
 			skipRemote: this.#remoteSpeculationFailed(model),
 			spotlightAvailable: this.#isSpotlightAvailable(),

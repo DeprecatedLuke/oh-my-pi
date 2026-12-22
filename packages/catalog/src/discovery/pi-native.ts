@@ -35,6 +35,9 @@ export type PiNativeModelSpec = Pick<
 	| "pricingStatus"
 	| "premiumMultiplier"
 	| "supportsTools"
+	| "sharesPromptCacheAcrossForks"
+	| "supportsLiveHandoff"
+	| "omitMaxOutputTokens"
 	| "serviceTiers"
 	| "priority"
 	| "description"
@@ -67,6 +70,9 @@ function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
 		pricingStatus: spec.pricingStatus,
 		premiumMultiplier: spec.premiumMultiplier,
 		supportsTools: spec.supportsTools,
+		sharesPromptCacheAcrossForks: spec.sharesPromptCacheAcrossForks,
+		supportsLiveHandoff: spec.supportsLiveHandoff,
+		omitMaxOutputTokens: spec.omitMaxOutputTokens,
 		serviceTiers: spec.serviceTiers,
 		priority: spec.priority,
 		description: spec.description,
@@ -125,6 +131,9 @@ export async function fetchPiNativeModels(options: PiNativeModelDiscoveryOptions
 			typeof row.id !== "string" ||
 			typeof row.name !== "string" ||
 			typeof row.api !== "string" ||
+			(row.sharesPromptCacheAcrossForks !== undefined && typeof row.sharesPromptCacheAcrossForks !== "boolean") ||
+			(row.supportsLiveHandoff !== undefined && typeof row.supportsLiveHandoff !== "boolean") ||
+			(row.omitMaxOutputTokens !== undefined && typeof row.omitMaxOutputTokens !== "boolean") ||
 			!Array.isArray(row.input) ||
 			typeof row.cost !== "object" ||
 			row.cost === null

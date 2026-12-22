@@ -2632,11 +2632,13 @@ export class ModelRegistry {
 			const maxTokens = replacementModel.maxTokens ?? existing.maxTokens;
 			const omitMaxOutputTokens = replacementModel.omitMaxOutputTokens ?? existing.omitMaxOutputTokens;
 			const supportsTools = replacementModel.supportsTools ?? existing.supportsTools;
+			const sharesCache = replacementModel.sharesPromptCacheAcrossForks ?? existing.sharesPromptCacheAcrossForks;
 			if (
 				contextWindow === replacementModel.contextWindow &&
 				maxTokens === replacementModel.maxTokens &&
 				omitMaxOutputTokens === replacementModel.omitMaxOutputTokens &&
-				supportsTools === replacementModel.supportsTools
+				supportsTools === replacementModel.supportsTools &&
+				sharesCache === replacementModel.sharesPromptCacheAcrossForks
 			) {
 				return replacementModel;
 			}
@@ -2649,6 +2651,7 @@ export class ModelRegistry {
 				maxTokens,
 				omitMaxOutputTokens,
 				...(supportsTools !== undefined ? { supportsTools } : {}),
+				...(sharesCache !== undefined ? { sharesPromptCacheAcrossForks: sharesCache } : {}),
 			};
 			return tagModel(replacementModel, kCapacityMerge, { existing, merged }).merged;
 		});
@@ -4711,6 +4714,8 @@ export class ModelRegistry {
 			compat: override.compat ? mergeCompat(baseOverride?.compat, override.compat) : baseOverride?.compat,
 			remoteCompaction: mergeRemoteCompactionConfig(baseOverride?.remoteCompaction, override.remoteCompaction),
 			transport: override.transport ?? baseOverride?.transport,
+			sharesPromptCacheAcrossForks:
+				override.sharesPromptCacheAcrossForks ?? baseOverride?.sharesPromptCacheAcrossForks,
 		};
 	}
 	/** Apply to a fresh spec or custom row owned by this composition, never its source model. */
@@ -4718,7 +4723,14 @@ export class ModelRegistry {
 		entry: ModelSpec<Api> | Model<Api>,
 		override: Pick<
 			ProviderOverride,
-			"baseUrl" | "baseUrlApis" | "headers" | "authHeader" | "apiKey" | "remoteCompaction" | "transport"
+			| "baseUrl"
+			| "baseUrlApis"
+			| "headers"
+			| "authHeader"
+			| "apiKey"
+			| "remoteCompaction"
+			| "transport"
+			| "sharesPromptCacheAcrossForks"
 		>,
 	): void {
 		const changesHeaders =
@@ -4736,13 +4748,22 @@ export class ModelRegistry {
 		entry.headers = changesHeaders || entry.resolveHeaders ? undefined : entry.headers;
 		entry.resolveHeaders = resolveHeaders;
 		if (override.transport !== undefined) entry.transport = override.transport;
+		if (override.sharesPromptCacheAcrossForks !== undefined)
+			entry.sharesPromptCacheAcrossForks ??= override.sharesPromptCacheAcrossForks;
 		entry.remoteCompaction = mergeProviderRemoteCompactionConfig(entry.remoteCompaction, override.remoteCompaction);
 	}
 	#applyProviderTransportOverrideToModel(
 		model: Model<Api>,
 		override: Pick<
 			ProviderOverride,
-			"baseUrl" | "baseUrlApis" | "headers" | "authHeader" | "apiKey" | "remoteCompaction" | "transport"
+			| "baseUrl"
+			| "baseUrlApis"
+			| "headers"
+			| "authHeader"
+			| "apiKey"
+			| "remoteCompaction"
+			| "transport"
+			| "sharesPromptCacheAcrossForks"
 		>,
 	): Model<Api> {
 		// Every projection rebuilds the rows of runtime-overridden providers; an
@@ -6187,12 +6208,14 @@ export class ModelRegistry {
 			const existing = this.#runtimeProviderOverrides.get(providerName);
 			transport ??= independent?.transport;
 			baseUrl = independent?.baseUrl ?? (transport ? baseUrl : undefined);
-			if (existing || transport) {
+			if (existing || transport || config.sharesPromptCacheAcrossForks !== undefined) {
 				this.#runtimeProviderOverrides.set(providerName, {
 					...existing,
 					baseUrl,
 					transport,
 					apiKey: config.apiKey ?? existing?.apiKey,
+					sharesPromptCacheAcrossForks:
+						config.sharesPromptCacheAcrossForks ?? existing?.sharesPromptCacheAcrossForks,
 				});
 			}
 			const gateway = this.#piNativeGateway(providerName);
@@ -6358,6 +6381,7 @@ export class ModelRegistry {
 			config.apiKey ||
 			config.authHeader !== undefined ||
 			config.remoteCompaction !== undefined ||
+			config.sharesPromptCacheAcrossForks !== undefined ||
 			config.transport !== undefined
 		) {
 			const transportOverride = {
@@ -6366,6 +6390,7 @@ export class ModelRegistry {
 				apiKey: config.apiKey,
 				authHeader: config.authHeader,
 				remoteCompaction: config.remoteCompaction,
+				sharesPromptCacheAcrossForks: config.sharesPromptCacheAcrossForks,
 				transport,
 			};
 			const nextRuntimeOverride = this.#mergeProviderOverride(
@@ -6699,6 +6724,8 @@ export interface ProviderConfigInput {
 	authHeader?: boolean;
 	/** Streaming transport override — see {@link Model.transport}. */
 	transport?: Model<Api>["transport"];
+	/** Default for models that don't declare their own cross-session prompt-cache policy. */
+	sharesPromptCacheAcrossForks?: boolean;
 	/** Optional normalized usage fetcher; takes precedence over built-in usage providers. */
 	usage?: UsageProvider;
 	/** Lends this provider's pool OAuth logins kept fresh elsewhere, beside the stored ones ({@link CredentialSource}). */
@@ -6749,6 +6776,9 @@ export interface ProviderConfigInput {
 		thinking?: ThinkingConfig;
 		input: ("text" | "image" | "audio")[];
 		supportsTools?: boolean;
+		sharesPromptCacheAcrossForks?: boolean;
+		supportsLiveHandoff?: boolean;
+		omitMaxOutputTokens?: boolean;
 		/** Snapcompact frame shape, replacing the model line's default (see `Model.snapcompactShape`). */
 		snapcompactShape?: Model<Api>["snapcompactShape"];
 		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };

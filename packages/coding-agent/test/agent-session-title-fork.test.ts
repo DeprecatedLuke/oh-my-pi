@@ -11,6 +11,7 @@ import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import {
 	assistantMessage,
 	nextTitle,
+	sonnet,
 	stubTitleModel,
 	type TestSessionOptions,
 	useSessionHarness,
@@ -366,14 +367,14 @@ describe("AgentSession auto-titling", () => {
 		expect(titleInputs.at(-1)).toContain("TypeError thrown by the tokenizer");
 	});
 
-	it("skips title forking and falls back to the title model on antigravity-acp", async () => {
-		harness.authStorage.keys.setRuntime("antigravity-cli", "test-key");
+	it.each<[string, ai.Model]>([
+		["antigravity-acp", { ...createMockModel().model, api: "antigravity-acp", provider: "antigravity-cli" }],
+		["a model without cross-fork cache sharing", { ...sonnet(), sharesPromptCacheAcrossForks: false }],
+	])("skips title forking and falls back to the title model on %s", async (_case, model) => {
+		harness.authStorage.keys.setRuntime(model.provider, "test-key");
 		const { target, side } = createSession({
-			model: { ...createMockModel().model, api: "antigravity-acp", provider: "antigravity-cli" } as ai.Model,
-			main: {
-				responses: [{ content: ["Reading the park tests first."] }],
-			},
-			settings: { "title.icons": "boring" },
+			model,
+			settings: { "title.generator": "fork", "title.icons": "boring" },
 		});
 		const titleInputs = stubTitleModel("<title>Fix flaky park tests</title>");
 

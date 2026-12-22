@@ -78,6 +78,7 @@ import {
 	parseComposerPrediction,
 	renderComposerPredictionPrompt,
 } from "./composer-prediction";
+import { canForkPromptCache } from "./fork-cache";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "./model-usage-journal";
 import {
 	classifyPreciseStop,
@@ -1665,7 +1666,7 @@ export class TurnRecovery {
 		}
 		const model = this.#host.model();
 		const runEphemeralTurn = this.#host.runEphemeralTurn;
-		if (!model || !runEphemeralTurn) return false;
+		if (!model || !runEphemeralTurn || !canForkPromptCache(model)) return false;
 
 		const extracted = extractPreciseTurnFacts(this.#host.agent.state.messages, assistantMessage);
 		if (!extracted) {

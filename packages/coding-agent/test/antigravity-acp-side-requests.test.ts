@@ -115,18 +115,28 @@ describe("completeSideRequest antigravity-acp isolation", () => {
 	);
 });
 
-describe("IdleMaintenance antigravity-acp recap skip", () => {
-	it("skips automatic idle recap without calling runEphemeralTurn on antigravity-acp", async () => {
+describe("IdleMaintenance cross-fork cache gating", () => {
+	it.each<[string, Model, boolean]>([
+		["antigravity-acp", acpModel, false],
+		["cache sharing disabled", { ...baseModel, sharesPromptCacheAcrossForks: false }, false],
+		["cache sharing enabled", { ...baseModel, sharesPromptCacheAcrossForks: true }, true],
+		["cache sharing unspecified", baseModel, true],
+	])("gates automatic recap generation and journaling: %s", async (_case, model, shouldRecap) => {
 		const listeners: Array<(event: AgentSessionEvent) => void> = [];
-		const runEphemeralTurn = vi.fn();
+		const assistant = makeReply(model);
+		const runEphemeralTurn = vi.fn(async () => ({
+			replyText: "Finished reviewing the patch.",
+			assistantMessage: assistant,
+			messages: [assistant],
+		}));
 		const recordRecap = vi.fn();
 		const onRecap = vi.fn();
 
 		const settings = Settings.isolated({
-			recap: { enabled: true, idleSeconds: 1 },
-			compaction: { idleEnabled: false },
+			"recap.enabled": true,
+			"recap.idleSeconds": 1,
+			"compaction.idleEnabled": false,
 		});
-		const assistant = makeReply(acpModel, "stop");
 		const session: IdleMaintenanceSession = {
 			settings,
 			sessionManager: {
@@ -139,7 +149,7 @@ describe("IdleMaintenance antigravity-acp recap skip", () => {
 			isCompacting: false,
 			isSessionTransitioning: false,
 			hasAdmittedSubmission: false,
-			model: acpModel,
+			model,
 			messages: [assistant],
 			subscribe: listener => {
 				listeners.push(listener);
@@ -167,9 +177,10 @@ describe("IdleMaintenance antigravity-acp recap skip", () => {
 			await Promise.resolve();
 			vi.advanceTimersByTime(1500);
 			await Promise.resolve();
-			expect(runEphemeralTurn).not.toHaveBeenCalled();
-			expect(recordRecap).not.toHaveBeenCalled();
-			expect(onRecap).not.toHaveBeenCalled();
+			const recaps = shouldRecap ? [["Finished reviewing the patch."]] : [];
+			expect(runEphemeralTurn).toHaveBeenCalledTimes(recaps.length);
+			expect(recordRecap.mock.calls).toEqual(recaps);
+			expect(onRecap.mock.calls).toEqual(recaps);
 		} finally {
 			maintenance.dispose();
 			vi.useRealTimers();

@@ -10,6 +10,7 @@ import {
 import type { Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { CompactionSettings } from "../context-settings";
+import { canForkPromptCache } from "../fork-cache";
 import { COMPACTION_LABELS, isCompactionMethod } from "./labels";
 import type {
 	AutoCompactionReason,
@@ -253,6 +254,7 @@ export function resolveSpeculationMethod(
 	settings: CompactionSettings,
 	{ skipRemote = false, spotlightAvailable }: { skipRemote?: boolean; spotlightAvailable?: boolean } = {},
 ): "remote" | "handoff" | "soft" | undefined {
+	if (model && !canForkPromptCache(model)) return undefined;
 	for (const candidate of resolveCompactionMethodOrder(settings.methodOrder)) {
 		if (skipRemote && candidate === "remote") continue;
 		const available = isCompactionMethodUsable(candidate, "threshold", model ?? undefined, settings, false, {

@@ -379,13 +379,21 @@ describe("ModelRegistry", () => {
 					reasoning: true,
 					input: ["text", "image"],
 					contextWindow: 500_000,
+					sharesPromptCacheAcrossForks: false,
 					maxTokens: 128_000,
 				},
 			);
 			const otherProvider = getBundledModels("anthropic")[0];
 			const rosterGateway = "http://localhost:4001";
 			const { fetch, requests } = routes({
-				[`${rosterGateway}/v1/pi/models`]: { models: [kept, gatewayOnly, otherProvider].map(toPiNativeModelSpec) },
+				[`${rosterGateway}/v1/pi/models`]: {
+					models: [
+						{ ...kept, sharesPromptCacheAcrossForks: true },
+						gatewayOnly,
+						{ ...gatewayOnly, id: "gpt-legacy", sharesPromptCacheAcrossForks: undefined },
+						otherProvider,
+					].map(toPiNativeModelSpec),
+				},
 			});
 			const registry = create(
 				{
@@ -414,9 +422,16 @@ describe("ModelRegistry", () => {
 				transport: "pi-native",
 				baseUrl: rosterGateway,
 				contextWindow: 500_000,
+				sharesPromptCacheAcrossForks: false,
 				thinking: { efforts: gatewayOnly.thinking?.efforts },
 			});
-			expect(registry.find("openai-codex", kept.id)?.transport).toBe("pi-native");
+			expect(registry.find("openai-codex", kept.id)).toMatchObject({
+				transport: "pi-native",
+				sharesPromptCacheAcrossForks: true,
+			});
+			const legacy = registry.find("openai-codex", "gpt-legacy");
+			expect(legacy?.transport).toBe("pi-native");
+			expect(legacy?.sharesPromptCacheAcrossForks).toBeUndefined();
 			expect(registry.find("openai-codex", pruned.id)).toBeUndefined();
 			expect(registry.find("openai-codex", otherProvider.id)).toBeUndefined();
 		});

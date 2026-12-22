@@ -820,6 +820,10 @@ function mergeDynamicModel<TApi extends Api>(
 		// carried over, it would erase that evidence (see `resolveModelPolicy`).
 		thinking: thinking?.unverified ? undefined : thinking,
 		input: mergedInput,
+		sharesPromptCacheAcrossForks:
+			dynamicModel.sharesPromptCacheAcrossForks ?? existingModel.sharesPromptCacheAcrossForks,
+		supportsLiveHandoff:
+			dynamicModel.supportsLiveHandoff ?? (endpointChanged ? undefined : existingModel.supportsLiveHandoff),
 		// Explicitly free rows must not inherit any part of a paid fallback card.
 		cost:
 			dynamicModel.pricingStatus === "free"
@@ -936,6 +940,8 @@ const ModelSpecShape = type({
 	// Providers such as Azure resolve the deployment endpoint at request time.
 	baseUrl: "string",
 	"reasoning?": "boolean | undefined",
+	"sharesPromptCacheAcrossForks?": "boolean | undefined",
+	"supportsLiveHandoff?": "boolean | undefined",
 	input: "('text' | 'image' | 'audio')[] > 0",
 	cost: FiniteTokenCost.and({
 		"timeBased?": TimeBasedCostShape.or("undefined"),

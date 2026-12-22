@@ -63,7 +63,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
-describe("SessionMaintenance antigravity-acp speculation skip", () => {
+describe("SessionMaintenance cross-fork cache gating", () => {
 	function createMaintenance(model: Model, generateHandoffDocument: () => Promise<string>): SessionMaintenance {
 		const sessionManager = SessionManager.inMemory();
 		const text = "conversation ".repeat(8_000);
@@ -115,9 +115,12 @@ describe("SessionMaintenance antigravity-acp speculation skip", () => {
 		return new SessionMaintenance(host);
 	}
 
-	it("does not arm, defer, or bridge speculative compaction on antigravity-acp models", async () => {
+	it.each<[string, Model]>([
+		["antigravity-acp", acpModel],
+		["a model without cross-fork cache sharing", { ...anthropicModel, sharesPromptCacheAcrossForks: false }],
+	])("does not arm, defer, or bridge speculative compaction on %s", async (_case, model) => {
 		const generateHandoffDocument = vi.fn(async () => HANDOFF_TEXT);
-		const maintenance = createMaintenance(acpModel, generateHandoffDocument);
+		const maintenance = createMaintenance(model, generateHandoffDocument);
 
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		await maintenance.speculationCompletion();
@@ -131,13 +134,16 @@ describe("SessionMaintenance antigravity-acp speculation skip", () => {
 		expect(generateHandoffDocument).not.toHaveBeenCalled();
 	});
 
-	it("still arms speculative handoff compaction on non-ACP models and marks it speculative", async () => {
+	it.each<[string, Model]>([
+		["unspecified", anthropicModel],
+		["enabled", { ...anthropicModel, sharesPromptCacheAcrossForks: true }],
+	])("arms speculative handoff compaction when cache sharing is %s", async (_case, model) => {
 		const calls: Array<{ speculative?: boolean }> = [];
 		const generateHandoffDocument = vi.fn(async (_instructions?: string, options?: { speculative?: boolean }) => {
 			calls.push({ speculative: options?.speculative });
 			return HANDOFF_TEXT;
 		});
-		const maintenance = createMaintenance(anthropicModel, generateHandoffDocument);
+		const maintenance = createMaintenance(model, generateHandoffDocument);
 
 		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
 		await maintenance.speculationCompletion();
@@ -146,7 +152,14 @@ describe("SessionMaintenance antigravity-acp speculation skip", () => {
 	});
 });
 
-describe("SessionHandoff antigravity-acp live session reuse", () => {
+describe("SessionHandoff live session reuse", () => {
+	const isolatedModel: Model = {
+		...anthropicModel,
+		sharesPromptCacheAcrossForks: false,
+		omitMaxOutputTokens: true,
+	};
+	const liveModel: Model = { ...isolatedModel, supportsLiveHandoff: true };
+
 	function createHandoff(activeModel: Model, sideStreamFn: StreamFn) {
 		const sessionManager = SessionManager.inMemory();
 		const sessionId = sessionManager.getSessionId();
@@ -192,6 +205,46 @@ describe("SessionHandoff antigravity-acp live session reuse", () => {
 			return stream;
 		};
 	}
+
+	it("resumes an opted-in idle conversation without forcing an output cap or allowing tools", async () => {
+		const capturedSessionIds: Array<string | undefined> = [];
+		const stream = vi.fn(okStream(capturedSessionIds));
+		const { handoff, sessionId, releasedSessionIds } = createHandoff(liveModel, stream);
+		const doc = await handoff.generateDocument(undefined, {
+			model: liveModel,
+			signal: new AbortController().signal,
+			autoTriggered: true,
+		});
+
+		expect(doc).toBe(HANDOFF_TEXT);
+		expect(capturedSessionIds).toEqual([sessionId]);
+		const options = stream.mock.calls[0]![2];
+		expect(options?.toolChoice).toBe("none");
+		expect(options?.maxTokens).toBeUndefined();
+		expect(releasedSessionIds).toEqual([]);
+	});
+
+	it.each([
+		["no live-handoff opt-in", isolatedModel, {}],
+		["a speculative run", liveModel, { speculative: true }],
+		[
+			"a different transcript of the same length",
+			liveModel,
+			{ messages: [userMessage("other branch"), assistantMessage(liveModel, "different reply")] },
+		],
+	] as const)("uses and releases an isolated session for %s", async (_case, model, overrides) => {
+		const capturedSessionIds: Array<string | undefined> = [];
+		const { handoff, sessionId, releasedSessionIds } = createHandoff(model, okStream(capturedSessionIds));
+		await handoff.generateDocument(undefined, {
+			model,
+			signal: new AbortController().signal,
+			autoTriggered: true,
+			...overrides,
+		});
+
+		expect(capturedSessionIds).toEqual([expect.stringMatching(new RegExp(`^${sessionId}:side:`))]);
+		expect(capturedSessionIds).toEqual(releasedSessionIds);
+	});
 
 	it("reuses the live sessionId without releasing it for non-speculative antigravity-acp handoff on the active model", async () => {
 		const capturedSessionIds: Array<string | undefined> = [];

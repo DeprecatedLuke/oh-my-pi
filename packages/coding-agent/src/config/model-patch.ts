@@ -15,6 +15,7 @@ import type { ModelOverride } from "./models-config-schema";
 /** Provider override config (baseUrl, headers, apiKey, compat, transport). */
 export interface ProviderOverride {
 	baseUrl?: string;
+	sharesPromptCacheAcrossForks?: boolean;
 	/** APIs covered by the provider `baseUrl`: effective APIs of custom models
 	 * inheriting that URL, plus a provider-level `api` for override-only
 	 * configs. `undefined` preserves the historical provider-wide override. */
@@ -95,7 +96,7 @@ export function mergeDiscoveredModel<TApi extends Api>(
 	existing: Model<TApi> | undefined,
 	providerOverride?: Pick<
 		ProviderOverride,
-		"baseUrl" | "baseUrlApis" | "headers" | "transport" | "authHeader" | "apiKey"
+		"baseUrl" | "baseUrlApis" | "headers" | "transport" | "authHeader" | "apiKey" | "sharesPromptCacheAcrossForks"
 	> &
 		Pick<ModelSpec<TApi>, "compat" | "remoteCompaction">,
 ): Model<TApi> {
@@ -117,6 +118,11 @@ export function mergeDiscoveredModel<TApi extends Api>(
 	);
 	const supportsTools = model.supportsTools ?? existing?.supportsTools;
 	if (supportsTools !== undefined) spec.supportsTools = supportsTools;
+	const sharesCache =
+		model.sharesPromptCacheAcrossForks ??
+		providerOverride?.sharesPromptCacheAcrossForks ??
+		existing?.sharesPromptCacheAcrossForks;
+	if (sharesCache !== undefined) spec.sharesPromptCacheAcrossForks = sharesCache;
 	type Compat = ModelSpec<TApi>["compat"];
 	spec.compat = mergeCompat<Compat, Compat>(spec.compat, providerOverride?.compat);
 	const merged = buildModel(spec);
@@ -255,6 +261,8 @@ export interface ModelPatch {
 	snapcompactShape?: Model<Api>["snapcompactShape"];
 	tokenizer?: Model<Api>["tokenizer"];
 	supportsTools?: boolean;
+	sharesPromptCacheAcrossForks?: boolean;
+	supportsLiveHandoff?: boolean;
 	cost?: Partial<Model<Api>["cost"]>;
 	promptCache?: Model<Api>["promptCache"];
 	contextWindow?: number;
@@ -303,6 +311,9 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.imageCountBudget !== undefined) result.imageCountBudget = patch.imageCountBudget;
 	if (patch.snapcompactShape !== undefined) result.snapcompactShape = patch.snapcompactShape;
 	if (patch.supportsTools !== undefined) result.supportsTools = patch.supportsTools;
+	if (patch.sharesPromptCacheAcrossForks !== undefined)
+		result.sharesPromptCacheAcrossForks = patch.sharesPromptCacheAcrossForks;
+	if (patch.supportsLiveHandoff !== undefined) result.supportsLiveHandoff = patch.supportsLiveHandoff;
 	if (patch.promptCache !== undefined) {
 		result.promptCache = patch.promptCache;
 		result.promptCacheConfig = patch.promptCache;

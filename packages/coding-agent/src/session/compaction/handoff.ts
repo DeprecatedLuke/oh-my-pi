@@ -130,7 +130,8 @@ export class SessionHandoff {
 				timestamp: Date.now(),
 			};
 			markSideRequestStart(handoffPrompt);
-			const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
+			const snapshot = [...(messages ?? this.#host.agent.state.messages)];
+			const handoffSnapshot: AgentMessage[] = [...snapshot, handoffPrompt];
 			const journal = journalCompletion(this.#host.sessionManager, {
 				purpose: "compaction:handoff",
 				usageOnly: true,
@@ -140,20 +141,21 @@ export class SessionHandoff {
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
 			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
 			// more turn over the same prefix.
+			const context = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model);
 			const sameModel = modelsAreEqual(model, this.#host.agent.state.model);
-			// On antigravity-acp, forking to a :side: session allocates a new agy Conversation ID with 0%
-			// prompt-cache hit. A non-speculative handoff over the live transcript on the active model
-			// while idle reuses the live AgyHost so planTurn resumes the warm conversation instead.
+			// A cold fork alone does not authorize appending to a live conversation.
+			// Recheck the captured prefix after asynchronous context preparation.
 			const reuseLiveSession =
-				model.api === "antigravity-acp" &&
+				(model.api === "antigravity-acp" || model.supportsLiveHandoff === true) &&
+				cacheSessionId === this.#host.sessionId() &&
 				sameModel &&
 				!speculative &&
 				!this.#host.agent.state.isStreaming &&
-				isLiveTranscriptSnapshot(messages, this.#host.agent.state.messages);
+				isLiveTranscriptSnapshot(snapshot, this.#host.agent.state.messages);
 			const requestSessionId = reuseLiveSession ? cacheSessionId : `${cacheSessionId}:side:${Snowflake.next()}`;
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,
-				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
+				context,
 				this.#host.sideRequestOptions(model, requestSessionId, {
 					preferWebsockets: false,
 					initiatorOverride: "agent",
@@ -169,7 +171,10 @@ export class SessionHandoff {
 					{
 						streamOptions: handoffRequest.options,
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+							const options = requestModel.omitMaxOutputTokens
+								? { ...requestOptions, maxTokens: undefined }
+								: requestOptions;
+							const stream = await this.#host.sideStreamFn(requestModel, requestContext, options);
 							const message = await stream.result();
 							journal?.(message);
 							onAttempt?.(message);

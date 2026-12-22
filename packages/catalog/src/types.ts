@@ -1942,6 +1942,10 @@ export interface Model<TApi extends Api = Api> {
 	 * Custom models and provider overrides opt in via models.yml `promptCache`.
 	 */
 	promptCache?: ModelPromptCache;
+	/** False when requests on a fresh session ID cannot read this conversation's prompt cache. */
+	sharesPromptCacheAcrossForks?: boolean;
+	/** An idle, same-model handoff may append to the live session instead of opening a fork. */
+	supportsLiveHandoff?: boolean;
 	/**
 	 * Verbatim configured lifetimes (models.yml, `modelOverrides`, runtime
 	 * registrations). `buildModel` applies them over catalog `prompt-cache`

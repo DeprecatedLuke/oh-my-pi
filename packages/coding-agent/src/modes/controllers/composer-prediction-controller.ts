@@ -12,6 +12,7 @@ import {
 	parseComposerPredictionReply,
 	renderComposerPredictionPrompt,
 } from "../../session/composer-prediction";
+import { canForkPromptCache } from "../../session/fork-cache";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
@@ -176,11 +177,9 @@ export class ComposerPredictionController {
 		// prediction), and a compaction would rewrite the history the prediction reads: skip the
 		// billed request either way.
 		const model = session.model;
-		// Stateful ACP side turns fork with a new sessionID and cannot share the live prompt cache,
-		// so predicting would cold-replay the full transcript.
 		if (
 			!model ||
-			model.api === "antigravity-acp" ||
+			!canForkPromptCache(model) ||
 			session.isStreaming ||
 			session.isCompacting ||
 			this.#ctx.composer.text()

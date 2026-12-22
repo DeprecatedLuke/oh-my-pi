@@ -24,6 +24,7 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 } from "./context-settings";
+import { canForkPromptCache } from "./fork-cache";
 import { isSessionSettled, type SessionSettleState } from "./session-settle";
 
 /** Probes the owner of the session supplies. Both are re-read whenever work could start. */
@@ -281,9 +282,7 @@ export class IdleMaintenance {
 		const run = new AbortController();
 		this.#recapRun = run;
 		try {
-			// Stateful ACP side turns fork with a new sessionID and cannot share the live prompt cache,
-			// so an automatic idle recap would cold-replay the full transcript.
-			if (!session.model || session.model.api === "antigravity-acp" || !priorMessageWasGenerated(session.messages)) {
+			if (!session.model || !canForkPromptCache(session.model) || !priorMessageWasGenerated(session.messages)) {
 				this.#complete(pending, "recap");
 				return;
 			}

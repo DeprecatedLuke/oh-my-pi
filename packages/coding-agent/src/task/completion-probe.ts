@@ -28,6 +28,7 @@ import {
 import type { Settings } from "../config/settings";
 import completionProbePrompt from "../prompts/system/subagent-completion-probe.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
+import { canForkPromptCache } from "../session/fork-cache";
 import { completionRecord } from "../session/model-usage-journal";
 import { cfgTaskCompletionProbe } from "./settings";
 
@@ -194,6 +195,7 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 	const probe = async (): Promise<void> => {
 		const session = options.session();
 		if (!session?.isStreaming || signal.aborted) return;
+		if (session.model && !canForkPromptCache(session.model)) return;
 		try {
 			const usageOwner = {
 				sessionId: session.sessionManager.getSessionId(),

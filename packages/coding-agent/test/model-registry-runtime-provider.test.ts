@@ -363,6 +363,27 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("static and discovered models inherit the provider fork policy unless the row opts in", async () => {
+		const provider = "runtime-fork-policy";
+		register(
+			provider,
+			runtime({
+				sharesPromptCacheAcrossForks: false,
+				models: [spec("static-default"), spec("static-shared", { sharesPromptCacheAcrossForks: true })],
+				fetchDynamicModels: async () => [
+					spec("discovered-default"),
+					spec("discovered-shared", { sharesPromptCacheAcrossForks: true }),
+				],
+			}),
+		);
+		await registry.refreshRuntimeProviders("online");
+
+		for (const source of ["static", "discovered"]) {
+			expect(registry.find(provider, `${source}-default`)?.sharesPromptCacheAcrossForks).toBe(false);
+			expect(registry.find(provider, `${source}-shared`)?.sharesPromptCacheAcrossForks).toBe(true);
+		}
+	});
+
 	test("refreshRuntimeProviders preserves model-level remoteCompaction over provider defaults", async () => {
 		const modelEndpoint = "https://runtime.example.com/v1/responses/model-compact";
 		register(
@@ -502,7 +523,7 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(configured.find(provider, "shared-runtime-model")?.contextWindow).toBe(32_768);
 	});
 
-	test("runtime-discovered models retain their extended context window across offline policy reload", async () => {
+	test("runtime-discovered models retain context limits and fork policy across offline policy reload", async () => {
 		const provider = "runtime-extended-context";
 		const settings = Settings.isolated();
 		cfgExtendedContext.set(settings, false);
@@ -511,7 +532,9 @@ describe("ModelRegistry runtime provider registration", () => {
 			cacheDbPath: path.join(tempDir, "models.db"),
 			fetch: offlineFetch,
 		});
-		const discover = vi.fn(async () => [{ ...baseModel, contextWindow: 272_000, maxContextWindow: 872_000 }]);
+		const discover = vi.fn(async () => [
+			{ ...baseModel, contextWindow: 272_000, maxContextWindow: 872_000, sharesPromptCacheAcrossForks: false },
+		]);
 		register(
 			provider,
 			{ api: "openai-responses", baseUrl: "https://example.invalid/v1", fetchDynamicModels: discover },
@@ -519,8 +542,10 @@ describe("ModelRegistry runtime provider registration", () => {
 			policyRegistry,
 		);
 		await policyRegistry.refreshProvider(provider, "online");
-		const window = () => policyRegistry.find(provider, baseModel.id)?.contextWindow;
-		expect(window()).toBe(272_000);
+		expect(policyRegistry.find(provider, baseModel.id)).toMatchObject({
+			contextWindow: 272_000,
+			sharesPromptCacheAcrossForks: false,
+		});
 
 		for (const [extended, expected] of [
 			[true, 872_000],
@@ -528,7 +553,10 @@ describe("ModelRegistry runtime provider registration", () => {
 		] as const) {
 			cfgExtendedContext.set(settings, extended);
 			await policyRegistry.reapplyModelPolicies();
-			expect(window()).toBe(expected);
+			expect(policyRegistry.find(provider, baseModel.id)).toMatchObject({
+				contextWindow: expected,
+				sharesPromptCacheAcrossForks: false,
+			});
 		}
 		expect(discover).toHaveBeenCalledTimes(1);
 	});
