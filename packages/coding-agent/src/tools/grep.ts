@@ -13,7 +13,7 @@ import {
 	grep,
 	notebookToEditableText,
 } from "@oh-my-pi/pi-natives";
-import { prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
+import { pathIsWithinLexical, prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import {
 	type ArchiveReader,
@@ -269,6 +269,21 @@ function mergeRangesInto(map: Map<string, LineRange[]>, absKey: string, ranges: 
 	} else {
 		map.set(absKey, [...ranges]);
 	}
+}
+
+/** The ranges that limit matches in `absPath`: its own, plus those of every ranged directory around it. */
+function rangesForMatch(
+	absPath: string,
+	rangesByAbsPath: ReadonlyMap<string, LineRange[]>,
+	rangesByDirectory: ReadonlyMap<string, LineRange[]>,
+): LineRange[] | undefined {
+	let ranges = rangesByAbsPath.get(absPath);
+	// An internal URL is under no directory; a path comparison would resolve it against the process cwd.
+	if (rangesByDirectory.size === 0 || !path.isAbsolute(absPath)) return ranges;
+	for (const [directory, scoped] of rangesByDirectory) {
+		if (pathIsWithinLexical(directory, absPath)) ranges = ranges ? [...ranges, ...scoped] : scoped;
+	}
+	return ranges;
 }
 
 /**
@@ -623,6 +638,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			} = await resolveArchiveSearchPaths(pathSpecs, this.session.cwd);
 			try {
 				const rangesByAbsPath = new Map<string, LineRange[]>();
+				const rangesByDirectory = new Map<string, LineRange[]>();
 
 				if (archiveUnreadable.length > 0 && resolvedPaths.length === archiveUnreadable.length) {
 					// All inputs were archive selectors we couldn't materialize; surface the
@@ -676,6 +692,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						const stats = await urlFilesystem.stat(absKey).catch(() => null);
 						if (!stats) {
 							throw new ToolError(`Path not found for line-range selector: ${spec.original}`);
+						}
+						if (stats.type === "directory" && !router.canHandle(resolved)) {
+							mergeRangesInto(rangesByDirectory, absKey, spec.ranges);
+							continue;
 						}
 						if (stats.type !== "file") {
 							throw new ToolError(`Line-range selector requires a single file: ${spec.original} is a directory`);
@@ -917,12 +937,16 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// A cross-line match is kept by its first line alone, so it carries its file's
 				// ranges to the renderer, which hides the continuation rows they exclude.
 				const rangesByMatch = new Map<GrepMatch, LineRange[]>();
-				if (rangesByAbsPath.size > 0) {
+				if (rangesByAbsPath.size > 0 || rangesByDirectory.size > 0) {
 					const filteredMatches: GrepMatch[] = [];
 					for (const match of result.matches) {
 						const abs = resolveSearchResultPath(searchPath, match.path);
 						// Native absolute matches can retain forward slashes on Windows; range keys use path.resolve.
-						const ranges = rangesByAbsPath.get(path.isAbsolute(match.path) ? path.resolve(abs) : abs);
+						const ranges = rangesForMatch(
+							path.isAbsolute(match.path) ? path.resolve(abs) : abs,
+							rangesByAbsPath,
+							rangesByDirectory,
+						);
 						if (!ranges) {
 							// Path has no line-range constraint (e.g. a peer entry without `:N-M`).
 							filteredMatches.push(match);

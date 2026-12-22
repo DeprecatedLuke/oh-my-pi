@@ -23,6 +23,7 @@
 - Added the `ultrasolve` magic keyword for maximum thinking with a self-contained solver handoff.
 - Added the `solver` model role for agents that take on hard problems. It uses the `slow` model until you assign one.
 - Added `bell` to `completion.notify` to ring the terminal bell when a turn completes.
+- `grep` accepts a line range on a directory, such as `src:1-40`, and applies it to every file below.
 
 ### Changed
 
