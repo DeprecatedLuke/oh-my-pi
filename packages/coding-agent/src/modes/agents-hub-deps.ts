@@ -18,7 +18,7 @@ import {
 import type { Settings } from "../config/settings";
 import agentCreationArchitectPrompt from "../prompts/system/agent-creation-architect.md" with { type: "text" };
 import agentCreationUserPrompt from "../prompts/system/agent-creation-user.md" with { type: "text" };
-import { createAgentSession } from "../sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "../sdk";
 import { refreshAgentDiscovery } from "../task";
 import { discoverAgents } from "../task/discovery";
 import { resolveAgentPrewalkDefault } from "../task/prewalk";
@@ -60,6 +60,8 @@ export function createAgentsHubDeps(
 	activeModelPattern?: string,
 	defaultModelPattern?: string,
 	sessionServiceTier?: (model: Model) => ServiceTier | undefined,
+	/** Secrets of the session whose user describes the agent; read when a specification is generated. */
+	hostSecrets?: () => Pick<CreateAgentSessionOptions, "inheritedSecrets" | "inheritedNamedSecrets">,
 ): AgentsHubDeps {
 	return {
 		browserSource: createModelBrowserSource(settings, sessionServiceTier),
@@ -149,6 +151,7 @@ export function createAgentsHubDeps(
 			if (!selectedModel) throw new Error("No available model to generate agent specification.");
 			const { session } = await createAgentSession({
 				cwd,
+				...hostSecrets?.(),
 				authStorage: modelRegistry.authStorage,
 				modelRegistry,
 				settings,

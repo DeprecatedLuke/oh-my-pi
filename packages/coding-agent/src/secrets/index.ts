@@ -430,7 +430,9 @@ async function buildOne(
 		entries.push(...inherited.filter(entry => entry.type === "plain" || !builtins.has(entry.content)), ...own);
 	}
 	const placeholderKey =
-		namedSecrets?.length || secretEntriesNeedPlaceholderKey([...entries, ...(runtime?.entries ?? [])])
+		namedSecrets?.length ||
+		runtime?.known.redacted.length ||
+		secretEntriesNeedPlaceholderKey([...entries, ...(runtime?.known.entries ?? [])])
 			? await getSecretPlaceholderKey(keyDir)
 			: await getExistingSecretPlaceholderKey(keyDir);
 	// Built-in credential-pattern entries come last so user-configured entries

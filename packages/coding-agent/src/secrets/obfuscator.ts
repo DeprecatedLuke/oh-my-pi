@@ -154,6 +154,8 @@ interface DeobfuscationMapping {
 	readonly recursive: boolean;
 	/** No static or regex-scanned secret owns this token. */
 	readonly namedOnly?: true;
+	/** The value was granted to another session of the spawn tree: known here, never restored. */
+	readonly redactOnly?: true;
 }
 
 const ANONYMOUS_PLACEHOLDER_INFO: SecretPlaceholderInfo = Object.freeze({});
@@ -429,6 +431,8 @@ export class SecretObfuscator {
 	/** The group's members by `secrets.modelFiles` glob, and the one serving every other model. */
 	#group: { fallback: SecretObfuscator; byModel: ReadonlyMap<string, SecretObfuscator> } | undefined;
 	readonly #entries: readonly SecretEntry[];
+	/** Values granted to another session that nothing here makes restorable but a grant of this one's own. */
+	readonly #redactOnlyValues = new Set<string>();
 	readonly #runtime: RuntimeSecrets;
 	readonly #keyDir: string | undefined;
 
@@ -557,7 +561,9 @@ export class SecretObfuscator {
 	static #follow(runtime: RuntimeSecrets, instance: WeakRef<SecretObfuscator>): void {
 		runtime.subscribe(added => {
 			const target = instance.deref();
-			if (target) target.#registerOwnPlainSecrets(added);
+			if (!target) return;
+			target.#registerRedactOnlyValues(added.redacted.filter(value => !runtime.isGrantedHere(value)));
+			target.#registerOwnPlainSecrets(added.entries);
 		});
 	}
 
@@ -565,13 +571,13 @@ export class SecretObfuscator {
 	 * Add plain secrets discovered after construction (values of a dotenv file
 	 * read during the session), for every instance sharing the runtime set: the
 	 * per-model group and the sessions of the spawn tree. No-op while outbound
-	 * obfuscation is switched off.
+	 * obfuscation is switched off. `source` is the absolute path of the file they came from.
 	 */
-	registerPlainSecrets(entries: readonly SecretEntry[]): void {
-		if (this.#obfuscating) this.#runtime.add(entries);
+	registerPlainSecrets(entries: readonly SecretEntry[], source?: string): void {
+		if (this.#obfuscating) this.#runtime.add({ entries, sources: source === undefined ? [] : [source] });
 	}
 
-	/** What a child session needs to redact the same secrets with its own instance. Named secrets are granted separately. */
+	/** What a child session needs to redact the same secrets with its own instance. Named secrets are granted separately; the runtime set carries only their redaction. */
 	inheritable(): InheritedSecrets {
 		const byModel: Record<string, readonly SecretEntry[]> = {};
 		for (const [glob, member] of this.#group?.byModel ?? []) byModel[glob] = member.#entries;
@@ -581,6 +587,24 @@ export class SecretObfuscator {
 			keyDir: this.#keyDir,
 			runtime: this.#runtime.port(),
 		};
+	}
+
+	/** Redact values this session holds no grant for. Their placeholders stay as they are in its tool calls. */
+	#registerRedactOnlyValues(values: readonly string[]): void {
+		for (const value of values) this.#configuredSecretValues.add(value);
+		for (const value of values) {
+			if (this.#replaceMappings.has(value)) continue;
+			const named = this.#namedPlainOrigins.get(value);
+			const restorable = named === undefined ? this.#plainMappings.has(value) : named.placeholder !== undefined;
+			if (named !== undefined) named.configured = true;
+			if (restorable) continue;
+			this.#redactOnlyValues.add(value);
+			const placeholder =
+				this.#regexPlaceholders.get(value) ?? this.#createPlaceholder(value, undefined, false, "redactOnly");
+			if (named !== undefined) named.placeholder = placeholder;
+			else this.#plainMappings.set(value, placeholder);
+			this.#hasConfiguredSecrets = true;
+		}
 	}
 
 	/**
@@ -600,6 +624,8 @@ export class SecretObfuscator {
 				}
 			} else {
 				if (content.length < MIN_OBFUSCATE_SECRET_LEN) continue;
+				// Found in a file too, the value is no longer known through another session's grant alone.
+				if (this.#redactOnlyValues.delete(content)) this.#createPlaceholder(content, friendlyName);
 				const named = this.#namedPlainOrigins.get(content);
 				if (named !== undefined) {
 					// The named token stays in use; removing the name must fall back to a plain one.
@@ -680,7 +706,7 @@ export class SecretObfuscator {
 			});
 		}
 		this.#configuredSecretValues.add(value);
-		const placeholder = this.#createPlaceholder(value, ephemeral ? `SECRET${n ?? 1}` : id, false, true);
+		const placeholder = this.#createPlaceholder(value, ephemeral ? `SECRET${n ?? 1}` : id, false, "named");
 		const info = Object.freeze({ id, ephemeral, n });
 		this.#plainMappings.set(value, placeholder);
 		this.#namedSecrets.set(id, { value, placeholder, info });
@@ -1530,7 +1556,7 @@ export class SecretObfuscator {
 			let shouldContinue = false;
 			const next = result.replace(PLACEHOLDER_RE, match => {
 				const mapped = this.#lookupLiveAlias(match);
-				if (mapped !== undefined) {
+				if (mapped !== undefined && !mapped.redactOnly) {
 					shouldContinue ||= mapped.recursive;
 					return mapped.secret;
 				}
@@ -1797,7 +1823,12 @@ export class SecretObfuscator {
 		return entry.probe === null || entry.probe.test(text);
 	}
 
-	#createPlaceholder(secret: string, friendlyName?: string, recursive = false, named = false): string {
+	#createPlaceholder(
+		secret: string,
+		friendlyName?: string,
+		recursive = false,
+		owner?: "named" | "redactOnly",
+	): string {
 		const hint = inferCaseHint(secret);
 		// Key the base on the EXACT secret value, never a case-folded form. The
 		// case hint is only a model-visible label. If two distinct secrets that
@@ -1831,7 +1862,7 @@ export class SecretObfuscator {
 		const preferredBase = this.#resolvePreferredPlaceholderBase(baseKey);
 		const preferredPlaceholder = buildPlaceholder(hint, preferredBase, sanitizedFriendlyName);
 		if (!this.#placeholderConflicts(preferredPlaceholder, secret)) {
-			this.#registerDeobfuscationAlias(preferredPlaceholder, secret, recursive, named);
+			this.#registerDeobfuscationAlias(preferredPlaceholder, secret, recursive, owner);
 			return preferredPlaceholder;
 		}
 
@@ -1839,7 +1870,7 @@ export class SecretObfuscator {
 			const fallbackBase = this.#reserveFallbackPlaceholderBase(baseKey, attempt);
 			const placeholder = buildPlaceholder(hint, fallbackBase, sanitizedFriendlyName);
 			if (!this.#placeholderConflicts(placeholder, secret)) {
-				this.#registerDeobfuscationAlias(placeholder, secret, recursive, named);
+				this.#registerDeobfuscationAlias(placeholder, secret, recursive, owner);
 				return placeholder;
 			}
 		}
@@ -2151,8 +2182,18 @@ export class SecretObfuscator {
 		}
 	}
 
-	#registerDeobfuscationAlias(placeholder: string, secret: string, recursive: boolean, named: boolean): void {
-		const mapping: DeobfuscationMapping = named ? { secret, recursive, namedOnly: true } : { secret, recursive };
+	#registerDeobfuscationAlias(
+		placeholder: string,
+		secret: string,
+		recursive: boolean,
+		owner?: "named" | "redactOnly",
+	): void {
+		const mapping: DeobfuscationMapping = {
+			secret,
+			recursive,
+			...(owner === "named" && { namedOnly: true }),
+			...(owner === "redactOnly" && { redactOnly: true }),
+		};
 		this.#registerDeobfuscationToken(placeholder, mapping);
 		const bare = placeholderWithoutFriendlyName(placeholder);
 		if (bare !== undefined) this.#registerDeobfuscationToken(bare, mapping);
@@ -2160,7 +2201,10 @@ export class SecretObfuscator {
 
 	#registerDeobfuscationToken(placeholder: string, mapping: DeobfuscationMapping): void {
 		const existing = this.#deobfuscateMap.get(placeholder);
-		if (existing === undefined || (!mapping.namedOnly && existing.secret === mapping.secret)) {
+		if (
+			existing === undefined ||
+			(existing.secret === mapping.secret && !mapping.redactOnly && (!mapping.namedOnly || existing.redactOnly))
+		) {
 			this.#deobfuscateMap.set(placeholder, mapping);
 		}
 	}

@@ -1,4 +1,4 @@
-import { isReadableUrlPath, type ReadToolDetails } from "./details/read";
+import { isReadableUrlPath, readDetailsLinkPath, type ReadToolDetails } from "./details/read";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { notebookToEditableText } from "@oh-my-pi/pi-natives";
@@ -1458,18 +1458,6 @@ function joinReadList(
 	return { content, layout, parts };
 }
 
-/**
- * Resolve the filesystem path a read result should hyperlink to: the explicit
- * `resolvedPath` when the read corrected/resolved the input, else the absolute
- * path plain-file reads record only in `meta.source`. Returns `null` for
- * URL/internal sources that are not fs paths.
- */
-function readDetailsLinkPath(details: ReadToolDetails | undefined): string | null {
-	if (typeof details?.resolvedPath === "string") return details.resolvedPath;
-	const source = details?.meta?.source;
-	return source?.type === "path" && typeof source.value === "string" ? source.value : null;
-}
-
 /** Identical reads tolerated before the loop hint is appended. */
 const REPEAT_READ_HINT_THRESHOLD = 3;
 /** Per-session cap on tracked read keys; the map resets when exceeded. */
@@ -1676,7 +1664,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const obfuscator = this.session.getObfuscator?.();
 		if (!obfuscator) return;
 		try {
-			obfuscator.registerPlainSecrets(collectDotenvSecrets(text));
+			const entries = collectDotenvSecrets(text);
+			if (entries.length > 0) obfuscator.registerPlainSecrets(entries, absolutePath);
 		} catch (error) {
 			logger.warn("Failed to parse dotenv file for secrets", { path: absolutePath, error: String(error) });
 		}

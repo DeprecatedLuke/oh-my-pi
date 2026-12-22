@@ -4,7 +4,8 @@ import { collectSecretIdsFromRichText } from "../atoms/transform";
 import { readSkillPromptDetails, SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import type { Settings } from "../config/settings";
 import type { SessionEntry } from "../session/session-entries";
-import { buildSecretObfuscator, getSecretPlaceholderKey } from "./index";
+import { type DotenvSourceJournal, recordedDotenvSources, recoverDotenvSecrets } from "./dotenv-sources";
+import { buildSecretObfuscator, getSecretPlaceholderKey, getSecretPlaceholderKeySync } from "./index";
 import { SECRET_ID_RE } from "./id";
 import { type NamedSecretEntry, SecretObfuscator } from "./obfuscator";
 import { type InheritedSecrets, RuntimeSecrets } from "./runtime-secrets";
@@ -19,7 +20,8 @@ export class SessionSecrets {
 	#ephemeralIndex = 0;
 	#pending = Promise.resolve();
 	readonly #runtime = new RuntimeSecrets();
-	readonly #parentLink = new AbortController();
+	readonly #links = new AbortController();
+	#recording = false;
 
 	constructor(
 		readonly settings: Settings,
@@ -29,10 +31,12 @@ export class SessionSecrets {
 		initial?: SecretObfuscator,
 		/** The parent session's secrets, for a child session. */
 		readonly inherited?: InheritedSecrets,
+		/** Keeps the paths of the dotenv files values came from, for a later process that opens the session. */
+		readonly journal?: DotenvSourceJournal,
 	) {
 		this.#obfuscator = initial;
 		const source = inherited ?? initial?.inheritable();
-		if (source) this.#runtime.link(source.runtime, this.#parentLink.signal);
+		if (source) this.#runtime.link(source.runtime, this.#links.signal);
 	}
 
 	/** The registry for the active transcript; its values never go over the session mirror. */
@@ -93,8 +97,33 @@ export class SessionSecrets {
 					logger.warn("Saved secrets could not be opened for this session");
 				}
 			}
+			await this.#recover(branch);
 			this.restore(await this.#build([...named.values()]));
+			this.#recordSources();
 		});
+	}
+
+	/** Dotenv values are kept in memory only, so a transcript from another process brings back its own. */
+	async #recover(branch: readonly SessionEntry[]): Promise<void> {
+		const { entries, sources } = await recoverDotenvSecrets(branch);
+		this.#runtime.add({ entries, sources });
+	}
+
+	/** Save the paths the active branch lacks, now and for every file found later here or in a child session. */
+	#recordSources(): void {
+		const { journal } = this;
+		if (!journal || this.#closed || !this.enabled) return;
+		if (!this.#recording) {
+			this.#recording = true;
+			this.#runtime.subscribe(({ sources }) => {
+				if (sources.length > 0) this.#recordSources();
+			}, this.#links.signal);
+		}
+		const known = this.#runtime.known.sources;
+		if (known.length === 0) return;
+		const recorded = recordedDotenvSources(journal.branch());
+		const missing = known.filter(source => !recorded.has(source));
+		if (missing.length > 0) journal.record(missing);
 	}
 
 	/** Preserve the departing scope only if a session switch rolls back. */
@@ -114,7 +143,9 @@ export class SessionSecrets {
 				this.#obfuscator?.setObfuscating(false);
 				return;
 			}
+			if (this.journal) await this.#recover(this.journal.branch());
 			this.#obfuscator = await this.#build(this.#obfuscator?.getNamedSecrets() ?? []);
+			this.#recordSources();
 		});
 	}
 
@@ -151,6 +182,7 @@ export class SessionSecrets {
 		}
 		const obfuscator = this.#obfuscator;
 		if (!obfuscator || this.#closed) throw new Error("Secret protection could not be initialized");
+		this.#runtime.grant([value]);
 		const placeholder = obfuscator.registerNamedSecret(id, value, entry);
 		return { id, n, placeholder };
 	}
@@ -180,7 +212,7 @@ export class SessionSecrets {
 	dispose(): void {
 		if (this.#closed) return;
 		this.#closed = true;
-		this.#parentLink.abort();
+		this.#links.abort();
 		this.#obfuscator = undefined;
 		void this.#store?.then(
 			store => store.close(),
@@ -190,7 +222,8 @@ export class SessionSecrets {
 	}
 
 	async #build(namedSecrets: readonly NamedSecretEntry[]): Promise<SecretObfuscator | undefined> {
-		return buildSecretObfuscator({
+		if (this.enabled) this.#runtime.grant(namedSecrets.map(({ value }) => value));
+		const built = await buildSecretObfuscator({
 			cwd: this.cwd(),
 			agentDir: this.agentDir,
 			keyDir: this.keyDir,
@@ -199,6 +232,12 @@ export class SessionSecrets {
 			modelFiles: cfgSecretsModelFiles.get(this.settings),
 			inherited: this.inherited,
 			runtime: this.#runtime,
+		});
+		if (built || !this.enabled) return built;
+		// Nothing to redact yet, but another session of the spawn tree may be granted a secret at any time.
+		return new SecretObfuscator([], () => getSecretPlaceholderKeySync(this.keyDir), {
+			runtime: this.#runtime,
+			keyDir: this.keyDir,
 		});
 	}
 

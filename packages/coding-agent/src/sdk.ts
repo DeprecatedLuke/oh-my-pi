@@ -537,6 +537,7 @@ import {
 } from "./mcp/settings";
 import { maskAssistantMessage, obfuscateProviderError, obfuscateProviderStream } from "./secrets/provider-stream";
 import type { InheritedSecrets } from "./secrets/runtime-secrets";
+import { createDotenvSourceJournal } from "./secrets/dotenv-sources";
 import { SessionSecrets } from "./secrets/session-secrets";
 import { cfgSecretsEnabled, isSecretsPasteEnabled, isSecretsScannerEnabled } from "./secrets/settings";
 import { SecretWireNumbers, SecretWireRequest } from "./secrets/wire-aliases";
@@ -2591,6 +2592,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		secretKeyDir,
 		undefined,
 		options.inheritedSecrets,
+		createDotenvSourceJournal(sessionManager),
 	);
 	startupCleanup.defer(() => secrets.dispose());
 	// The session's transformer for its active model (a `secrets.modelFiles` group member).

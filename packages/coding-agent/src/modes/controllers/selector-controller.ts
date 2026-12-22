@@ -874,6 +874,10 @@ export class SelectorController {
 			activeModelPattern,
 			defaultModelPattern,
 			model => this.ctx.session.effectiveServiceTier(model),
+			() => ({
+				inheritedSecrets: this.ctx.session.obfuscator?.inheritable(),
+				inheritedNamedSecrets: this.ctx.session.obfuscator?.getNamedSecrets(),
+			}),
 		);
 		const size = this.ctx.shell.size;
 		let hub: AgentsHubHandle | undefined;

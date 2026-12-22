@@ -29,6 +29,8 @@ import {
 	SecurityStore,
 	type SecurityTargetRequest,
 } from "../../src/security";
+import { SessionSecrets } from "../../src/secrets/session-secrets";
+import type { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
 
 const MOCK_SOURCE_ID = "security-coordinator-test";
@@ -179,6 +181,44 @@ describe("native security coordinator", () => {
 			initialCwd: repositoryRoot,
 		});
 		expect(reopened.getSessionId()).toBeTruthy();
+	});
+
+	test("redacts the caller's granted secrets in every scan request, and lets the scan use the grant", async () => {
+		const granted = "granted-to-the-caller-5e71";
+		await Bun.write(path.join(repositoryRoot, "src", "app.ts"), `export const key = "${granted}";\n`);
+		settings = Settings.isolated({
+			"security.enabled": true,
+			"compaction.enabled": false,
+			"secrets.enabled": "auto",
+		});
+		const secrets = new SessionSecrets(settings, stateRoot, () => repositoryRoot, stateRoot);
+		await secrets.load([]);
+		const { placeholder } = await secrets.register("deploy", granted);
+		const caller = "SecretCaller";
+		AgentRegistry.global().register({
+			id: caller,
+			displayName: caller,
+			kind: "main",
+			status: "running",
+			sessionFile: null,
+			session: { obfuscator: secrets.obfuscator } as unknown as AgentSession,
+		});
+		try {
+			const mock = mockModel([
+				{ content: [{ type: "toolCall", name: "grep", arguments: { pattern: placeholder, path: "src" } }] },
+				{ content: [publishCall] },
+				{ content: ["Security publication completed."] },
+			]);
+			const { terminal } = await runScan(coordinator(mock.model, {}, { ...MAIN, agentId: caller }), mock);
+			expect(terminal).toMatchObject({ phase: "completed" });
+			const requests = mock.calls.map(call => JSON.stringify(call.context));
+			// The search for the placeholder ran with the real value and found the line.
+			expect(requests[1]).toContain("export const key = ");
+			for (const request of requests) expect(request).not.toContain(granted);
+		} finally {
+			AgentRegistry.global().unregister(caller);
+			secrets.dispose();
+		}
 	});
 
 	test("keeps background reviewers in the caller's main Agent Hub and waits for their results", async () => {

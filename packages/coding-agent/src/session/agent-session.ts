@@ -302,6 +302,7 @@ import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/mes
 import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
+import { createDotenvSourceJournal } from "../secrets/dotenv-sources";
 import { SessionSecrets } from "../secrets/session-secrets";
 import { hasLiveOwnedService } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
@@ -3561,6 +3562,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				() => this.sessionManager.getCwd(),
 				this.settings.getAgentDir(),
 				config.obfuscator,
+				undefined,
+				createDotenvSourceJournal(this.sessionManager),
 			);
 		const providerBoundaryHost: SessionProviderBoundaryHost = {
 			agent: this.agent,

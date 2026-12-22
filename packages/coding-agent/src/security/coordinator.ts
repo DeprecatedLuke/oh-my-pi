@@ -275,6 +275,7 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 	const { session } = await createAgentSession({
 		cwd: input.executionRoot,
 		inheritedSecrets: obfuscator?.inheritable(),
+		inheritedNamedSecrets: parentObfuscator?.getNamedSecrets(),
 		authStorage: input.host.authStorage,
 		modelRegistry: input.host.modelRegistry,
 		settings: scanSettings,

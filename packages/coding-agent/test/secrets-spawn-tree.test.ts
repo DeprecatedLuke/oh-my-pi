@@ -32,6 +32,7 @@ import { localSession } from "./helpers/local-session";
 const CONFIGURED = "configured-parent-value-51c7";
 const OPUS_ONLY = "opus-only-parent-value-88d2";
 const FOUND = "found-by-reading-dotenv-3e90";
+const GRANTED = "granted-by-the-user-19af";
 const OPUS = { provider: "anthropic", id: "claude-opus-4-5" };
 
 let root: TempDir;
@@ -202,12 +203,69 @@ describe("secrets across a spawn tree", () => {
 			redactorOf(parent).registerPlainSecrets([{ type: "plain", content: later }]);
 			await worker.call("finished", "");
 			expect(outbound(child, later)).not.toContain(later);
+
+			await parent.register("deploy", GRANTED);
+			await worker.call("finished", "");
+			const sent = outbound(child, GRANTED);
+			expect(sent).not.toContain(GRANTED);
+			expect(redactorOf(child).deobfuscate(sent)).toBe(sent);
 		} finally {
 			main.close();
 			worker.close();
 			channel.port1.close();
 			channel.port2.close();
 		}
+	});
+
+	it.each(["on", "auto"])(
+		"redacts a value granted after the children started, without passing on the grant (%s)",
+		async mode => {
+			const settings = { "secrets.enabled": mode };
+			const parent = await openSecrets("project", undefined, settings);
+			const child = await openSecrets("child", redactorOf(parent).inheritable(), settings);
+			const grandchild = await openSecrets("grandchild", redactorOf(child).inheritable(), settings);
+			const sibling = await openSecrets("sibling", redactorOf(parent).inheritable(), settings);
+
+			const pasted = await child.register("pasted", GRANTED, { ephemeral: true });
+
+			for (const other of [parent, grandchild, sibling]) {
+				const sent = outbound(other, `Use ${GRANTED}.`);
+				expect(sent).not.toContain(GRANTED);
+				// Neither its own token nor the granted session's restores the value in its tool calls.
+				expect(redactorOf(other).deobfuscate(sent)).toBe(sent);
+				expect(redactorOf(other).deobfuscate(pasted.placeholder)).toBe(pasted.placeholder);
+			}
+			expect(redactorOf(child).deobfuscate(pasted.placeholder)).toBe(GRANTED);
+		},
+	);
+
+	it("keeps a withdrawn value redacted in every session but the one whose user withdrew it", async () => {
+		const parent = await openParent();
+		const child = await openSecrets("child", redactorOf(parent).inheritable());
+		const { placeholder } = await parent.register("deploy", GRANTED);
+		// The child's user grants and withdraws it too; the parent's grant came first.
+		await child.register("deploy", GRANTED);
+		expect(redactorOf(child).deobfuscate(placeholder)).toBe(GRANTED);
+
+		redactorOf(parent).removeNamedSecret("deploy");
+		redactorOf(child).removeNamedSecret("deploy");
+		await parent.reconfigure();
+
+		expect(outbound(parent, GRANTED)).toContain(GRANTED);
+		const sent = outbound(child, GRANTED);
+		expect(sent).not.toContain(GRANTED);
+		expect(redactorOf(child).deobfuscate(sent)).toBe(sent);
+		expect(redactorOf(child).deobfuscate(placeholder)).toBe(placeholder);
+	});
+
+	it("restores a value granted to another session once a file read here holds it too", async () => {
+		const parent = await openParent();
+		const child = await openSecrets("child", redactorOf(parent).inheritable());
+		await parent.register("deploy", GRANTED);
+		const sent = redactorOf(child).obfuscate(GRANTED);
+		redactorOf(child).registerPlainSecrets([{ type: "plain", content: GRANTED }]);
+		expect(redactorOf(child).obfuscate(GRANTED)).toBe(sent);
+		expect(redactorOf(child).deobfuscate(sent)).toBe(GRANTED);
 	});
 
 	it("redacts the parent's project and runtime secrets in a revived child's first request", async () => {

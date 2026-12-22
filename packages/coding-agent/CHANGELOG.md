@@ -38,6 +38,8 @@
 - Fixed subagents not redacting secrets of the session that started them, and the reverse for secrets a subagent finds.
 - Fixed `/tan` and forked ACP sessions sending secrets the original session had found or been given.
 - Fixed side requests and prompts being redacted with another model's `secrets.modelFiles` set.
+- Fixed secrets from dotenv files read in a session being sent to the model unredacted after resuming or forking it later.
+- Fixed security scans, vibe workers and already running subagents not redacting secrets you name or paste.
 
 ## [19.8.8] - 2026-12-21
 
