@@ -65,6 +65,8 @@
 - Fixed `--continue` resuming a subagent transcript.
 - Fixed plugin tool findings missing next to a review verdict in task results.
 - Fixed browser relay discovery across Linux PID namespaces.
+- Fixed ACP clients not showing the `find` tool as a search.
+- Fixed `/tree` showing raw arguments for searches in older sessions.
 
 ## [19.8.8] - 2026-12-21
 

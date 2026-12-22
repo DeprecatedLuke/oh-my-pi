@@ -260,6 +260,10 @@ describe("ACP event mapper", () => {
 		expect(events.flatMap(event => map(event, { getToolArgs: () => args }))).toEqual([]);
 	});
 
+	it("reports `find` and the older `search` tool as searches", () => {
+		expect(["find", "search"].map(toolName => mapToolKind(toolName))).toEqual(["search", "search"]);
+	});
+
 	it("maps proc:// controls as execution and reads as resources, never editor file locations", () => {
 		expect(mapToolKind("write", { path: "proc://build-42/kill" })).toBe("execute");
 		for (const [toolName, args, kind] of [

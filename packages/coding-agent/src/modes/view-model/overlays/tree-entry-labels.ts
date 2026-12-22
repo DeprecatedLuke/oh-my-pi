@@ -175,7 +175,9 @@ export function formatToolCall(name: string, args: Record<string, unknown>): str
 				.slice(0, 50);
 			return `[bash: ${cmd}${rawCmd.length > 50 ? "..." : ""}]`;
 		}
-		case "grep": {
+		case "grep":
+		// The name `grep` had in older sessions.
+		case "search": {
 			const pattern = String(args.pattern || "");
 			const input =
 				typeof args.paths === "string" || Array.isArray(args.paths)
