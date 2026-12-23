@@ -148,6 +148,23 @@ export function gatewayResponseHeaders(
 	return headers;
 }
 
+/** A 200 answer that streams `body` as server-sent events for a request on `model`. */
+export function sseResponse(model: Model<Api>, requestId: string, body: ReadableStream<Uint8Array>): Response {
+	return new Response(body, {
+		status: 200,
+		headers: {
+			...gatewayResponseHeaders(model, { requestId }),
+			"Content-Type": "text/event-stream; charset=utf-8",
+			"Cache-Control": "no-cache",
+			Connection: "keep-alive",
+			// Disable proxy buffering (nginx and ingress controllers honor this).
+			// Without it the SSE stream gets held until the buffer flushes, which
+			// stalls the long-thinking-budget calls we exist to support.
+			"X-Accel-Buffering": "no",
+		},
+	});
+}
+
 /**
  * Decode each run of percent-escapes on its own, so one malformed escape
  * elsewhere in the URL cannot hide an encoded token. A run that is not valid

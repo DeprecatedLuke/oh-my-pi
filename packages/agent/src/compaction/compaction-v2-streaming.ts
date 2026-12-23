@@ -27,9 +27,14 @@ import {
 	resolveOpenAIRequestSetup,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openOpenAIResponsesCompactionEventStream } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import {
+	openPiNativeCodexCompactionStream,
+	piNativeCodexCompactionUrl,
+} from "@oh-my-pi/pi-ai/providers/pi-native-client";
 import { ResponsesWebSocketTransportError } from "@oh-my-pi/pi-ai/providers/responses-websocket-connection";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
 import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
@@ -106,9 +111,22 @@ export interface CompactionV2Response {
 // Endpoint Resolution
 // ============================================================================
 
+/**
+ * Whether `model` rides an auth-gateway that compacts for it. The gateway's roster mark alone decides:
+ * `remoteCompaction` describes the provider's own endpoints, which a gateway does not answer.
+ */
+function usesGatewayCodexCompaction(model: Model): model is Model<"openai-codex-responses"> {
+	return (
+		model.transport === "pi-native" && model.gatewayCodexCompaction === true && model.api === "openai-codex-responses"
+	);
+}
+
 /** Resolve the streaming Responses endpoint for a V2-capable model. */
 export function getCompactionV2Endpoint(model: Model): string | undefined {
 	if (model.remoteCompaction?.enabled === false) return undefined;
+	if (model.transport === "pi-native") {
+		return usesGatewayCodexCompaction(model) ? piNativeCodexCompactionUrl(model) : undefined;
+	}
 	if (!isOpenAiRemoteCompactionApi(compactionV2Api(model))) return undefined;
 
 	const configuredEndpoint = model.remoteCompaction?.v2Endpoint ?? model.remoteCompaction?.streamingEndpoint;
@@ -132,6 +150,7 @@ export function shouldUseCompactionV2Streaming(
 	if (v2StreamingEnabled === false) return false;
 	// Amazon Bedrock's OpenAI routes accept `compaction_trigger` without an opt-in.
 	if (
+		model.transport !== "pi-native" &&
 		v2StreamingEnabled !== true &&
 		!(compactionV2Api(model) === "openai-responses" && isBedrockOpenAIUrl(model.baseUrl))
 	) {
@@ -203,7 +222,8 @@ function resolveCompactionV2Model(model: Model): string {
  */
 export function remoteCompactionPolicyModel(model: Model): CatalogPolicyInputs {
 	const api = compactionV2Api(model);
-	const overrideId = model.remoteCompaction?.model;
+	// A gateway picks its own compaction model; a local override never reaches it.
+	const overrideId = model.transport === "pi-native" ? undefined : model.remoteCompaction?.model;
 	const base = { provider: model.provider, providerType: model.providerType, api, reasoning: model.reasoning };
 	return overrideId == null
 		? { ...base, id: model.id, requestModelId: model.requestModelId, thinking: model.thinking }
@@ -223,10 +243,12 @@ export function resolveCompactionV2RetainedMessageBudget(value: number | undefin
 /**
  * Whether compaction to `model` takes the Responses Lite shape. It follows the
  * normal Codex turn, not the model's discovered `useResponsesLite` flag: the
- * backend caches the two requests together only when their shapes match.
+ * backend caches the two requests together only when their shapes match. An
+ * auth-gateway shapes both its turns and the compaction body it is sent, so a
+ * client behind one always builds the full shape.
  */
 export function compactionUsesResponsesLite(model: Model): boolean {
-	return model.api === "openai-codex-responses" && resolveCodexResponsesLite();
+	return model.api === "openai-codex-responses" && model.transport !== "pi-native" && resolveCodexResponsesLite();
 }
 
 /**
@@ -326,7 +348,7 @@ export async function requestCompactionV2Streaming(
 	const retryWait = options?.retryWait ?? ((delayMs: number) => Bun.sleep(delayMs));
 	const isCodexResponses = compactionV2Api(model) === "openai-codex-responses" || model.provider === "openai-codex";
 	let codexMetadata: OpenAICodexCompatibilityMetadata | undefined;
-	if (isCodexResponses && !shouldUseCodexProviderTransport(model)) {
+	if (isCodexResponses && model.transport !== "pi-native" && !shouldUseCodexProviderTransport(model)) {
 		// Metadata generation is request work; importing compaction policy must not load the Codex transport.
 		const { createOpenAICodexCompatibilityMetadata } =
 			await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
@@ -407,6 +429,22 @@ async function attemptCompactionV2Streaming(
 	};
 	if (options.codexMetadata) {
 		body.client_metadata = options.codexMetadata.clientMetadata;
+	}
+
+	if (usesGatewayCodexCompaction(model)) {
+		const eventStream = await openPiNativeCodexCompactionStream(
+			model,
+			{
+				body,
+				sessionId: request.sessionId,
+				compaction: options.codexCompaction,
+				codexAccessPrograms: options.codexAccessPrograms,
+				preferWebsockets: options.preferWebsockets,
+			},
+			// Extra CAs and proxies apply to the gateway as they do for its `/v1/pi/stream` turns.
+			{ endpoint, apiKey, signal, fetch: transportFetch(model, fetchImpl) },
+		);
+		return collectCompactionV2Events(eventStream, request);
 	}
 
 	if (shouldUseCodexProviderTransport(model)) {

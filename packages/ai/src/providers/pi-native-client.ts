@@ -18,6 +18,7 @@
 import * as os from "node:os";
 import { getAppName, getInstallId, readSseJson, type ServerSentEvent } from "@oh-my-pi/pi-utils";
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
+import type { PiNativeCodexCompactionRequest } from "../auth-gateway/routes/codex-compaction";
 import * as AIError from "../error";
 import { summarizeHtmlErrorBody } from "../error/html-body";
 import type {
@@ -25,6 +26,7 @@ import type {
 	AssistantMessageEvent,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
 	Context,
+	FetchImpl,
 	Model,
 	RawSseEvent,
 	SimpleStreamOptions,
@@ -150,6 +152,14 @@ export function piNativeTunnelUrl(model: Model<Api>): string | undefined {
 	return model.baseUrl ? `${model.baseUrl.replace(/\/+$/, "")}/v1/tunnel` : undefined;
 }
 
+/**
+ * The Codex V2 compaction route of the gateway a pi-native model streams through; undefined without a
+ * `baseUrl`. Only a model its gateway marked `gatewayCodexCompaction` is served there.
+ */
+export function piNativeCodexCompactionUrl(model: Model<Api>): string | undefined {
+	return model.baseUrl ? `${model.baseUrl.replace(/\/+$/, "")}/v1/pi/codex/compact` : undefined;
+}
+
 function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<string, string> {
 	const headers: Record<string, string> = {
 		"Content-Type": "application/json",
@@ -174,6 +184,43 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
 		if (!headers[authHeader]) headers[authHeader] = `Bearer ${apiKey}`;
 	}
 	return headers;
+}
+
+/**
+ * Ask a gateway to compact a Codex conversation and yield the provider's response events it relays.
+ *
+ * @throws {AIError.AuthGatewayError} with the gateway's status, before any event, when it refuses the
+ * request or the provider rejects it at once. A later failure arrives as an `error` event with a `status`.
+ */
+export async function openPiNativeCodexCompactionStream(
+	model: Model<Api>,
+	request: Omit<PiNativeCodexCompactionRequest, "modelId">,
+	options: { endpoint: string; apiKey: string; fetch: FetchImpl; signal?: AbortSignal },
+): Promise<AsyncGenerator<Record<string, unknown>>> {
+	const { signal } = options;
+	// The caller's signal bounds the request; Bun's own fetch ceiling (a `RequestInit` extension) must not cut it first.
+	const init: RequestInit & { timeout: false } = {
+		method: "POST",
+		headers: buildHeaders(model, options.apiKey),
+		body: JSON.stringify({ modelId: `${model.provider}/${model.id}`, ...request }),
+		signal,
+		timeout: false,
+	};
+	const response = await options.fetch(options.endpoint, init);
+	if (!response.ok) throw await decodeGatewayError(response);
+	if (!response.body) {
+		throw new AIError.AuthGatewayError("auth-gateway returned empty body", response.status, response.headers);
+	}
+	return readCompactionEvents(response.body, signal);
+}
+
+async function* readCompactionEvents(
+	body: ReadableStream<Uint8Array>,
+	signal: AbortSignal | undefined,
+): AsyncGenerator<Record<string, unknown>> {
+	yield* readSseJson<Record<string, unknown>>(body, signal);
+	// The reader ends quietly on an abort; a cut stream must not pass for a finished one.
+	signal?.throwIfAborted();
 }
 
 /**

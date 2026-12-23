@@ -225,6 +225,7 @@ omp auth-gateway check   [--strict] [--json]
 | `POST` | `/v1/messages`             | bearer | Anthropic Messages wire format                                                                                                                   |
 | `POST` | `/v1/responses`            | bearer | OpenAI Responses wire format                                                                                                                     |
 | `POST` | `/v1/pi/stream`            | bearer | Native `pi-ai` stream wire format                                                                                                                |
+| `POST` | `/v1/pi/codex/compact`     | bearer | Codex V2 compaction for pi-native clients; relays the provider's response events as SSE ([details](#codex-compaction-for-pi-native-clients))     |
 | `GET`  | `/v1/tunnel`               | bearer | Delta tunnel (WebSocket, `omp-tunnel.v1`): carries POSTs to the inference routes above, each uploading only what changed since the session's previous request |
 | `POST` | `/v1/systemone`            | bearer | TypeSafe System One judgments (`judge` models, e.g. `typesafe/jev-latest`); `/alpha/decisions` is the OpenRouter Decisions alias                 |
 | `POST` | `/v1/images/generations`   | bearer | Image generation, OpenAI Images JSON wire; `/v1/images` is the OpenRouter alias (`image` models)                                                 |
@@ -259,6 +260,19 @@ An omp whose `models.yml` points the `stencil` provider at the gateway (`baseUrl
 omp checks Spotlight access with `GET` on the same URL. The gateway applies the same client scope and forwards the check to Cloud. A `204 No Content` confirms access without running a ranking or recording inference usage. A custom ranking server can implement the same check; omp does not send dummy rankings if `GET` is unsupported.
 
 Spotlight accepts JSON with no `Content-Encoding`, `identity`, or a single `zstd` or `gzip` coding. omp keeps small requests plain and sends larger requests with zstd when that reduces their size. Both the HTTP body and the decoded JSON may be at most 32 MiB each (`413` otherwise). The gateway checks the wire size and forwards the bytes and their encoding unchanged; Cloud checks the decoded size. Unsupported or stacked content codings return `415`; malformed compressed data or JSON returns `400`.
+
+#### Codex compaction for pi-native clients
+
+`POST /v1/pi/codex/compact` compacts an `openai-codex-responses` conversation on the account its `/v1/pi/stream` turns use. The body is `{ modelId, body, sessionId?, compaction?, codexAccessPrograms?, preferWebsockets? }`:
+
+- `body` is a Codex request body whose last `input` item is `{ "type": "compaction_trigger" }`; its `prompt_cache_key` is the prompt-cache id. The gateway forwards only `instructions`, `input`, `tools`, `tool_choice`, `parallel_tool_calls`, `reasoning`, `text`, `include`, `prompt_cache_key` and `stream_options`. The wire model, endpoint, headers, identity metadata, service tier and credential are its own, whatever the caller sends.
+- `sessionId` is the session id the conversation's turns send. It selects the account.
+- `compaction` holds the lifecycle facts for the Codex turn metadata (`operationId`, `trigger`, `reason`, `phase`, `strategy`).
+- `codexAccessPrograms: false` and `preferWebsockets: false` turn those off for the request. Both are ignored from a scoped client.
+
+The answer is the provider's events, one `data:` frame each, ended by `data: [DONE]`, with `: keepalive` comments in between. A provider rejection within 15 seconds is answered with its HTTP status; a later failure is a final `{ "type": "error", "status", "code", "message" }` event.
+
+`GET /v1/pi/models` marks the models this route serves with `gatewayCodexCompaction: true`; any other model is answered `400`. A pi-native client sends compaction requests only for marked models. Rows from a gateway that predates the route carry no mark, so its clients use their other compaction methods. Upgrade the gateway to enable native Codex compaction; clients see the mark at their next roster refresh.
 
 There is no raw provider passthrough path. All supported model routes go through `pi-ai` provider logic so credential-specific request shaping, OAuth refresh-on-auth-error, and provider quirks stay centralized.
 

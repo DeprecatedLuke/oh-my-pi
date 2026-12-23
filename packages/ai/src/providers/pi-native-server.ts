@@ -124,24 +124,27 @@ const SSE_DONE = SSE_ENCODER.encode("data: [DONE]\n\n");
 const SSE_KEEPALIVE = SSE_ENCODER.encode(": keepalive\n\n");
 const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
 
+/** How {@link encodeSseEvents} ends the stream of one event source. */
+export interface SseEventEncoding<T> {
+	/** Whether `event` is the last one the client may see. Absent relays until the source ends. */
+	isTerminal?: (event: T) => boolean;
+	/**
+	 * The last frame when the source throws, so the client's iterator resolves
+	 * instead of hanging on the dropped connection.
+	 */
+	encodeFailure: (error: unknown) => object;
+	control?: AuthGatewayStreamControl;
+}
+
 /**
- * Ship every {@link AssistantMessageEvent} verbatim, SSE-framed.
- *
- * No per-event re-shaping: the pi-native client is pi-ai itself, so the
- * canonical event type IS the wire type. Including the rolling
- * `partial: AssistantMessage` on every delta is quadratic in turn length
- * on the wire, but for the loopback / sidecar topology this transport
- * targets (containerized omp → host gateway, robomp slot → omp-auth-gateway
- * sidecar) the bandwidth cost is negligible compared to provider latency —
- * and the client gets to feed the events straight into its existing
- * `AssistantMessageEventStream.push()` plumbing with zero translation.
+ * Ship every event of `events` as one SSE `data:` frame, ended by `[DONE]`, with
+ * keepalive comments while the source is silent. Reading starts at once.
  */
-export function encodeStream(
-	events: AssistantMessageEventStream,
-	_requestedModelId?: string,
-	_options?: SimpleStreamOptions,
-	control?: AuthGatewayStreamControl,
+export function encodeSseEvents<T>(
+	events: AsyncIterable<T>,
+	encoding: SseEventEncoding<T>,
 ): ReadableStream<Uint8Array> {
+	const { isTerminal, encodeFailure, control } = encoding;
 	let cancelled = control?.signal?.aborted === true;
 	let keepaliveTimer: NodeJS.Timeout | undefined;
 	const stopKeepalive = () => {
@@ -178,7 +181,7 @@ export function encodeStream(
 				for await (const event of events) {
 					if (cancelled) return;
 					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`));
-					if (event.type === "done" || event.type === "error") break;
+					if (isTerminal?.(event)) break;
 				}
 				if (!cancelled) {
 					controller.enqueue(SSE_DONE);
@@ -186,17 +189,7 @@ export function encodeStream(
 				}
 			} catch (err) {
 				if (!cancelled) {
-					// Best-effort error envelope so the client iterator resolves
-					// instead of hanging on the dropped connection. Shape matches the
-					// canonical `error` event minus the `error: AssistantMessage`
-					// payload (we don't have a usable one here); `streamPiNative`
-					// rebuilds that payload from its own model.
-					const message = err instanceof Error ? err.message : String(err);
-					controller.enqueue(
-						SSE_ENCODER.encode(
-							`data: ${JSON.stringify({ type: "error", reason: "error", errorMessage: message })}\n\n`,
-						),
-					);
+					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(encodeFailure(err))}\n\n`));
 					controller.enqueue(SSE_DONE);
 					controller.close();
 				}
@@ -210,6 +203,38 @@ export function encodeStream(
 			control?.signal?.removeEventListener("abort", markCancelled);
 			control?.onCancel?.(reason);
 		},
+	});
+}
+
+/**
+ * Ship every {@link AssistantMessageEvent} verbatim, SSE-framed.
+ *
+ * No per-event re-shaping: the pi-native client is pi-ai itself, so the
+ * canonical event type IS the wire type. Including the rolling
+ * `partial: AssistantMessage` on every delta is quadratic in turn length
+ * on the wire, but for the loopback / sidecar topology this transport
+ * targets (containerized omp → host gateway, robomp slot → omp-auth-gateway
+ * sidecar) the bandwidth cost is negligible compared to provider latency —
+ * and the client gets to feed the events straight into its existing
+ * `AssistantMessageEventStream.push()` plumbing with zero translation.
+ */
+export function encodeStream(
+	events: AssistantMessageEventStream,
+	_requestedModelId?: string,
+	_options?: SimpleStreamOptions,
+	control?: AuthGatewayStreamControl,
+): ReadableStream<Uint8Array> {
+	return encodeSseEvents(events, {
+		isTerminal: event => event.type === "done" || event.type === "error",
+		// Matches the canonical `error` event minus the `error: AssistantMessage`
+		// it normally carries (there is no usable one here); `streamPiNative`
+		// rebuilds that message from its own model.
+		encodeFailure: err => ({
+			type: "error",
+			reason: "error",
+			errorMessage: err instanceof Error ? err.message : String(err),
+		}),
+		control,
 	});
 }
 

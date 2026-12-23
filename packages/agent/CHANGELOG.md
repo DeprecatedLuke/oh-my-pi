@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Codex models behind an auth gateway never using remote compaction. Both the client and the gateway need this version.
+
 ## [19.8.9] - 2026-12-22
 
 ### Fixed

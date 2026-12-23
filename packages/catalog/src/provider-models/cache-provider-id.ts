@@ -86,6 +86,9 @@ function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string 
  * startup can name the namespace without running a command. Stencil instead
  * uses the resolved bearer: the same configured env name can switch workspaces.
  * Distinct from the provider's own namespace, which holds its direct roster.
+ * v2 refetches rosters written before rows carried `gatewayCodexCompaction`: a
+ * build of the same version would serve them unmarked until they expire. No
+ * Stencil row can carry the mark, so its namespace stays.
  */
 export function resolvePiNativeModelCacheProviderId(
 	providerId: string,
@@ -93,7 +96,7 @@ export function resolvePiNativeModelCacheProviderId(
 ): string {
 	const baseUrl = scope.baseUrl.trim().replace(/\/+$/, "");
 	if (providerId === "stencil") return `stencil:pi-native-v2:${stencilCacheScope(baseUrl, scope.apiKey)}`;
-	return `${providerId}:pi-native-v1:${Bun.hash(`${scope.apiKey ?? ""}\u0000${baseUrl}`).toString(36)}`;
+	return `${providerId}:pi-native-v2:${Bun.hash(`${scope.apiKey ?? ""}\u0000${baseUrl}`).toString(36)}`;
 }
 
 /** Whether a provider's model-cache namespace requires its resolved credential. */

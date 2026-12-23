@@ -3636,7 +3636,8 @@ function parseCodexResponseStatus(value: unknown): ResponseStatus | undefined {
 	}
 }
 
-function parseCodexResponseUsage(value: unknown): CodexResponseUsage | undefined {
+/** The well-typed fields of a Codex response's `usage`; undefined when it reports none. */
+export function parseCodexResponseUsage(value: unknown): CodexResponseUsage | undefined {
 	if (!value || typeof value !== "object") return undefined;
 	const usage: CodexResponseUsage = {};
 	let hasUsage = false;

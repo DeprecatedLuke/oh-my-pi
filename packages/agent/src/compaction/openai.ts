@@ -418,6 +418,8 @@ export interface RemoteCompactionResponse {
 
 export function shouldUseOpenAiRemoteCompaction(model: Model): boolean {
 	if (model.remoteCompaction?.enabled === false) return false;
+	// An auth-gateway has no `/responses/compact` route, whatever the model's direct endpoint serves.
+	if (model.transport === "pi-native") return false;
 	const compactionApi = model.remoteCompaction?.api ?? model.api;
 	// ChatGPT's Codex backend exposes V2 compaction on /codex/responses, but
 	// does not expose the OpenAI V1 /responses/compact endpoint. Only use the

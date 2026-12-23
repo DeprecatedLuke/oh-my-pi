@@ -18,6 +18,7 @@
  *   POST /v1/messages                      → Anthropic messages in/out
  *   POST /v1/responses                     → OpenAI Responses in/out
  *   POST /v1/pi/stream                     → native pi-ai stream in/out
+ *   POST /v1/pi/codex/compact              → Codex V2 compaction for pi-native clients (routes/codex-compaction)
  *   POST /v1/systemone | /alpha/decisions  → TypeSafe System One judgments (routes/systemone)
  *   POST /v1/images[/generations|/edits]   → image generation, OpenAI/OpenRouter wire (routes/images)
  *   POST /v1/audio/speech                  → text-to-speech, raw audio out (routes/speech)
@@ -72,8 +73,10 @@ import {
 	noStoreErrorResponse,
 	readBearerToken,
 	resolveClientIdentity,
+	sseResponse,
 	withCors,
 } from "./http";
+import { handleCodexCompaction, servesCodexCompaction } from "./routes/codex-compaction";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -472,19 +475,7 @@ async function runGatewayTurn(turn: GatewayTurn): Promise<Response> {
 				}
 			},
 		});
-		return new Response(sseStream, {
-			status: 200,
-			headers: {
-				...gatewayResponseHeaders(model, { requestId }),
-				"Content-Type": "text/event-stream; charset=utf-8",
-				"Cache-Control": "no-cache",
-				Connection: "keep-alive",
-				// Disable proxy buffering (nginx and ingress controllers honor this).
-				// Without it the SSE stream gets held until the buffer flushes, which
-				// stalls the long-thinking-budget calls we exist to support.
-				"X-Accel-Buffering": "no",
-			},
-		});
+		return sseResponse(model, requestId, sseStream);
 	} finally {
 		if (!streamOwnsLease) settle();
 	}
@@ -894,7 +885,12 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 
 /** `GET /v1/pi/models`: the `/v1/models` catalog as specs, from which pi-native clients build their rosters. */
 function handlePiNativeModelsList(opts: AuthGatewayRouteOptions): Response {
-	const body: PiNativeModelsResponse = { models: [...uniqueListedModels(opts)].map(toPiNativeModelSpec) };
+	const body: PiNativeModelsResponse = {
+		models: [...uniqueListedModels(opts)].map(model => ({
+			...toPiNativeModelSpec(model),
+			gatewayCodexCompaction: servesCodexCompaction(model) || undefined,
+		})),
+	};
 	return json(200, body);
 }
 
@@ -908,6 +904,7 @@ const LOGGABLE_PATHS: Record<string, true> = {
 	"/v1/usage": true,
 	"/v1/credentials/check": true,
 	"/v1/pi/stream": true,
+	"/v1/pi/codex/compact": true,
 	"/v1/systemone": true,
 	"/alpha/decisions": true,
 	"/v1/images/generations": true,
@@ -1018,6 +1015,9 @@ export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): Auth
 			// foreign-wire routes, just without the wire-format translation.
 			if (req.method === "POST" && pathname === "/v1/pi/stream") {
 				return await handlePiNative(opts, req, peer, sessionStates);
+			}
+			if (req.method === "POST" && pathname === "/v1/pi/codex/compact") {
+				return await handleCodexCompaction(opts, req, peer, sessionStates);
 			}
 
 			// TypeSafe System One judgments (jev). TypeSafe SDKs and omp's own

@@ -2006,6 +2006,13 @@ export interface Model<TApi extends Api = Api> {
 	 * the gateway predates that route.
 	 */
 	transport?: "pi-native";
+	/**
+	 * Set on a pi-native roster row when the gateway serves Codex V2 compaction for the model
+	 * (`POST /v1/pi/codex/compact`). It alone makes an OpenAI-protocol model eligible for native
+	 * compaction behind a gateway: {@link remoteCompaction} describes direct endpoints, which a gateway
+	 * does not answer. Absent from a gateway that predates the route.
+	 */
+	gatewayCodexCompaction?: boolean;
 	/** Standard Responses is opt-in and catalog-gated; either model/request false vetoes true. Codex keeps its independent policy. */
 	preferWebsockets?: boolean;
 	/**

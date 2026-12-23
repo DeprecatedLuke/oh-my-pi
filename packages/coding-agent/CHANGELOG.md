@@ -27,7 +27,6 @@
 ### Changed
 
 - Models that disable cross-fork prompt caching no longer replay the conversation for automatic titles, predictions, subagent progress checks, recaps or speculative compaction ([#23932](https://github.com/can1357/oh-my-pi/issues/23932)).
-- Claude Opus 5.6 and Sonnet 5.6 turns that fail schema enforcement are now discarded and retried at most three times.
 - Attached images are dropped automatically after a snapcompact compaction.
 - Changed refusal fallbacks to apply only to subagents and advisors; the main agent stays on its model.
 - Background task lists (`/jobs`, `proc://`, `wait`) show which agent runs, such as `[scout]`, instead of `[task]`.

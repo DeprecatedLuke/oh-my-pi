@@ -388,7 +388,7 @@ describe("ModelRegistry", () => {
 			const { fetch, requests } = routes({
 				[`${rosterGateway}/v1/pi/models`]: {
 					models: [
-						{ ...kept, sharesPromptCacheAcrossForks: true },
+						{ ...kept, sharesPromptCacheAcrossForks: true, gatewayCodexCompaction: true },
 						gatewayOnly,
 						{ ...gatewayOnly, id: "gpt-legacy", sharesPromptCacheAcrossForks: undefined },
 						otherProvider,
@@ -432,6 +432,9 @@ describe("ModelRegistry", () => {
 			const legacy = registry.find("openai-codex", "gpt-legacy");
 			expect(legacy?.transport).toBe("pi-native");
 			expect(legacy?.sharesPromptCacheAcrossForks).toBeUndefined();
+			// The gateway's compaction mark reaches the composed model, and only where the gateway set it.
+			expect(registry.find("openai-codex", kept.id)?.gatewayCodexCompaction).toBe(true);
+			expect(registry.find("openai-codex", "gpt-gateway-only")?.gatewayCodexCompaction).toBeUndefined();
 			expect(registry.find("openai-codex", pruned.id)).toBeUndefined();
 			expect(registry.find("openai-codex", otherProvider.id)).toBeUndefined();
 		});
