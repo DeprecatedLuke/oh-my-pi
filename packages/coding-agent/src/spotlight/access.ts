@@ -7,24 +7,31 @@ import { getAgentDbPath } from "@oh-my-pi/pi-utils";
 import { cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
 import type { AuthStorage } from "../session/auth-storage";
-import { peekStencilAuth, type StencilCredential } from "../stencil/credential";
+import { peekStencilAuth, StencilCredential, stencilKeyBaseUrl } from "../stencil/credential";
 import { SpotlightClient, spotlightAccess } from "./client";
 import { cfgSpotlightExperimentEnabled, cfgSpotlightModel, cfgSpotlightTimeoutMs, cfgSpotlightUrl } from "./settings";
 
 /**
- * Whether settings permit Spotlight requests to `url`. Nothing calls Spotlight unless `spotlight.experiment.enabled`;
- * `models.noSpotlight` / `models.offline` forbid it too, except to the default endpoint for a session whose model
- * Stencil itself serves (`sessionProvider` is `stencil`).
+ * The ranking endpoint: `spotlight.url` when it names one, else `/v1/spotlight` where the session's Stencil key is
+ * valid ({@link stencilKeyBaseUrl}): the gateway a `models.yml` key was configured with, or Stencil Cloud.
  */
-export function spotlightAllowed(
-	settings: Settings,
-	sessionProvider?: string,
-	url = cfgSpotlightUrl.get(settings),
-): boolean {
+function spotlightUrl(settings: Settings, authStorage?: AuthStorage, env?: Record<string, string | undefined>): string {
+	const configured = cfgSpotlightUrl.get(settings);
+	return configured === stencilCloudUrl("/v1/spotlight")
+		? stencilCloudUrl("/v1/spotlight", undefined, stencilKeyBaseUrl(authStorage, env))
+		: configured;
+}
+
+/**
+ * Whether settings permit Spotlight requests. Nothing calls Spotlight unless `spotlight.experiment.enabled`;
+ * `models.noSpotlight` / `models.offline` forbid it too, except without a custom `spotlight.url` for a session whose
+ * model the same Stencil deployment serves (`sessionProvider` is `stencil`).
+ */
+export function spotlightAllowed(settings: Settings, sessionProvider?: string): boolean {
 	return (
 		cfgSpotlightExperimentEnabled.get(settings) &&
 		((!cfgNoSpotlight.get(settings) && !cfgOffline.get(settings)) ||
-			(url === stencilCloudUrl("/v1/spotlight") && sessionProvider === "stencil"))
+			(sessionProvider === "stencil" && cfgSpotlightUrl.get(settings) === stencilCloudUrl("/v1/spotlight")))
 	);
 }
 
@@ -34,8 +41,8 @@ export interface CreateSpotlightClientOptions {
 	sessionProvider?: () => string | undefined;
 	/** The agent session id, read per request; omitted outside a session. */
 	sessionId?: () => string | undefined;
-	/** Defaults to a {@link StencilCredential} on the stored stencil.so login. */
-	credential?: StencilCredential;
+	/** The auth store whose Stencil key, and the endpoint it is for, are used; defaults to the stored stencil.so login. */
+	authStorage?: AuthStorage;
 	/** Defaults to `spotlight.timeoutMs`. */
 	timeoutMs?: number;
 }
@@ -45,14 +52,14 @@ export interface CreateSpotlightClientOptions {
  * access verdicts with every omp process through agent.db.
  */
 export function createSpotlightClient(settings: Settings, options: CreateSpotlightClientOptions = {}): SpotlightClient {
-	const url = cfgSpotlightUrl.get(settings);
+	const { authStorage } = options;
 	const storage = settings.getStorage();
 	return new SpotlightClient({
-		url,
+		url: () => spotlightUrl(settings, authStorage),
 		model: cfgSpotlightModel.get(settings),
 		timeoutMs: options.timeoutMs ?? cfgSpotlightTimeoutMs.get(settings),
-		credential: options.credential,
-		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.(), url),
+		credential: authStorage && new StencilCredential(authStorage),
+		allowRequest: () => spotlightAllowed(settings, options.sessionProvider?.()),
 		sessionId: options.sessionId,
 		storage,
 		...(storage && { probeLockPath: `${getAgentDbPath(settings.getAgentDir())}.spotlight-access` }),
@@ -75,11 +82,10 @@ export function spotlightSessionAccess(
 	sessionProvider?: string,
 	env: Record<string, string | undefined> = process.env,
 ): SpotlightSessionAccess {
-	const url = cfgSpotlightUrl.get(settings);
-	if (!spotlightAllowed(settings, sessionProvider, url)) return "unavailable";
+	if (!spotlightAllowed(settings, sessionProvider)) return "unavailable";
 	const auth = peekStencilAuth(authStorage, env);
 	if (auth.status === "missing") return "unavailable";
 	if (auth.status === "unknown" || !auth.token) return "unknown";
-	const access = spotlightAccess(url, auth.token, settings.getStorage());
+	const access = spotlightAccess(spotlightUrl(settings, authStorage, env), auth.token, settings.getStorage());
 	return access === "denied" ? "unavailable" : access;
 }

@@ -4,11 +4,6 @@
 
 ### Added
 
-- Added the "Thinking titles instead of summaries" setting (`thinkingTitles`), which shows what Claude is working on in the thinking block and the working line while it thinks.
-- Added Grok Voice 3.0 for `/live` calls on Stencil Cloud: set `live.model` to `xai/grok-voice-3.0`. It uses this machine's microphone and speaker, not a remote viewer's.
-- `generate_image` now works with only a Stencil login, using Grok Imagine Image 2.0 when no other image provider is available.
-- Mid-turn asides can be minimized to one line with `Alt+S` (`app.btw.fold`) or, in Tern, the minimize button. They also minimize on their own when you send another aside or the agent finishes its turn; a request passed to the agent stays visible
-- In Tern, `Alt+S` also minimizes a `/btw` note when it is newer than the latest aside
 - Added Perl syntax highlighting and structural summaries.
 - Added redaction of secret values from dotenv files in the working directory and any dotenv file read during the session.
 - Added `secrets.modelFiles` to use different secrets files for different models.
@@ -24,6 +19,10 @@
 - Added the `solver` model role for agents that take on hard problems. It uses the `slow` model until you assign one.
 - Added `bell` to `completion.notify` to ring the terminal bell when a turn completes.
 - `grep` accepts a line range on a directory, such as `src:1-40`, and applies it to every file below.
+- With Steering Target set to `aside`, `Tab` on an empty prompt minimizes the open aside above it; a shown prediction still takes `Tab` first
+- The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
+- Added a hidden `--resume-prefix '<json argv array>'` flag so launchers that wrap omp are kept when a terminal restores the session ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))
+- `omp usage reset` and `/usage reset` list each saved reset's id and title, and for Claude the limits it clears; the `/usage reset` picker shows the selected account's resets too ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Changed
 
@@ -32,12 +31,13 @@
 - Attached images are dropped automatically after a snapcompact compaction.
 - Changed refusal fallbacks to apply only to subagents and advisors; the main agent stays on its model.
 - Background task lists (`/jobs`, `proc://`, `wait`) show which agent runs, such as `[scout]`, instead of `[task]`.
+- Changed the `advisor` role to try its own model preferences before the `slow` chain when no advisor or slow role is configured, so Claude-only logins review with a different model than the default
+- In Tern, interactive (`pty`) commands open in a compact terminal floating at the top of the pane instead of a sheet covering the chat.
+- In Tern, `/btw` answers now look like mid-turn asides, open and minimized, and their text and code blocks select and copy like the agent's own replies. Right-click the question for the side chat's own actions.
+- In Tern, the minimize button on a mid-turn aside now shows only while the pointer is on the aside, like the buttons on a `/btw` answer.
 
 ### Fixed
 
-- Fixed thinking titles appearing cut off or unmarked when secret obfuscation is enabled; each title now arrives whole with secrets masked
-- Tern shows the live `Thinking…` row with Hide Thinking Blocks on, without showing reasoning text or leaving a row in history ([#23830](https://github.com/can1357/oh-my-pi/issues/23830)).
-- In Tern, a `/btw` question asked after a mid-turn aside now appears below it instead of above
 - Fixed a long-running auth gateway staying on an old Codex client version and hiding newer models.
 - Titles, summaries and other side requests on Antigravity CLI no longer disturb the main conversation, and handoffs reuse its prompt cache.
 - Fixed sessions failing on every request when a saved snapcompact image held a secret placeholder; its archived text is used instead.
@@ -68,20 +68,6 @@
 - Fixed browser relay discovery across Linux PID namespaces.
 - Fixed ACP clients not showing the `find` tool as a search.
 - Fixed `/tree` showing raw arguments for searches in older sessions.
-- With Steering Target set to `aside`, `Tab` on an empty prompt minimizes the open aside above it; a shown prediction still takes `Tab` first
-- The Fireworks Tier setting now also applies to Fireworks Nexus models that have a Priority lane ([#23851](https://github.com/can1357/oh-my-pi/pull/23851) by [@eggpeat](https://github.com/eggpeat)).
-- Added a hidden `--resume-prefix '<json argv array>'` flag so launchers that wrap omp are kept when a terminal restores the session ([#21064](https://github.com/can1357/oh-my-pi/pull/21064) by [@Dangerboi](https://github.com/Dangerboi))
-- `omp usage reset` and `/usage reset` list each saved reset's id and title, and for Claude the limits it clears; the `/usage reset` picker shows the selected account's resets too ([#19894](https://github.com/can1357/oh-my-pi/pull/19894) by [@Xytronix](https://github.com/Xytronix)).
-
-### Changed
-
-- Changed the `advisor` role to try its own model preferences before the `slow` chain when no advisor or slow role is configured, so Claude-only logins review with a different model than the default
-- In Tern, interactive (`pty`) commands open in a compact terminal floating at the top of the pane instead of a sheet covering the chat.
-- In Tern, `/btw` answers now look like mid-turn asides, open and minimized, and their text and code blocks select and copy like the agent's own replies. Right-click the question for the side chat's own actions.
-- In Tern, the minimize button on a mid-turn aside now shows only while the pointer is on the aside, like the buttons on a `/btw` answer.
-
-### Fixed
-
 - In Tern, mid-turn asides no longer show a "/btw answer ready" message when they finish.
 - `/usage` now shows how far a window past its limit is used (for example, `107% used` in red) instead of `0% free` or `100%`.
 - Opening a folder that came with its own `.git` (an unpacked archive, a shared drive) no longer runs commands set in that repository's git config ([#23864](https://github.com/can1357/oh-my-pi/issues/23864)).
@@ -98,6 +84,7 @@
 - Fixed local memory consolidation keeping the oldest raw memories and cutting mid-age entries in half when the corpus exceeds its prompt budget; it now keeps the newest whole entries and drops the oldest ([#23681](https://github.com/can1357/oh-my-pi/issues/23681)).
 - `omp usage` and `omp usage --json` now fail with an error when the auth broker's usage fetch fails, instead of exiting 0 with every account listed as having no usage data ([#23725](https://github.com/can1357/oh-my-pi/pull/23725) by [@baekjosh](https://github.com/baekjosh)).
 - `ast_grep` reports when a URL could not be fetched instead of saying no matches were found ([#23428](https://github.com/can1357/oh-my-pi/pull/23428) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Spotlight, live voice and Stencil web search sending a `stencil` key from `models.yml` to Stencil Cloud; requests now go to the `baseUrl` configured with the key, such as your auth gateway.
 
 ## [19.8.9] - 2026-12-22
 

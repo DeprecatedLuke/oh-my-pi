@@ -1,17 +1,23 @@
+import * as path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { AuthStorage, type FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { ParallelProvider, searchParallel } from "@oh-my-pi/pi-coding-agent/web/search/providers/parallel";
-import { USER_AGENT } from "@oh-my-pi/pi-utils";
+import { TempDir, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
+const configDir = TempDir.createSync("@pi-web-search-parallel-");
 const anonymous = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(anonymous);
+// An absent models.yml: the developer's own can configure a `stencil` key, and searches would go to its gateway.
+const modelRegistry = new ModelRegistry(anonymous, path.join(configDir.path(), "models.yml"));
 const model = modelRegistry.find("web", "parallel");
 if (!model) throw new Error("Expected bundled web/parallel model");
-afterAll(() => anonymous.close());
+afterAll(() => {
+	anonymous.close();
+	configDir.removeSync();
+});
 
 const endpoint = "https://api.parallel.ai/v1/search";
 const stencilEndpoint = "https://cloud.stencil.so/v1/search";
@@ -64,8 +70,18 @@ function restKey(key = "parallel-key"): AuthStorage {
 	} as unknown as AuthStorage;
 }
 
-/** Credentials that would route a keyless search: a Parallel key, or a Stencil one (env or a Tern pane's account). */
-const CREDENTIAL_ENV = ["PARALLEL_API_KEY", "STENCIL_API_KEY", "TERN_PANE", "TERN_PANE_SOCKET"];
+/**
+ * What would route a keyless search: a Parallel key, a Stencil credential (env or a Tern pane's account), or another
+ * Stencil deployment.
+ */
+const CREDENTIAL_ENV = [
+	"PARALLEL_API_KEY",
+	"STENCIL_API_KEY",
+	"STENCIL_CLOUD_URL",
+	"STENCIL_SEARCH_URL",
+	"TERN_PANE",
+	"TERN_PANE_SOCKET",
+];
 const savedEnv = new Map(CREDENTIAL_ENV.map(name => [name, process.env[name]]));
 beforeEach(() => {
 	for (const name of CREDENTIAL_ENV) delete process.env[name];

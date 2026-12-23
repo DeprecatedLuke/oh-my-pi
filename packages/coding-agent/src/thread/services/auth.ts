@@ -234,6 +234,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"keys.setRuntime": (storage, provider, apiKey) => storage.keys.setRuntime(provider, apiKey),
 		"keys.removeRuntime": (storage, provider) => storage.keys.removeRuntime(provider),
 		"keys.setConfig": (storage, provider, config, options) => storage.keys.setConfig(provider, config, options),
+		"keys.setBaseUrl": (storage, provider, baseUrl) => storage.keys.setBaseUrl(provider, baseUrl),
 		"keys.removeConfig": (storage, provider) => storage.keys.removeConfig(provider),
 		"keys.clearConfig": storage => storage.keys.clearConfig(),
 		"keys.setResolver": (storage, resolver) => storage.keys.setResolver(resolver),

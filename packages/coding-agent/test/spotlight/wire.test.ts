@@ -33,6 +33,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { CLIENT_IDENTITY, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { asGlobalFetch, mockFetch } from "../helpers/fetch-mock";
 
 const tmpDirs: string[] = [];
@@ -371,8 +372,8 @@ describe("Spotlight request transport", () => {
 			"spotlight.url": url,
 			...(model && { "spotlight.model": model }),
 		});
-		const credential = new StencilCredential();
-		vi.spyOn(credential, "resolve").mockResolvedValue("test-token");
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("stencil", "test-token");
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			asGlobalFetch((input, init) => {
 				expect(String(input)).toBe(url);
@@ -380,8 +381,12 @@ describe("Spotlight request transport", () => {
 				return Response.json({ answers: { q: { scores: [1] } }, usage: { input_tokens: 1 } });
 			}),
 		);
-		const client = createSpotlightClient(settings, { credential });
-		await client.rank({ state: {}, source: "read", items: ["x"], questions: { q: "?" } });
+		const client = createSpotlightClient(settings, { authStorage });
+		try {
+			await client.rank({ state: {}, source: "read", items: ["x"], questions: { q: "?" } });
+		} finally {
+			authStorage.close();
+		}
 	});
 	it.each([
 		{ name: "plain", item: "🔭", encoding: null },

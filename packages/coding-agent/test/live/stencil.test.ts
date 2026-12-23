@@ -158,7 +158,11 @@ describe("live provider resolution", () => {
 	function authStorage(codexLogin: boolean, stencilKey?: string): AuthStorage {
 		return {
 			credentials: { hasOAuth: (provider: string) => codexLogin && provider === "openai-codex" },
-			keys: { get: async (provider: string) => (provider === "stencil" ? stencilKey : undefined) },
+			keys: {
+				get: async (provider: string) => (provider === "stencil" ? stencilKey : undefined),
+				source: (provider: string) =>
+					provider === "stencil" && stencilKey ? { kind: "api_key", concrete: true } : undefined,
+			},
 		} as unknown as AuthStorage;
 	}
 

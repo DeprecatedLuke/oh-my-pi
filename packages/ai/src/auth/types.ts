@@ -781,6 +781,8 @@ export interface AuthPeekOptions {
 export interface AuthSource extends CredentialOrigin {
 	/** False when the only auth is an ambient AUTHENTICATED_SENTINEL source (AWS profile, ADC). */
 	concrete: boolean;
+	/** The endpoint the user configured for the provider ({@link KeysApi.setBaseUrl}): its key is sent there. */
+	baseUrl?: string;
 }
 
 /** Completed request usage supplied to {@link UsageApi.observe}. */
@@ -1157,11 +1159,17 @@ export interface KeysApi {
 	 */
 	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void;
 	/**
-	 * Remove a single config-sourced API key (override or fallback).
+	 * Record the endpoint the user configured for the provider (`models.yml`
+	 * `providers.<name>.baseUrl`), often a gateway. {@link source} reports it, so a
+	 * request to another service of the provider can follow the key to it.
+	 */
+	setBaseUrl(provider: string, baseUrl: string): void;
+	/**
+	 * Remove a provider's config-sourced API key (override or fallback) and base URL.
 	 */
 	removeConfig(provider: string): void;
 	/**
-	 * Drop every config-sourced API key. Called by `ModelRegistry` before
+	 * Drop every config-sourced API key and base URL. Called by `ModelRegistry` before
 	 * re-parsing `models.yml` so removed entries actually disappear.
 	 */
 	clearConfig(): void;

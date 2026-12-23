@@ -49,6 +49,7 @@ export class KeyOverrides {
 	#runtimeOverrides: Map<string, string> = new Map();
 	#configOverrides: Map<string, string> = new Map();
 	#configFallbacks: Map<string, string> = new Map();
+	#configBaseUrls: Map<string, string> = new Map();
 	#configValueResolver: (config: string) => Promise<string | undefined>;
 
 	constructor(resolver?: (config: string) => Promise<string | undefined>) {
@@ -81,6 +82,15 @@ export class KeyOverrides {
 	/** Config value consulted only after stored OAuth/login credentials. */
 	fallbackKey(provider: string): string | undefined {
 		return this.#configFallbacks.get(provider);
+	}
+
+	/** The endpoint configured for the provider, which takes whatever key resolves for it. */
+	baseUrl(provider: string): string | undefined {
+		return this.#configBaseUrls.get(provider);
+	}
+
+	setBaseUrl(provider: string, baseUrl: string): void {
+		this.#configBaseUrls.set(provider, baseUrl);
 	}
 
 	/** Resolve a config value (env var name, "!command", literal) to the secret. */
@@ -129,20 +139,22 @@ export class KeyOverrides {
 	}
 
 	/**
-	 * Remove a single config-sourced API key (override or fallback).
+	 * Remove a provider's config-sourced API key (override or fallback) and base URL.
 	 */
 	removeConfig(provider: string): void {
 		this.#configOverrides.delete(provider);
 		this.#configFallbacks.delete(provider);
+		this.#configBaseUrls.delete(provider);
 	}
 
 	/**
-	 * Drop every config-sourced API key. Called by `ModelRegistry` before
+	 * Drop every config-sourced API key and base URL. Called by `ModelRegistry` before
 	 * re-parsing `models.yml` so removed entries actually disappear.
 	 */
 	clearConfig(): void {
 		this.#configOverrides.clear();
 		this.#configFallbacks.clear();
+		this.#configBaseUrls.clear();
 	}
 
 	/**
@@ -246,7 +258,13 @@ export class KeyCascade implements KeysApi {
 	 * Compact, structured counterpart to {@link KeyCascade.describe}; `env`
 	 * selects dedicated-only, alias-aware, or no environment fallback.
 	 */
-	source(provider: string, { env = "dedicated" }: AuthSourceOptions = {}): AuthSource | undefined {
+	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
+		const source = this.#classifySource(provider, options);
+		const baseUrl = this.#deps.overrides.baseUrl(provider);
+		return source && baseUrl ? { ...source, baseUrl } : source;
+	}
+
+	#classifySource(provider: string, { env = "dedicated" }: AuthSourceOptions = {}): AuthSource | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
 		if (this.#deps.overrides.runtimeKey(provider) !== undefined) return { kind: "runtime", concrete: true };
 		if (this.#deps.overrides.configKey(provider) !== undefined) return { kind: "config", concrete: true };
@@ -761,6 +779,10 @@ export class KeyCascade implements KeysApi {
 
 	setConfig(provider: string, apiKeyConfig: string, options?: { fallback?: boolean }): void {
 		this.#deps.overrides.setConfig(provider, apiKeyConfig, options);
+	}
+
+	setBaseUrl(provider: string, baseUrl: string): void {
+		this.#deps.overrides.setBaseUrl(provider, baseUrl);
 	}
 
 	removeConfig(provider: string): void {

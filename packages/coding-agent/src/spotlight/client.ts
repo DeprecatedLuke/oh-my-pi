@@ -241,7 +241,8 @@ export class SpotlightError extends Error {
 }
 
 export interface SpotlightClientOptions {
-	url?: string;
+	/** The ranking endpoint; a function is read per request. Defaults to Stencil Cloud's. */
+	url?: string | (() => string);
 	model?: string;
 	/** Budget of one {@link SpotlightClient.rank} call. */
 	timeoutMs: number;
@@ -262,7 +263,7 @@ export interface SpotlightClientOptions {
  * token `omp token stencil` prints). No retries: callers are inside a tool call and fall back to a rule instead.
  */
 export class SpotlightClient {
-	readonly url: string;
+	readonly #url: string | (() => string);
 	readonly model: string;
 	#timeoutMs: number;
 	#credential: StencilCredential;
@@ -287,7 +288,7 @@ export class SpotlightClient {
 	onAccessDenied?: (message: string) => void;
 
 	constructor(options: SpotlightClientOptions) {
-		this.url = options.url || stencilCloudUrl("/v1/spotlight");
+		this.#url = options.url || stencilCloudUrl("/v1/spotlight");
 		this.model = options.model || STENCIL_SPOTLIGHT_MODELS[0];
 		this.#timeoutMs = options.timeoutMs;
 		this.#credential = options.credential ?? new StencilCredential();
@@ -297,6 +298,11 @@ export class SpotlightClient {
 		this.#sessionId = options.sessionId;
 		this.#storage = options.storage;
 		this.#probeLockPath = options.probeLockPath;
+	}
+
+	/** The ranking endpoint the next request goes to. */
+	get url(): string {
+		return typeof this.#url === "string" ? this.#url : this.#url();
 	}
 
 	/**

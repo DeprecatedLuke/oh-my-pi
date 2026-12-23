@@ -85,7 +85,8 @@ export const cfgSpotlightUrl = register({
 	id: "spotlight.url",
 	env: STENCIL_SPOTLIGHT_URL_ENV,
 	type: "string",
-	// `STENCIL_CLOUD_URL`'s route; the variable above and a configured value both win over it.
+	// `STENCIL_CLOUD_URL`'s route; the variable above and a configured value both win over it. Left at this default,
+	// requests follow a `stencil` key from `models.yml` to its own `baseUrl` (`spotlightUrl` in access.ts).
 	default: stencilCloudUrl("/v1/spotlight"),
 });
 

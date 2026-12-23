@@ -747,6 +747,7 @@ export class ModelRegistry {
 	#runtimeModelOverlays: CustomModelOverlay[] = [];
 	// `fallback` ranks the key below stored login credentials (see registerProvider).
 	#runtimeProviderApiKeys: Map<string, { keyConfig: string; fallback: boolean }> = new Map();
+	#runtimeProviderBaseUrls: Map<string, string> = new Map();
 	#runtimeProviderOverrides: Map<string, ProviderOverride> = new Map();
 	// An endpoint override registered without models survives replacement of the
 	// fixed models; a gateway URL supplied by those models' registration does not.
@@ -956,6 +957,10 @@ export class ModelRegistry {
 	#installProviderApiKey(provider: string, keyConfig: string, options?: { fallback?: boolean }): void {
 		this.#customProviderApiKeys.set(provider, keyConfig);
 		if (!this.#owner) this.authStorage.keys.setConfig(provider, keyConfig, options);
+	}
+
+	#installProviderBaseUrl(provider: string, baseUrl: string): void {
+		if (!this.#owner) this.authStorage.keys.setBaseUrl(provider, baseUrl);
 	}
 
 	#invalidateAllCommandConfigs(): void {
@@ -1970,6 +1975,7 @@ export class ModelRegistry {
 		for (const [provider, { keyConfig, fallback }] of this.#runtimeProviderApiKeys) {
 			this.#installProviderApiKey(provider, keyConfig, { fallback });
 		}
+		for (const [provider, baseUrl] of this.#runtimeProviderBaseUrls) this.#installProviderBaseUrl(provider, baseUrl);
 		this.#providerOverrides.clear();
 		this.#modelOverrides.clear();
 		this.#configError = undefined;
@@ -3312,6 +3318,7 @@ export class ModelRegistry {
 				});
 			}
 
+			if (providerConfig.baseUrl) this.#installProviderBaseUrl(providerName, providerConfig.baseUrl);
 			// Store API key for fallback resolver AND register as config override
 			// so it wins over OAuth tokens from the broker — when the user pins a
 			// bearer in models.yml (e.g. for an auth-gateway baseUrl), that bearer
@@ -5958,6 +5965,7 @@ export class ModelRegistry {
 
 	#clearRuntimeProviderState(providerName: string): void {
 		this.#runtimeProviderApiKeys.delete(providerName);
+		this.#runtimeProviderBaseUrls.delete(providerName);
 		this.#runtimeProviderOverrides.delete(providerName);
 		this.#independentRuntimeRoutes.delete(providerName);
 		this.#runtimeCommandConfigsByProvider.delete(providerName);
@@ -6189,6 +6197,10 @@ export class ModelRegistry {
 			this.#installProviderApiKey(providerName, config.apiKey, { fallback });
 			// Persist runtime API keys so they survive #reloadStaticModels() cycles
 			this.#runtimeProviderApiKeys.set(providerName, { keyConfig: config.apiKey, fallback });
+		}
+		if (config.baseUrl) {
+			this.#installProviderBaseUrl(providerName, config.baseUrl);
+			this.#runtimeProviderBaseUrls.set(providerName, config.baseUrl);
 		}
 		this.#recordRuntimeCommandConfigs(providerName, config);
 		const probeBaseUrl = endpointTypeProbeBaseUrl(providerName, config);

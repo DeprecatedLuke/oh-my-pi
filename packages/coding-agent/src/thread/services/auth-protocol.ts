@@ -204,6 +204,7 @@ export type AuthStorageProtocol = {
 	"keys.setRuntime": RpcMethod<[provider: string, apiKey: string], void>;
 	"keys.removeRuntime": RpcMethod<[provider: string], void>;
 	"keys.setConfig": RpcMethod<[provider: string, apiKeyConfig: string, options?: { fallback?: boolean }], void>;
+	"keys.setBaseUrl": RpcMethod<[provider: string, baseUrl: string], void>;
 	"keys.removeConfig": RpcMethod<[provider: string], void>;
 	"keys.clearConfig": RpcMethod<[], void>;
 	"keys.setResolver": RpcMethod<[resolver: (config: string) => Promise<string | undefined>], void>;

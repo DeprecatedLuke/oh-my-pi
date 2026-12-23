@@ -1,7 +1,9 @@
+import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { getProxyForUrl } from "@oh-my-pi/pi-ai/utils/proxy";
 import { STENCIL_PROVIDER, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { LiveSocketAudio } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
+import { stencilKeyBaseUrl } from "../stencil/credential";
 import type { LiveClientMessage, LiveServerEvent, LiveUsage } from "./protocol";
 import { STENCIL_LIVE_LABEL, stencilUpgradeRefusal } from "./public-protocol";
 import {
@@ -22,9 +24,9 @@ export type VoiceTransportOptions = Omit<LiveTransportOptions, "endpoint" | "pro
 
 type Lifecycle = "idle" | "connecting" | "connected" | "closed";
 
-/** Stencil Cloud's voice call URL, as `ws(s)`. */
-export function stencilVoiceUrl(): string {
-	const url = webSocketUrl(stencilCloudUrl(STENCIL_VOICE_PATH));
+/** Stencil Cloud's voice call URL where the store's Stencil key is valid, as `ws(s)`. */
+export function stencilVoiceUrl(authStorage: AuthStorage): string {
+	const url = webSocketUrl(stencilCloudUrl(STENCIL_VOICE_PATH, undefined, stencilKeyBaseUrl(authStorage)));
 	url.searchParams.set("model", STENCIL_VOICE_MODEL);
 	return url.toString();
 }
@@ -110,7 +112,7 @@ export class VoiceTransport implements LiveCall {
 
 	/** Opens the socket and resolves once the server took the session's settings, the audio formats among them. */
 	async #openSocket(headers: Record<string, string>): Promise<void> {
-		const url = stencilVoiceUrl();
+		const url = stencilVoiceUrl(this.#options.authStorage);
 		const options = { headers, proxy: getProxyForUrl(STENCIL_PROVIDER, new URL(url)) } satisfies Bun.WebSocketOptions;
 		const socket: Bun.WebSocket = Reflect.construct(WebSocket, [url, options]);
 		this.#socket = socket;

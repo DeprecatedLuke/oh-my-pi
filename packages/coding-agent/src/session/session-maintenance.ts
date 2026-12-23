@@ -78,7 +78,6 @@ import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-u
 import { createSpotlightClient } from "../spotlight/access";
 import type { SpotlightClient } from "../spotlight/client";
 import { cfgSpotlightThinking } from "../spotlight/settings";
-import { StencilCredential } from "../stencil/credential";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
@@ -1448,7 +1447,7 @@ export class SessionMaintenance {
 		return createSpotlightClient(this.#host.settings, {
 			sessionProvider: () => this.#model?.provider,
 			sessionId: () => this.#host.sessionManager.getSessionId(),
-			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
+			authStorage: this.#host.modelRegistry.authStorage,
 			timeoutMs: 30_000,
 		});
 	}

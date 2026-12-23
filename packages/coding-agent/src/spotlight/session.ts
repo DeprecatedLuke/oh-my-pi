@@ -1,6 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import type { Settings } from "../config/settings";
+import type { AuthStorage } from "../session/auth-storage";
 import type { CustomEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import intentField from "../prompts/spotlight/intent-field.md" with { type: "text" };
@@ -203,9 +204,11 @@ export function startSpotlightExperiment(
 	settings: Settings,
 	sessionManager: SessionManager,
 	getSessionProvider?: () => string | undefined,
+	authStorage?: AuthStorage,
 ): SpotlightExperiment | undefined {
 	if (!cfgSpotlightExperimentEnabled.get(settings)) return undefined;
 	const client = createSpotlightClient(settings, {
+		authStorage,
 		sessionProvider: getSessionProvider,
 		sessionId: () => sessionManager.getSessionId(),
 	});
@@ -222,9 +225,12 @@ export function startSpotlightExperiment(
  * How `omp find` ranks filenames outside a session: Spotlight's handle when {@link spotlightAllowed}, else undefined
  * (the judge ranks). Nothing is journaled, since no session exists.
  */
-export function standaloneFindSpotlight(settings: Settings): Pick<SpotlightSession, "client" | "thinking"> | undefined {
+export function standaloneFindSpotlight(
+	settings: Settings,
+	authStorage?: AuthStorage,
+): Pick<SpotlightSession, "client" | "thinking"> | undefined {
 	if (!spotlightAllowed(settings)) return undefined;
-	return { client: createSpotlightClient(settings), thinking: cfgSpotlightThinking.get(settings) };
+	return { client: createSpotlightClient(settings, { authStorage }), thinking: cfgSpotlightThinking.get(settings) };
 }
 
 /** The session's last journaled `spotlight:session` entry, as far as it is well-formed. */

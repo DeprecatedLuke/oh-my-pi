@@ -4,9 +4,11 @@
  */
 import { formatBytes, formatDuration, formatNumber, mixHex } from "@oh-my-pi/pi-utils";
 import chalk, { type ChalkInstance } from "@oh-my-pi/pi-utils/chalk";
+import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { closeDaemonClient } from "../daemon/client";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
+import { discoverSessionAuthStorage } from "../session/auth-broker-config";
 import { createSpotlightClient, spotlightAllowed } from "../spotlight/access";
 import { SpotlightError } from "../spotlight/client";
 import { shapeProbeFor } from "../spotlight/shape";
@@ -193,7 +195,10 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	const source = splitLines(read.text);
 	const query = cmd.query?.trim() ?? "";
 	const thinking = cfgSpotlightThinking.get(settings);
-	const client = createSpotlightClient(settings, { timeoutMs: RANK_TIMEOUT_MS });
+	const authStorage = await discoverSessionAuthStorage(undefined, { settings });
+	// Loads `models.yml` into the store: a `stencil` key there, and its endpoint, serve Spotlight too.
+	new ModelRegistry(authStorage, undefined, { settings });
+	const client = createSpotlightClient(settings, { authStorage, timeoutMs: RANK_TIMEOUT_MS });
 	try {
 		const { items, align } = scorableLines(source);
 		const started = performance.now();
@@ -240,6 +245,7 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 		process.exitCode = 1;
 	} finally {
 		client.close();
+		authStorage.close();
 		await closeDaemonClient();
 	}
 }

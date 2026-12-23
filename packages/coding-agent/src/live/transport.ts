@@ -8,7 +8,7 @@ import { $env, CLIENT_IDENTITY, isRecord, logger, toError, USER_AGENT } from "@o
 import { STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import type { ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
-import { StencilCredential } from "../stencil/credential";
+import { StencilCredential, stencilKeyBaseUrl } from "../stencil/credential";
 import { generateCodexAttestation } from "./attestation";
 import {
 	buildLiveSessionPayload,
@@ -96,9 +96,9 @@ export function webSocketUrl(url: string): URL {
 	return socket;
 }
 
-/** Stencil Cloud's live socket URL: `/v1/live/sessions` on the Cloud origin, as `ws(s)`. */
-export function stencilLiveSessionsUrl(): string {
-	return webSocketUrl(stencilCloudUrl(STENCIL_LIVE_PATH)).toString();
+/** Stencil Cloud's live socket URL: `/v1/live/sessions` where the store's Stencil key is valid, as `ws(s)`. */
+export function stencilLiveSessionsUrl(authStorage: AuthStorage): string {
+	return webSocketUrl(stencilCloudUrl(STENCIL_LIVE_PATH, undefined, stencilKeyBaseUrl(authStorage))).toString();
 }
 
 /**
@@ -518,7 +518,7 @@ export class LiveTransport implements LiveCall {
 			initialItems: this.#options.initialItems,
 		});
 		const answer = await this.#openSideband({
-			url: stencilLiveSessionsUrl(),
+			url: stencilLiveSessionsUrl(this.#options.authStorage),
 			headers,
 			proxyScope: STENCIL_PROVIDER,
 			start: JSON.stringify(start),

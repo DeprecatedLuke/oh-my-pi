@@ -285,6 +285,10 @@ class RemoteKeys
 		this.invalidate();
 		this.#remote.notify("keys.setConfig", provider, apiKeyConfig, options);
 	}
+	setBaseUrl(provider: string, baseUrl: string): void {
+		this.invalidate();
+		this.#remote.notify("keys.setBaseUrl", provider, baseUrl);
+	}
 	removeConfig(provider: string): void {
 		this.invalidate();
 		this.#remote.notify("keys.removeConfig", provider);

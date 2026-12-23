@@ -64,9 +64,9 @@ export function stencilCloudTunnelUrl(baseUrl?: string): string {
 
 /**
  * One Cloud endpoint: the endpoint's own override env (`STENCIL_SPOTLIGHT_URL`, `STENCIL_SEARCH_URL`)
- * when set, else `path` under {@link stencilCloudOrigin}.
+ * when set, else `path` on the deployment `baseUrl` names; blank resolves through {@link stencilCloudOrigin}.
  */
-export function stencilCloudUrl(path: `/v1/${string}`, overrideEnv?: string): string {
+export function stencilCloudUrl(path: `/v1/${string}`, overrideEnv?: string, baseUrl?: string): string {
 	const override = overrideEnv ? $env[overrideEnv]?.trim() : undefined;
-	return override || `${stencilCloudOrigin()}${path}`;
+	return override || `${normalizeStencilCloudOrigin(baseUrl)}${path}`;
 }

@@ -3,7 +3,7 @@ import { STENCIL_SEARCH_URL_ENV, stencilCloudUrl } from "@oh-my-pi/pi-catalog/wi
 import { CLIENT_IDENTITY, errorMessage, isRecord, logger, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import { callMCP } from "../../../mcp/json-rpc";
-import { peekStencilAuth, StencilCredential } from "../../../stencil/credential";
+import { peekStencilAuth, StencilCredential, stencilKeyBaseUrl } from "../../../stencil/credential";
 import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import {
@@ -230,7 +230,8 @@ async function searchWithStencil(
 	}
 	if (!token || stencilPaused(token)) return undefined;
 	// Stencil Cloud's `POST /v1/search`: Parallel's Search API on Stencil's key, billed to the Stencil account.
-	const response = await (params.fetch ?? fetch)(stencilCloudUrl("/v1/search", STENCIL_SEARCH_URL_ENV), {
+	const url = stencilCloudUrl("/v1/search", STENCIL_SEARCH_URL_ENV, stencilKeyBaseUrl(authStorage));
+	const response = await (params.fetch ?? fetch)(url, {
 		method: "POST",
 		headers: {
 			Accept: "application/json",

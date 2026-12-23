@@ -7,6 +7,12 @@ import { ternStencilToken, ternStencilTokenState } from "./tern";
 export type StencilAuthPeek = { status: "present"; token?: string } | { status: "unknown" } | { status: "missing" };
 
 /**
+ * The token each store last resolved. A `models.yml` or `--api-key` key can only be resolved asynchronously, so
+ * {@link peekStencilAuth} reads it here once a request or access check has used it.
+ */
+const lastResolved = new WeakMap<AuthStorage, string>();
+
+/**
  * Synchronously inspect whether Stencil auth exists (`STENCIL_API_KEY`, an
  * active `stencil` credential in `authStorage`, or a Tern pane token).
  *
@@ -21,6 +27,10 @@ export function peekStencilAuth(
 	if (fromEnv) return { status: "present", token: fromEnv };
 	if (authStorage) {
 		const source = authStorage.keys.source(STREAM_AUTH_PROVIDER);
+		// A configured key outranks a stored login, so the login's token is not the one requests send.
+		if (source?.kind === "config" || source?.kind === "runtime") {
+			return { status: "present", token: lastResolved.get(authStorage) };
+		}
 		if (source) {
 			const cred = authStorage.credentials.get(STREAM_AUTH_PROVIDER);
 			const token = cred?.type === "oauth" ? cred.access : cred?.type === "api_key" ? cred.key : undefined;
@@ -34,12 +44,27 @@ export function peekStencilAuth(
 }
 
 /**
+ * The `baseUrl` configured for `stencil` in `models.yml`, often a gateway: Stencil Cloud requests with the key
+ * {@link StencilCredential} resolves from `authStorage` go there, as `stencil/*` model requests do. Undefined when none
+ * is configured, and for `STENCIL_API_KEY`, which is Stencil Cloud's.
+ */
+export function stencilKeyBaseUrl(
+	authStorage?: AuthStorage,
+	env: Record<string, string | undefined> = process.env,
+): string | undefined {
+	if (env[STREAM_AUTH_ENV]?.trim()) return undefined;
+	return authStorage?.keys.source(STREAM_AUTH_PROVIDER)?.baseUrl;
+}
+
+/**
  * Bearer credential presented to Stencil services (`omp stream`, `omp clip`,
  * `omp skill`, Spotlight).
  *
  * `STENCIL_API_KEY` wins outright (debug and CI: `STENCIL_API_KEY=test omp
- * stream …`); otherwise the stencil.so credential stored by `/login` is used,
- * else, in a Tern pane, the account Tern is signed in to ({@link ternStencilToken}).
+ * stream …`); otherwise the store's `stencil` key is used: a session store's
+ * `models.yml` key, which is only valid at {@link stencilKeyBaseUrl}, before the
+ * stencil.so credential stored by `/login`; else, in a Tern pane, the account
+ * Tern is signed in to ({@link ternStencilToken}).
  * Re-resolved on every call so a refreshed access token is sent after a
  * reconnect. `resolve()` returns null when none exists.
  */
@@ -72,7 +97,12 @@ export class StencilCredential {
 			}
 		}
 		const token = (await storage.keys.get(STREAM_AUTH_PROVIDER))?.trim();
-		return token || (await ternStencilToken());
+		if (token) {
+			lastResolved.set(storage, token);
+			return token;
+		}
+		// Tern's account is Stencil Cloud's: it must not be sent to a configured gateway whose own key is unset.
+		return stencilKeyBaseUrl(storage) ? null : await ternStencilToken();
 	}
 
 	/** Human guidance for a missing credential. */
