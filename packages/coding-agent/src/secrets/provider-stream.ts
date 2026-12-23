@@ -8,7 +8,7 @@ import {
 	setStreamingPartialJson,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { isRecord, parseStreamingJson, tryParseJson } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, parseStreamingJson, tryParseJson } from "@oh-my-pi/pi-utils";
 import { CostCapError } from "../session/cost-gate";
 import { obfuscateMessages, transformAssistantReplayText, transformNativeReplayText } from "./message-transform";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
@@ -638,7 +638,12 @@ export function maskAssistantMessage(
 				}
 				break;
 			case "anthropicCompaction":
-				if (hasSecret(providerPayload.content)) providerPayload = undefined;
+				if (hasSecret(providerPayload.content)) {
+					logger.warn("Dropped an Anthropic compaction summary that repeats a hidden secret", {
+						model: result.model,
+					});
+					providerPayload = undefined;
+				}
 				break;
 			case "antigravityCli":
 				// The agy-shaped copy of the step's tool call; replay falls back to the omp call.

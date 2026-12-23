@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { MessageChannel, type MessagePort } from "node:worker_threads";
-import type { Api, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import type { AnthropicCompactionPayload, Api, AssistantMessage, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -15,6 +15,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { obfuscateProviderContext } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import { obfuscateProviderStream } from "@oh-my-pi/pi-coding-agent/secrets/provider-stream";
 import type { InheritedSecrets } from "@oh-my-pi/pi-coding-agent/secrets/runtime-secrets";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -93,6 +94,19 @@ function outbound(secrets: SessionSecrets, text: string): string {
 			],
 		}),
 	);
+}
+
+/** A finished native compaction reply holding `summary`, after `secrets`' session has scanned it. */
+async function scannedCompaction(secrets: SessionSecrets, summary: string): Promise<AssistantMessage> {
+	const inner = new AssistantMessageEventStream();
+	const scanned = obfuscateProviderStream(redactorOf(secrets), inner);
+	const message: AssistantMessage = { ...createAssistantMessage("done"), providerPayload: compaction(summary) };
+	inner.push({ type: "done", reason: "stop", message });
+	return await scanned.result();
+}
+
+function compaction(content: string): AnthropicCompactionPayload {
+	return { type: "anthropicCompaction", provider: "anthropic", content, signature: "signed-summary" };
 }
 
 function endpoint(port: MessagePort): RpcEndpoint {
@@ -177,6 +191,24 @@ describe("secrets across a spawn tree", () => {
 		expect(opus).not.toContain(OPUS_ONLY);
 		expect(opus).toBe(redactorOf(parent).forModel(OPUS).obfuscate(text));
 		expect(redactorOf(child).obfuscate(text)).toContain(OPUS_ONLY);
+	});
+
+	it("keeps a subagent's compaction summary that holds only a per-model word", async () => {
+		await Bun.write(path.join(agentDir, "opus.yml"), `- { type: plain, content: "${OPUS_ONLY}" }\n`);
+		const settings = { "secrets.modelFiles": { "*opus*": "opus.yml" } };
+		const parent = await openParent(settings);
+		// A session exposes the member for its active model, and a spawn inherits from that one.
+		const child = await openSecrets("child", redactorOf(parent).forModel(OPUS).inheritable(), settings);
+
+		const kept = `Goal: finish the ${OPUS_ONLY} work.`;
+		expect((await scannedCompaction(child, kept)).providerPayload).toEqual(compaction(kept));
+		expect((await scannedCompaction(child, `Uses ${CONFIGURED}.`)).providerPayload).toBeUndefined();
+
+		// The list still applies to what the child sends that model.
+		const request = obfuscateProviderContext(redactorOf(child).forModel(OPUS), {
+			messages: [{ role: "user", content: kept, timestamp: 1 }],
+		});
+		expect(JSON.stringify(request)).not.toContain(OPUS_ONLY);
 	});
 
 	it("shares runtime secrets with a child on another thread, ahead of its result", async () => {
