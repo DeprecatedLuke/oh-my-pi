@@ -36,6 +36,7 @@ import * as binjaSettings from "../binja/settings";
 import * as mcpSettings from "../mcp/settings";
 import * as blobBrokerSettings from "../blob-broker/settings";
 import * as secretsSettings from "../secrets/settings";
+import * as languagesSettings from "../languages/settings";
 import * as ttsSettings from "../tts/settings";
 import * as sttSettings from "../stt/settings";
 import * as liveSettings from "../live/settings";
@@ -83,6 +84,7 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	mcpSettings,
 	blobBrokerSettings,
 	secretsSettings,
+	languagesSettings,
 	sttSettings,
 	collabSettings,
 	commandsSettings,

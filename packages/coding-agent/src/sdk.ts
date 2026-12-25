@@ -541,6 +541,14 @@ import {
 	cfgMcpShared,
 	cfgMcpStartupTimeoutMs,
 } from "./mcp/settings";
+import {
+	cfgModelLanguage,
+	cfgModelLanguages,
+	decodeProviderStream,
+	encodeContextForLanguage,
+	type LanguageCodec,
+	resolveModelLanguageCodec,
+} from "./languages";
 import { maskAssistantMessage, obfuscateProviderError, obfuscateProviderStream } from "./secrets/provider-stream";
 import type { InheritedSecrets } from "./secrets/runtime-secrets";
 import { createDotenvSourceJournal } from "./secrets/dotenv-sources";
@@ -5750,55 +5758,84 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// request, not the process-wide switch (the newest effect holder's): concurrent ACP/SDK
 		// sessions in one process each keep their own policy.
 		const secretWireNumbers = new SecretWireNumbers();
+		const sessionLanguageCodecs = new Map<string, LanguageCodec>();
 		const settingsAwareStreamFn: StreamFn = (streamModel, context, streamOptions) => {
 			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
 				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
 			}
-			const obfuscator = secrets.obfuscator?.obfuscates() ? secrets.obfuscator : undefined;
-			const secretWire =
-				obfuscator && !streamModel.requiresGlyphTokenization
-					? new SecretWireRequest(obfuscator, secretWireNumbers, context)
-					: undefined;
-			// Custom APIs take Context directly. Provider hooks and pi-native routing
-			// win before that registry lookup; those paths require payload proof.
-			const directContext =
-				secretWire !== undefined &&
-				streamModel.transport !== "pi-native" &&
-				!getProviderHooks(streamModel.provider)?.stream &&
-				getCustomApi(streamModel.api) !== undefined;
-			const outbound = directContext ? (secretWire?.projectContext(context) ?? context) : context;
-			const stream = withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
-				settingsBoundStreamFn(streamModel, outbound, {
-					...streamOptions,
-					thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
-					onPayload:
-						secretWire && !directContext
-							? async (payload, model, signal) => {
-									const project = secretWire.projectPayload(payload);
-									const replacement = await streamOptions?.onPayload?.(payload, model, signal);
-									const final = replacement === undefined ? payload : replacement;
-									const projected = project(final);
-									return projected === final ? replacement : projected;
-								}
-							: streamOptions?.onPayload,
-					// An attempt a replay-safe retry discarded was sent and may be billed: journal it as its
-					// own call so its tokens, cost and credits count, apart from the reply that replaced it.
-					onDiscardedAttempt:
-						streamOptions?.onDiscardedAttempt ??
-						((message, reason) =>
-							journalCompletion(sessionManager, { purpose: `stream-retry:${reason}`, usageOnly: true })?.(
-								message,
-							)),
-				}),
+			const runWithContext = (activeContext: Context, langCodec?: LanguageCodec) => {
+				const obfuscator = secrets.obfuscator?.obfuscates() ? secrets.obfuscator : undefined;
+				const secretWire =
+					obfuscator && !streamModel.requiresGlyphTokenization
+						? new SecretWireRequest(obfuscator, secretWireNumbers, activeContext)
+						: undefined;
+				// Custom APIs take Context directly. Provider hooks and pi-native routing
+				// win before that registry lookup; those paths require payload proof.
+				const directContext =
+					secretWire !== undefined &&
+					streamModel.transport !== "pi-native" &&
+					!getProviderHooks(streamModel.provider)?.stream &&
+					getCustomApi(streamModel.api) !== undefined;
+				const outbound = directContext
+					? (secretWire?.projectContext(activeContext) ?? activeContext)
+					: activeContext;
+				const stream = withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
+					settingsBoundStreamFn(streamModel, outbound, {
+						...streamOptions,
+						thinkingCapabilityDbPath: modelRegistry.modelsDbPath,
+						onPayload:
+							secretWire && !directContext
+								? async (payload, model, signal) => {
+										const project = secretWire.projectPayload(payload);
+										const replacement = await streamOptions?.onPayload?.(payload, model, signal);
+										const final = replacement === undefined ? payload : replacement;
+										const projected = project(final);
+										return projected === final ? replacement : projected;
+									}
+								: streamOptions?.onPayload,
+						// An attempt a replay-safe retry discarded was sent and may be billed: journal it as its
+						// own call so its tokens, cost and credits count, apart from the reply that replaced it.
+						onDiscardedAttempt:
+							streamOptions?.onDiscardedAttempt ??
+							((message, reason) =>
+								journalCompletion(sessionManager, { purpose: `stream-retry:${reason}`, usageOnly: true })?.(
+									message,
+								)),
+					}),
+				);
+				const wrapStream = (inner: AssistantMessageEventStream) => {
+					const redacted = obfuscator
+						? obfuscator.withOutputRedaction(() =>
+								obfuscateProviderStream(obfuscator, inner, secretWire?.canonicalize),
+							)
+						: inner;
+					return langCodec ? decodeProviderStream(langCodec, redacted) : redacted;
+				};
+				if (!obfuscator && !langCodec) return stream;
+				return stream instanceof Promise
+					? stream.then(wrapStream, error => {
+							throw obfuscator
+								? obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error))
+								: error;
+						})
+					: wrapStream(stream);
+			};
+
+			if (!cfgModelLanguage.get(settings)) {
+				return runWithContext(context);
+			}
+			const modelLanguages = cfgModelLanguages.get(settings);
+			if (Object.keys(modelLanguages).length === 0) {
+				return runWithContext(context);
+			}
+			return resolveModelLanguageCodec(
+				modelLanguages,
+				streamModel,
+				settings.getAgentDir(),
+				sessionLanguageCodecs,
+			).then(langCodec =>
+				runWithContext(langCodec ? encodeContextForLanguage(langCodec, context) : context, langCodec),
 			);
-			if (!obfuscator) return stream;
-			const scrub = (inner: AssistantMessageEventStream) =>
-				obfuscator.withOutputRedaction(() => obfuscateProviderStream(obfuscator, inner, secretWire?.canonicalize));
-			return stream instanceof Promise
-				? stream.then(scrub, error => {
-						throw obfuscator.withOutputRedaction(() => obfuscateProviderError(obfuscator, error));
-					})
-				: scrub(stream);
 		};
 		// The main turn and the requests that share its prompt cache already sent the
 		// full settings budget table, including levels the user never set. Advisors
