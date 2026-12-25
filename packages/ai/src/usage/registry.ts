@@ -1,7 +1,7 @@
 import type { Provider } from "../types";
 import type { CredentialRankingStrategy, UsageProvider } from "../usage";
 import { alibabaTokenPlanRankingStrategy, alibabaTokenPlanUsageProvider } from "./alibaba-token-plan";
-import { antigravityCliUsageProvider } from "./antigravity-cli";
+import { antigravityCliRankingStrategy, antigravityCliUsageProvider } from "./antigravity-cli";
 import { charmHyperUsageProvider } from "./charm-hyper";
 import { claudeRankingStrategy, claudeUsageProvider } from "./claude";
 import { clinePassUsageProvider } from "./cline-pass";
@@ -73,6 +73,7 @@ export function defaultUsageProvider(provider: Provider): UsageProvider | undefi
 
 const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>([
 	["alibaba-token-plan", alibabaTokenPlanRankingStrategy],
+	["antigravity-cli", antigravityCliRankingStrategy],
 	["openai-codex", codexRankingStrategy],
 	["anthropic", claudeRankingStrategy],
 	["cursor", cursorRankingStrategy],

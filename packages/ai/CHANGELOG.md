@@ -32,6 +32,7 @@
 - Fixed keyless Codex requests overwriting the caller's own authentication headers.
 - Interrupting an Antigravity CLI turn keeps its conversation, and tool calls it cannot run are refused without failing the turn.
 - Restoring an Antigravity CLI conversation no longer reuses history that holds a replaced image.
+- Fixed requests going to an Antigravity CLI account whose quota is spent while another signed-in account still has quota.
 
 ## [19.8.13] - 2026-12-24
 

@@ -8,7 +8,10 @@
  * `--gemini_dir` (as inference does) and parses agy's output.
  */
 import * as path from "node:path";
+import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import type {
+	CredentialRankingContext,
+	CredentialRankingStrategy,
 	UsageFetchContext,
 	UsageFetchParams,
 	UsageLimit,
@@ -138,4 +141,36 @@ export const antigravityCliUsageProvider: UsageProvider = {
 	fetchUsage: fetchAntigravityCliUsage,
 	supports: params => params.provider === PROVIDER && agyApiKey(params.credential) !== undefined,
 	validatesCredentials: false,
+};
+
+type AgyQuotaGroup = "gemini" | "other";
+
+/** The quota group a request spends; agy meters Gemini apart from its Claude and GPT models. */
+function requestQuotaGroup(context: CredentialRankingContext | undefined): AgyQuotaGroup {
+	if (context?.modelId === undefined) return "gemini";
+	return classifyModel(PROVIDER, context.modelId, { lenient: true }).class === "gemini" ? "gemini" : "other";
+}
+
+function quotaGroupLimits(report: UsageReport, group: AgyQuotaGroup): UsageLimit[] {
+	return report.limits.filter(limit => /gemini/i.test(limit.scope.tier ?? "") === (group === "gemini"));
+}
+
+/** Ranks agy accounts by the quota group the requested model spends, and blocks each group on its own. */
+export const antigravityCliRankingStrategy: CredentialRankingStrategy = {
+	findWindowLimits(report, context) {
+		const limits = quotaGroupLimits(report, requestQuotaGroup(context));
+		return {
+			primary: limits.find(limit => limit.scope.windowId === "5h"),
+			secondary: limits.find(limit => limit.scope.windowId === "7d"),
+		};
+	},
+	scopeLimits: (report, context) => quotaGroupLimits(report, requestQuotaGroup(context)),
+	blockScope: requestQuotaGroup,
+	blockScopes: context => (context ? [requestQuotaGroup(context)] : ["gemini", "other"]),
+	// agy also answers 429 without a reset while the account has quota left; a healthy report lifts that block.
+	healableBlockScopes: report => [
+		{ blockScope: "gemini", limits: quotaGroupLimits(report, "gemini") },
+		{ blockScope: "other", limits: quotaGroupLimits(report, "other") },
+	],
+	windowDefaults: { primaryMs: 5 * HOUR_MS, secondaryMs: WEEK_MS },
 };

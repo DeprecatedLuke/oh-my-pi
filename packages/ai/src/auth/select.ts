@@ -1181,15 +1181,29 @@ export class CredentialSelector {
 		passes.push({ allowBlocked: true, enforcePlanRequirement, enforceAccounts });
 		if (enforcePlanRequirement) passes.push({ allowBlocked: true, enforcePlanRequirement: false, enforceAccounts });
 		if (enforceAccounts) passes.push({ allowBlocked: true, enforcePlanRequirement: false, enforceAccounts: false });
-		// Blocked candidates rank earliest-unblock first, which would route a
-		// blocked explicit pin to an equally blocked sibling. Once the strict
-		// pass finds no unblocked account, the user's pin goes first.
-		const lastResortCandidates = explicitPin
-			? [explicitPin, ...candidates.filter(candidate => candidate !== explicitPin)]
-			: candidates;
 
+		let passCandidates = candidates;
 		let checkPoolExhaustion = this.#deps.affinity.isRestricted(provider, sessionId);
 		for (const pass of passes) {
+			if (pass.allowBlocked && passCandidates === candidates) {
+				// Ranking already puts the earliest-unblocking account first; an unranked pool is
+				// in session-hash order, which could pick an account blocked for days over one
+				// blocked for a minute.
+				if (!shouldRank) {
+					const unblockAt = new Map(
+						candidates.map(candidate => [
+							candidate,
+							this.#deps.blocks.blockedUntil(provider, providerKey, candidate.selection.index, blockScopes) ?? 0,
+						]),
+					);
+					passCandidates = candidates.toSorted((left, right) => unblockAt.get(left)! - unblockAt.get(right)!);
+				}
+				// Once the strict pass finds no unblocked account, a blocked explicit pin must
+				// not route to an equally blocked sibling.
+				if (explicitPin) {
+					passCandidates = [explicitPin, ...passCandidates.filter(candidate => candidate !== explicitPin)];
+				}
+			}
 			if (pass.allowBlocked && checkPoolExhaustion) {
 				checkPoolExhaustion = false;
 				const reason = this.#deps.blocks.describeOrgPolicyPoolExhaustion(
@@ -1200,7 +1214,7 @@ export class CredentialSelector {
 				);
 				if (reason) throw new AIError.MissingApiKeyError(provider, reason);
 			}
-			for (const candidate of pass.allowBlocked ? lastResortCandidates : candidates) {
+			for (const candidate of passCandidates) {
 				if (preflightFailures.has(candidate)) continue;
 				const candidateAccountKey = oauthAccountKey(candidate.selection.credential);
 				if (pass.enforceAccounts && (candidateAccountKey === undefined || !accountIds?.has(candidateAccountKey)))
