@@ -9,6 +9,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import {
 	type ExtensionFactory,
 	ExtensionRunner,
@@ -19,7 +20,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionHandoff } from "@oh-my-pi/pi-coding-agent/session/compaction/handoff";
+import { DEFAULT_COMPACTION_METHOD_ORDER } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../src/session/compaction/labels";
 import {
 	cfgCompactionEnabled,
@@ -28,9 +29,11 @@ import {
 	cfgCompactionMethodOrder,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { fileToolSession } from "./helpers/Ucodingagen24";
 
 const HANDOFF_SECRET = "HANDOFF_SECRET_TOKEN_12345";
 const HANDOFF_ARTIFACTS = new Bun.Glob("**/handoff-*.md");
@@ -258,6 +261,59 @@ describe("AgentSession handoff", () => {
 		expect(await Bun.file(sessionFile!).text()).toContain(JSON.stringify(handoffText));
 		expect(countEvents("auto_compaction_start")).toBe(0);
 		expect(countEvents("auto_compaction_end")).toBe(0);
+	});
+
+	it("marks only applied edits as modified in the handoff, including a partially rejected batch", async () => {
+		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "sloppy" }));
+		session.agent.setTools([new ReadTool(tools), new EditTool(tools, "sloppy")]);
+		for (const file of ["one.txt", "two.txt", "three.txt"]) await Bun.write(tempDir.join(file), "old\n");
+		const edit = (input: string) => ({ type: "toolCall" as const, name: "edit", arguments: { input } });
+		useMock([
+			{ content: [{ type: "toolCall", name: "read", arguments: { path: "one.txt:1" } }] },
+			{ content: [edit("@@:open one.txt\n@@:find\nold\n@@:rep\nnew")] },
+			{
+				content: [
+					edit("@@:open two.txt\n@@:find\nold\n@@:rep\nnew\n@@:open three.txt\n@@:find\nmissing\n@@:rep\nnew"),
+				],
+			},
+			{ content: ["Done"] },
+		]);
+		await session.prompt("Update the files");
+		mockHandoff();
+		const result = await session.compact(undefined, { mode: "handoff" });
+		expect(result.summary).toContain("one.txt (RW)");
+		expect(result.summary).toContain("two.txt (Write)");
+		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["one.txt", "two.txt"] });
+	});
+
+	it("lists a wrapped direct edit path once, by its file name, in the handoff", async () => {
+		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "replace" }));
+		session.agent.setTools([new EditTool(tools, "replace")]);
+		await Bun.write(tempDir.join("one.txt"), "old\n");
+		const args = { path: "[one.txt]", old_string: "old", new_string: "new" };
+		useMock([{ content: [{ type: "toolCall", name: "edit", arguments: args }] }, { content: ["Done"] }]);
+		await session.prompt("Update the file");
+		expect(await Bun.file(tempDir.join("one.txt")).text()).toBe("new\n");
+		mockHandoff();
+		await session.compact(undefined, { mode: "handoff" });
+		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["one.txt"] });
+	});
+
+	it("records deleted files and both ends of a move in the handoff even without changed lines", async () => {
+		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "apply_patch" }));
+		session.agent.setTools([new EditTool(tools, "apply_patch")]);
+		await Bun.write(tempDir.join("old.txt"), "old\n");
+		await Bun.write(tempDir.join("obsolete.txt"), "");
+		const input =
+			"*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n*** Delete File: obsolete.txt\n*** End Patch";
+		useMock([{ content: [{ type: "toolCall", name: "edit", arguments: { input } }] }, { content: ["Done"] }]);
+		await session.prompt("Move and remove the files");
+		mockHandoff();
+		await session.compact(undefined, { mode: "handoff" });
+		expect(lastCompaction().details).toEqual({
+			readFiles: [],
+			modifiedFiles: ["new.txt", "obsolete.txt", "old.txt"],
+		});
 	});
 
 	it("applies the handoff before the next tool-loop request without losing its result or queued input", async () => {
@@ -612,15 +668,7 @@ describe("AgentSession handoff", () => {
 
 		session.setAutoCompactionEnabled(true);
 
-		expect(cfgCompactionMethodOrder.get(session.settings)).toEqual([
-			"remote",
-			"snapcompact",
-			"handoff",
-			"spotlight",
-			"shake",
-			"smolscan",
-			"soft",
-		]);
+		expect(cfgCompactionMethodOrder.get(session.settings)).toEqual(DEFAULT_COMPACTION_METHOD_ORDER);
 		expect(session.autoCompactionEnabled).toBe(true);
 	});
 
@@ -684,6 +732,81 @@ describe("AgentSession handoff", () => {
 		// while cache affinity follows the main conversation.
 		expect(streamOptions.sessionId).toContain(":side:");
 		expect(streamOptions.parentSessionId).toBe(session.sessionId);
+	});
+
+	describe("handoff-session live", () => {
+		/** A session whose next turn ends over the compaction threshold. */
+		async function rebuildLive(handoffSession: "fork" | "live" = "live") {
+			await rebuild({
+				agent: { initialState: { model: { ...model, handoffSession } } },
+				settings: {
+					"compaction.idleMethodOrder": ["handoff"],
+					"compaction.methodOrder": ["handoff"],
+					"compaction.thresholdPercent": 1,
+					"contextPromotion.enabled": false,
+				},
+			});
+			return vi.spyOn(session, "releaseSideSession");
+		}
+		const overThreshold = { content: ["main reply"], stopReason: "stop" as const, usage: usage(190_000, 1_000) };
+
+		it("runs a turn-end threshold handoff on the session main turns use, without releasing it", async () => {
+			const release = await rebuildLive();
+			const main = useMock([overThreshold]);
+			const spy = mockHandoff();
+			await session.prompt("main question");
+			await session.waitForRunEnd();
+
+			const mainSessionId = main.calls[0]!.options?.sessionId;
+			if (!mainSessionId) throw new Error("Expected the main turn to send a session id");
+			const options = spy.mock.calls[0]![2];
+			expect(options.liveSession).toBe(true);
+			expect(options.streamOptions.sessionId).toBe(mainSessionId);
+			expect(options.streamOptions.cursorRole).toBe("fork");
+			expect(release).not.toHaveBeenCalled();
+			expect(hasCompaction()).toBe(true);
+		});
+
+		it("keeps a rejected live handoff out of the next turn", async () => {
+			await rebuildLive();
+			const spy = mockHandoff("not a handoff document");
+			useMock([overThreshold]);
+			await session.prompt("main question");
+			await session.waitForRunEnd();
+			expect(spy.mock.calls[0]![2].liveSession).toBe(true);
+			expect(hasCompaction()).toBe(false);
+
+			const mock = useMock([{ content: ["next reply"] }]);
+			await session.prompt("next question");
+			const sent = JSON.stringify(mock.calls[0]!.context.messages);
+			expect(sent).toContain("next question");
+			expect(sent).not.toContain("not a handoff document");
+			expect(sent).not.toContain("## Goal");
+		});
+
+		it("still forks, and releases the fork, for manual, idle, and not opted-in handoffs", async () => {
+			const spy = mockHandoff();
+			const expectFork = (release: { mock: { calls: string[][] } }) => {
+				const options = spy.mock.calls.at(-1)![2];
+				expect(options.liveSession).toBe(false);
+				expect(options.streamOptions.sessionId).toContain(":side:");
+				expect(release.mock.calls).toEqual([[options.streamOptions.sessionId!]]);
+			};
+			let release = await rebuildLive();
+			await session.compact(undefined, { mode: "handoff" });
+			expectFork(release);
+
+			release = await rebuildLive();
+			await session.runIdleCompaction();
+			expectFork(release);
+
+			release = await rebuildLive("fork");
+			useMock([overThreshold]);
+			await session.prompt("main question");
+			await session.waitForRunEnd();
+			expectFork(release);
+			expect(spy).toHaveBeenCalledTimes(3);
+		});
 	});
 
 	it("saves auto-handoff but not manual handoff when artifact writing is enabled", async () => {
@@ -866,113 +989,6 @@ describe("AgentSession handoff", () => {
 			);
 			expect(hasCompaction()).toBe(false);
 			expect(session.isBackgroundCompacting).toBe(false);
-		});
-	});
-
-	describe("antigravity-acp live session reuse", () => {
-		let acpModel: Model;
-		let altAcpModel: Model;
-		let capturedSessionIds: Array<string | undefined>;
-		let releasedSessionIds: string[];
-
-		const okSideStreamFn: StreamFn = (requestModel, _context, options) => {
-			capturedSessionIds.push(options?.sessionId);
-			const stream = new AssistantMessageEventStream();
-			const message = assistantMessage(requestModel, [{ type: "text", text: HANDOFF_TEXT }]);
-			queueMicrotask(() => stream.push({ type: "done", reason: "stop", message }));
-			return stream;
-		};
-
-		const failingSideStreamFn: StreamFn = (requestModel, _context, options) => {
-			capturedSessionIds.push(options?.sessionId);
-			const stream = new AssistantMessageEventStream();
-			const error = assistantMessage(requestModel, [], { stopReason: "error", errorMessage: "boom" });
-			queueMicrotask(() => stream.push({ type: "error", reason: "error", error }));
-			return stream;
-		};
-
-		beforeEach(async () => {
-			acpModel = { ...model, id: "acp-live", api: "antigravity-acp", provider: "antigravity-cli" } as Model;
-			altAcpModel = { ...acpModel, id: "acp-other" };
-			authStorage.keys.setRuntime("antigravity-cli", "test-key");
-			capturedSessionIds = [];
-			releasedSessionIds = [];
-			await rebuild({
-				agent: { initialState: { model: acpModel, systemPrompt: ["Test"], tools: [], messages: [] } },
-				settings: {
-					"compaction.methodOrder": ["handoff"],
-					"compaction.idleMethodOrder": ["handoff"],
-				},
-				config: { sideStreamFn: okSideStreamFn },
-			});
-			vi.spyOn(session, "releaseSideSession").mockImplementation(sessionId => {
-				releasedSessionIds.push(sessionId);
-			});
-		});
-
-		it("reuses the live sessionId without releasing it for non-speculative handoff on the active model", async () => {
-			await session.compact(undefined, { mode: "handoff" });
-
-			expect(capturedSessionIds).toEqual([session.sessionId]);
-			expect(releasedSessionIds).toEqual([]);
-		});
-
-		it("does not release the live sessionId when a live-reused antigravity-acp handoff fails", async () => {
-			await rebuild({
-				agent: { initialState: { model: acpModel, systemPrompt: ["Test"], tools: [], messages: [] } },
-				settings: { "compaction.methodOrder": ["handoff"] },
-				config: { sideStreamFn: failingSideStreamFn },
-			});
-			vi.spyOn(session, "releaseSideSession").mockImplementation(sessionId => {
-				releasedSessionIds.push(sessionId);
-			});
-
-			await expect(session.compact(undefined, { mode: "handoff" })).rejects.toThrow("boom");
-			expect(capturedSessionIds).toEqual([session.sessionId]);
-			expect(releasedSessionIds).toEqual([]);
-		});
-
-		it("keeps explicit-snapshot, speculative, and different-model antigravity-acp handoffs isolated on :side: and releases them", async () => {
-			const handoff = new SessionHandoff({
-				agent: session.agent,
-				sessionManager,
-				settings: session.settings,
-				modelRegistry,
-				sideStreamFn: okSideStreamFn,
-				obfuscator: () => undefined,
-				thinkingLevel: () => undefined,
-				sessionId: () => session.sessionId,
-				obfuscateTextForProvider: text => text,
-				convertMessagesToLlm: async messages => compactionModule.defaultConvertToLlm(messages),
-				sideRequestOptions: (m, sid, req) => session.sideRequestOptions(m, sid, req),
-				prepareConversationRequest: (m, ctx, opts) => session.prepareConversationRequest(m, ctx, opts),
-				releaseSideSession: sid => session.releaseSideSession(sid),
-			});
-
-			const controller = new AbortController();
-			// Explicit snapshot (background handoff)
-			await handoff.generateDocument(undefined, {
-				model: acpModel,
-				signal: controller.signal,
-				messages: [userMessage("snapshot")],
-			});
-			// Speculative flag
-			await handoff.generateDocument(undefined, {
-				model: acpModel,
-				signal: controller.signal,
-				speculative: true,
-			});
-			// Different model than active
-			await handoff.generateDocument(undefined, {
-				model: altAcpModel,
-				signal: controller.signal,
-			});
-
-			expect(capturedSessionIds).toHaveLength(3);
-			for (const sid of capturedSessionIds) {
-				expect(sid).toMatch(new RegExp(`^${session.sessionId}:side:`));
-			}
-			expect(releasedSessionIds).toEqual(capturedSessionIds as string[]);
 		});
 	});
 });

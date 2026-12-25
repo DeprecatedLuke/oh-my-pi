@@ -860,13 +860,4 @@ describe("ComposerPredictionController metrics", () => {
 		);
 		await metrics.shutdown();
 	});
-
-	it.each<[string, Model]>([
-		["antigravity-acp", { ...MODEL, api: "antigravity-acp", provider: "antigravity-cli" }],
-		["a model without cross-fork cache sharing", { ...MODEL, sharesPromptCacheAcrossForks: false }],
-	])("skips speculative prediction on %s", (_case, model) => {
-		const { controller, turns } = harness({ model });
-		controller.request();
-		expect(turns).toHaveLength(0);
-	});
 });

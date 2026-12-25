@@ -5,7 +5,6 @@
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "../error";
 import { retryTransientCompletion } from "../oneshot-retry";
-import { withIsolatedAntigravitySession } from "../providers/antigravity-cli";
 import { sendsImageInputOnWire } from "../providers/vision-guard";
 import { completeSimple } from "../stream";
 import type { Api, AssistantMessage, Model, SimpleStreamOptions, Tool } from "../types";
@@ -57,33 +56,32 @@ export function chatTextBackend(model: Model<Api>, options: ChatTextBackendOptio
 			}
 			const response = await retryTransientCompletion(
 				() =>
-					withIsolatedAntigravitySession(model, "judge", { sessionId: options.sessionId }, sessionOverrides =>
-						completeSimple(
-							model,
-							{
-								systemPrompt: [prompt.system],
-								messages: [
-									{
-										role: "user",
-										content: prompt.images?.length
-											? [{ type: "text" as const, text: prompt.user }, ...prompt.images]
-											: prompt.user,
-										timestamp: Date.now(),
-									},
-								],
-								tools: prompt.retry ? [SUBMIT_JUDGMENT] : undefined,
-							},
-							{
-								apiKey: options.apiKey,
-								...sessionOverrides,
-								metadata: options.metadata,
-								maxTokens: JUDGMENT_CHAT_MAX_TOKENS,
-								temperature: 0,
-								disableReasoning: true,
-								toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
-								signal: judge.signal,
-							},
-						),
+					completeSimple(
+						model,
+						{
+							systemPrompt: [prompt.system],
+							messages: [
+								{
+									role: "user",
+									content: prompt.images?.length
+										? [{ type: "text" as const, text: prompt.user }, ...prompt.images]
+										: prompt.user,
+									timestamp: Date.now(),
+								},
+							],
+							tools: prompt.retry ? [SUBMIT_JUDGMENT] : undefined,
+						},
+						{
+							apiKey: options.apiKey,
+							sessionId: options.sessionId,
+							metadata: options.metadata,
+							maxTokens: JUDGMENT_CHAT_MAX_TOKENS,
+							temperature: 0,
+							disableReasoning: true,
+							toolChoice: prompt.retry ? { type: "function", name: SUBMIT_JUDGMENT.name } : undefined,
+							signal: judge.signal,
+							oneOff: true,
+						},
 					),
 				{ signal: judge.signal, provider: model.provider, baseUrl: model.baseUrl, onAttempt: options.onAttempt },
 			);

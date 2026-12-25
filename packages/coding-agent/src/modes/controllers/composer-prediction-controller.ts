@@ -1,5 +1,6 @@
 import { type AgentMessage, isExcludedFromContext } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { signal } from "@oh-my-pi/pi-tui";
 import type { MeterProvider } from "@opentelemetry/api";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -12,7 +13,6 @@ import {
 	parseComposerPredictionReply,
 	renderComposerPredictionPrompt,
 } from "../../session/composer-prediction";
-import { canForkPromptCache } from "../../session/fork-cache";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/queued-messages";
 import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
@@ -179,7 +179,7 @@ export class ComposerPredictionController {
 		const model = session.model;
 		if (
 			!model ||
-			!canForkPromptCache(model) ||
+			!canCacheTurnEndSideTurn(model) ||
 			session.isStreaming ||
 			session.isCompacting ||
 			this.#ctx.composer.text()

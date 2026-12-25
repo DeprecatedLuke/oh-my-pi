@@ -13,7 +13,6 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
-import { withIsolatedAntigravitySession } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
@@ -450,27 +449,26 @@ async function generateTitleOnlineWithModels(
 
 			const response = await retryTransientCompletion(
 				async () => {
-					const message = await withIsolatedAntigravitySession(model, "title", { sessionId }, sessionOverrides =>
-						completeSimple(
-							model,
-							{
-								systemPrompt,
-								messages,
-							},
-							{
-								apiKey: registry.resolver(model, sessionId),
-								...sessionOverrides,
-								maxTokens,
-								disableReasoning: true,
-								// Greedy decode: titling is extraction, not generation. Backends that
-								// default temperature high (e.g. Ollama's 0.8) otherwise garble names
-								// from the message ("hashline" → "HasHroshi"). Providers whose models
-								// reject sampling params drop this via `supportsSamplingParams`.
-								temperature: 0,
-								metadata,
-								signal,
-							},
-						),
+					const message = await completeSimple(
+						model,
+						{
+							systemPrompt,
+							messages,
+						},
+						{
+							apiKey: registry.resolver(model, sessionId),
+							sessionId,
+							maxTokens,
+							disableReasoning: true,
+							// Greedy decode: titling is extraction, not generation. Backends that
+							// default temperature high (e.g. Ollama's 0.8) otherwise garble names
+							// from the message ("hashline" → "HasHroshi"). Providers whose models
+							// reject sampling params drop this via `supportsSamplingParams`.
+							temperature: 0,
+							metadata,
+							signal,
+							oneOff: true,
+						},
 					);
 					// Every attempt that reached the provider was billed, failures included,
 					// so a transient retry must not discard the attempt it replaced.

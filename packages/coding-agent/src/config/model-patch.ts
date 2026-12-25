@@ -6,7 +6,13 @@ import { isRosterManagedModel, providerEntry } from "@oh-my-pi/pi-catalog/compat
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
-import { apiServesKind, modelKind, type ModelKind, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import {
+	apiServesKind,
+	type InputModality,
+	modelKind,
+	type ModelKind,
+	runnerApiKind,
+} from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER, stencilModelBaseUrl } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { createConfigHeaderResolver } from "./resolve-config-value";
@@ -15,7 +21,6 @@ import type { ModelOverride } from "./models-config-schema";
 /** Provider override config (baseUrl, headers, apiKey, compat, transport). */
 export interface ProviderOverride {
 	baseUrl?: string;
-	sharesPromptCacheAcrossForks?: boolean;
 	/** APIs covered by the provider `baseUrl`: effective APIs of custom models
 	 * inheriting that URL, plus a provider-level `api` for override-only
 	 * configs. `undefined` preserves the historical provider-wide override. */
@@ -96,7 +101,7 @@ export function mergeDiscoveredModel<TApi extends Api>(
 	existing: Model<TApi> | undefined,
 	providerOverride?: Pick<
 		ProviderOverride,
-		"baseUrl" | "baseUrlApis" | "headers" | "transport" | "authHeader" | "apiKey" | "sharesPromptCacheAcrossForks"
+		"baseUrl" | "baseUrlApis" | "headers" | "transport" | "authHeader" | "apiKey"
 	> &
 		Pick<ModelSpec<TApi>, "compat" | "remoteCompaction">,
 ): Model<TApi> {
@@ -118,11 +123,6 @@ export function mergeDiscoveredModel<TApi extends Api>(
 	);
 	const supportsTools = model.supportsTools ?? existing?.supportsTools;
 	if (supportsTools !== undefined) spec.supportsTools = supportsTools;
-	const sharesCache =
-		model.sharesPromptCacheAcrossForks ??
-		providerOverride?.sharesPromptCacheAcrossForks ??
-		existing?.sharesPromptCacheAcrossForks;
-	if (sharesCache !== undefined) spec.sharesPromptCacheAcrossForks = sharesCache;
 	type Compat = ModelSpec<TApi>["compat"];
 	spec.compat = mergeCompat<Compat, Compat>(spec.compat, providerOverride?.compat);
 	const merged = buildModel(spec);
@@ -255,14 +255,12 @@ export interface ModelPatch {
 	kind?: ModelKind;
 	reasoning?: boolean;
 	thinking?: ThinkingConfig;
-	input?: ("text" | "image")[];
+	input?: InputModality[];
 	imageInputDecoder?: Model<Api>["imageInputDecoder"];
 	imageCountBudget?: number;
 	snapcompactShape?: Model<Api>["snapcompactShape"];
 	tokenizer?: Model<Api>["tokenizer"];
 	supportsTools?: boolean;
-	sharesPromptCacheAcrossForks?: boolean;
-	supportsLiveHandoff?: boolean;
 	cost?: Partial<Model<Api>["cost"]>;
 	promptCache?: Model<Api>["promptCache"];
 	contextWindow?: number;
@@ -270,6 +268,7 @@ export interface ModelPatch {
 	maxContextWindow?: number;
 	maxTokens?: number;
 	omitMaxOutputTokens?: boolean;
+	sideTurnCache?: Model<Api>["sideTurnCache"];
 	/** WebSocket preference within catalog policy; explicit false disables transport selection. */
 	preferWebsockets?: boolean;
 	headers?: Record<string, string>;
@@ -305,15 +304,15 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 		if (result.thinking?.unverified) delete result.thinking;
 	}
 	if (patch.thinking !== undefined) result.thinking = patch.thinking;
-	if (patch.input !== undefined) result.input = patch.input;
+	if (patch.input !== undefined) {
+		result.input = patch.input;
+		result.inputConfig = patch.input;
+	}
 	if (patch.tokenizer !== undefined) result.tokenizer = patch.tokenizer;
 	if (patch.imageInputDecoder !== undefined) result.imageInputDecoder = patch.imageInputDecoder;
 	if (patch.imageCountBudget !== undefined) result.imageCountBudget = patch.imageCountBudget;
 	if (patch.snapcompactShape !== undefined) result.snapcompactShape = patch.snapcompactShape;
 	if (patch.supportsTools !== undefined) result.supportsTools = patch.supportsTools;
-	if (patch.sharesPromptCacheAcrossForks !== undefined)
-		result.sharesPromptCacheAcrossForks = patch.sharesPromptCacheAcrossForks;
-	if (patch.supportsLiveHandoff !== undefined) result.supportsLiveHandoff = patch.supportsLiveHandoff;
 	if (patch.promptCache !== undefined) {
 		result.promptCache = patch.promptCache;
 		result.promptCacheConfig = patch.promptCache;
@@ -321,6 +320,7 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.contextWindow !== undefined) result.contextWindow = patch.contextWindow;
 	if (patch.maxTokens !== undefined) result.maxTokens = patch.maxTokens;
 	if (patch.omitMaxOutputTokens !== undefined) result.omitMaxOutputTokens = patch.omitMaxOutputTokens;
+	if (patch.sideTurnCache !== undefined) result.sideTurnCache = patch.sideTurnCache;
 	if (patch.preferWebsockets !== undefined) result.preferWebsockets = patch.preferWebsockets;
 	if (patch.contextPromotionTarget !== undefined) result.contextPromotionTarget = patch.contextPromotionTarget;
 	if (patch.compactionModel !== undefined) result.compactionModel = patch.compactionModel;
@@ -389,8 +389,6 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	// compat must not replace it with the catalog's baseline limits.
 	built.contextWindow = result.contextWindow;
 	built.maxTokens = result.maxTokens;
-	// Explicit input and cost patches outrank catalog corrections.
-	if (patch.input !== undefined) built.input = patch.input;
 	// Patches never change model identity. Preserve already-resolved pricing,
 	// including earlier custom prices and the deliberate absence of a schedule.
 	built.cost = result.cost;

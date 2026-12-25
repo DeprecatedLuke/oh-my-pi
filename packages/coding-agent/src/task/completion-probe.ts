@@ -16,6 +16,7 @@
  * finishes, so without it the estimate stalls near 0% for minutes.
  */
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { canCacheMidTurnSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import {
 	formatDuration,
 	isInteractiveHost,
@@ -28,7 +29,6 @@ import {
 import type { Settings } from "../config/settings";
 import completionProbePrompt from "../prompts/system/subagent-completion-probe.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
-import { canForkPromptCache } from "../session/fork-cache";
 import { completionRecord } from "../session/model-usage-journal";
 import { cfgTaskCompletionProbe } from "./settings";
 
@@ -42,7 +42,7 @@ const PROBE_DELAYS_MS = [2, 5, 10, 30, 60].map(minutes => minutes * 60_000);
  * Whether a subagent spawned by a session at `parentDepth` gets completion probes.
  * Only the interactive TUI shows the estimate, so print/RPC/ACP/SDK hosts never pay
  * for it, and only the main agent's direct subagents (`parentDepth` 0) are probed.
- * Callers: the task executor and eval workpool, when building a run monitor.
+ * Callers: the task executor, eval workpool and vibe worker turns, when building a run monitor.
  */
 export function isCompletionProbeEnabled(settings: Settings, parentDepth: number): boolean {
 	return parentDepth === 0 && isInteractiveHost() && cfgTaskCompletionProbe.get(settings);
@@ -195,7 +195,7 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 	const probe = async (): Promise<void> => {
 		const session = options.session();
 		if (!session?.isStreaming || signal.aborted) return;
-		if (session.model && !canForkPromptCache(session.model)) return;
+		if (!session.model || !canCacheMidTurnSideTurn(session.model)) return;
 		try {
 			const usageOwner = {
 				sessionId: session.sessionManager.getSessionId(),

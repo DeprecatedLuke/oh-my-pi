@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, it, vi } from "bun:test";
 import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -11,7 +12,6 @@ import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import {
 	assistantMessage,
 	nextTitle,
-	sonnet,
 	stubTitleModel,
 	type TestSessionOptions,
 	useSessionHarness,
@@ -26,7 +26,7 @@ const CARD_REPLY = '<title nf="nf-md-flask" emoji="🧪" code="FLAKY">Fix flaky 
 const CARD_TITLE = "🧪 FLAKY: Fix flaky park tests";
 
 /** `side` answers side turns: the title fork. */
-interface SessionOptions extends Pick<TestSessionOptions, "model" | "settings" | "config" | "modelRegistry"> {
+interface SessionOptions extends Pick<TestSessionOptions, "settings" | "config" | "modelRegistry"> {
 	main?: MockModelOptions;
 	side?: MockModelOptions;
 }
@@ -34,7 +34,6 @@ interface SessionOptions extends Pick<TestSessionOptions, "model" | "settings" |
 function createSession({
 	main = { responses: [{ content: ["Reading the park tests first."] }] },
 	side = { handler: { content: [CARD_REPLY] } },
-	model,
 	settings,
 	config,
 	modelRegistry,
@@ -42,7 +41,6 @@ function createSession({
 	const sideModel = createMockModel(side);
 	const { session, mock } = harness.create({
 		mock: main,
-		model,
 		modelRegistry,
 		// The default `nf+emoji` follows the global theme's symbol preset, which an
 		// earlier file in the suite can leave on nerd glyphs; the card under test is emoji.
@@ -367,21 +365,18 @@ describe("AgentSession auto-titling", () => {
 		expect(titleInputs.at(-1)).toContain("TypeError thrown by the tokenizer");
 	});
 
-	it.each<[string, ai.Model]>([
-		["antigravity-acp", { ...createMockModel().model, api: "antigravity-acp", provider: "antigravity-cli" }],
-		["a model without cross-fork cache sharing", { ...sonnet(), sharesPromptCacheAcrossForks: false }],
-	])("skips title forking and falls back to the title model on %s", async (_case, model) => {
-		harness.authStorage.keys.setRuntime(model.provider, "test-key");
-		const { target, side } = createSession({
-			model,
-			settings: { "title.generator": "fork", "title.icons": "boring" },
-		});
-		const titleInputs = stubTitleModel("<title>Fix flaky park tests</title>");
-
-		await promptTitled(target, FIRST_MESSAGE);
-
-		expect(side.calls).toHaveLength(0);
-		expect(titleInputs).toEqual([`<user>\n${FIRST_MESSAGE}\n</user>`]);
-		expect(target.sessionName).toBe("Fix flaky park tests");
+	it("falls back to the title model without forking when side-turn-cache forbids mid-turn forks", async () => {
+		const { target, side } = createSession();
+		const provider = target.model!.provider;
+		const titleInputs = stubTitleModel("<title>Fix flaky park tests</title>", "<title>🧪 FLAKY</title>");
+		setRuntimeProviderRule(provider, { "side-turn-cache": "turn-end" });
+		try {
+			await promptTitled(target, FIRST_MESSAGE);
+			expect(side.calls).toHaveLength(0);
+			expect(titleInputs.length).toBeGreaterThanOrEqual(1);
+			expect(target.sessionName).toBe(CARD_TITLE);
+		} finally {
+			setRuntimeProviderRule(provider, undefined);
+		}
 	});
 });

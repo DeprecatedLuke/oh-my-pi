@@ -22,6 +22,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Context, Message, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { assignedHandoffSession } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -37,24 +38,23 @@ function createHandoffFileName(date = new Date()): string {
 	return `handoff-${fileTimestamp}.md`;
 }
 
-function isLiveTranscriptSnapshot(
-	messages: readonly AgentMessage[] | undefined,
-	liveMessages: readonly AgentMessage[],
-): boolean {
-	if (messages === undefined || messages === liveMessages) return true;
-	if (messages.length !== liveMessages.length) return false;
-	return messages.every((message, index) => message === liveMessages[index]);
-}
-
 function throwIfHandoffAborted(signal: AbortSignal): void {
 	if (signal.aborted) throw new CompactionCancelledError(undefined, { cause: signal.reason });
 }
 
-/** A fired deadline is a failure, not a cancel, so automatic maintenance moves on to its next method. */
-function throwIfHandoffTimedOut(deadline: AbortSignal | undefined, timeoutSeconds: number): void {
-	if (deadline?.aborted) {
-		throw new Error(`Handoff timed out after ${timeoutSeconds}s (compaction.handoffTimeoutSeconds)`);
+/**
+ * A handoff outlived `compaction.handoffTimeoutSeconds`. A failure, not a cancel, so automatic maintenance
+ * moves on to its next method; typed because, unlike a transport timeout, a retry would run as long again.
+ */
+export class HandoffTimeoutError extends Error {
+	constructor(timeoutSeconds: number) {
+		super(`Handoff timed out after ${timeoutSeconds}s (compaction.handoffTimeoutSeconds)`);
+		this.name = "HandoffTimeoutError";
 	}
+}
+
+function throwIfHandoffTimedOut(deadline: AbortSignal | undefined, timeoutSeconds: number): void {
+	if (deadline?.aborted) throw new HandoffTimeoutError(timeoutSeconds);
 }
 
 /** Request snapshot and cancellation owned by the compaction pass. */
@@ -63,8 +63,11 @@ export interface HandoffGenerationOptions {
 	signal: AbortSignal;
 	messages?: readonly AgentMessage[];
 	autoTriggered?: boolean;
-	/** True for background speculative/bridge runs that must never share the live provider session. */
-	speculative?: boolean;
+	/**
+	 * The conversation sits between turns and waits for this pass, so a model whose `handoff-session` is
+	 * "live" may take the handoff on the conversation's own provider session.
+	 */
+	betweenTurns?: boolean;
 	/** Sees every provider attempt's response, billed or failed, beside the spend journal. */
 	onAttempt?: (message: AssistantMessage) => void;
 }
@@ -110,10 +113,13 @@ export class SessionHandoff {
 	 * entry; this method rewrites no history.
 	 *
 	 * Auto generation returns undefined for unusable output so maintenance can try its next method.
+	 *
+	 * On the live session the provider sees a turn this transcript never gets. The transcript wins: later
+	 * requests never carry that turn, and a host that opted in rebuilds from their history.
 	 */
 	async generateDocument(
 		customInstructions: string | undefined,
-		{ model, signal: cancelSignal, messages, autoTriggered, speculative, onAttempt }: HandoffGenerationOptions,
+		{ model, signal: cancelSignal, messages, autoTriggered, betweenTurns, onAttempt }: HandoffGenerationOptions,
 	): Promise<string | undefined> {
 		const timeoutSeconds = cfgCompactionHandoffTimeoutSeconds.get(this.#host.settings);
 		const deadline = timeoutSeconds > 0 ? AbortSignal.timeout(timeoutSeconds * 1000) : undefined;
@@ -130,8 +136,7 @@ export class SessionHandoff {
 				timestamp: Date.now(),
 			};
 			markSideRequestStart(handoffPrompt);
-			const snapshot = [...(messages ?? this.#host.agent.state.messages)];
-			const handoffSnapshot: AgentMessage[] = [...snapshot, handoffPrompt];
+			const handoffSnapshot: AgentMessage[] = [...(messages ?? this.#host.agent.state.messages), handoffPrompt];
 			const journal = journalCompletion(this.#host.sessionManager, {
 				purpose: "compaction:handoff",
 				usageOnly: true,
@@ -141,22 +146,19 @@ export class SessionHandoff {
 			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, signal, model);
 			// The live system prompt and request shaping, as the main turn sends them: the handoff is one
 			// more turn over the same prefix.
-			const context = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model);
-			const sameModel = modelsAreEqual(model, this.#host.agent.state.model);
-			// A cold fork alone does not authorize appending to a live conversation.
-			// Recheck the captured prefix after asynchronous context preparation.
-			const reuseLiveSession =
-				(model.api === "antigravity-acp" || model.supportsLiveHandoff === true) &&
-				cacheSessionId === this.#host.sessionId() &&
-				sameModel &&
-				!speculative &&
-				!this.#host.agent.state.isStreaming &&
-				isLiveTranscriptSnapshot(snapshot, this.#host.agent.state.messages);
-			const requestSessionId = reuseLiveSession ? cacheSessionId : `${cacheSessionId}:side:${Snowflake.next()}`;
+			const onActiveModel = modelsAreEqual(model, this.#host.agent.state.model);
+			// The id main turns send, which a host may set apart from the session's own.
+			const liveSessionId =
+				betweenTurns && onActiveModel && assignedHandoffSession(model) === "live"
+					? this.#host.agent.sessionId
+					: undefined;
+			const requestSessionId = liveSessionId ?? `${cacheSessionId}:side:${Snowflake.next()}`;
 			const handoffRequest = this.#host.prepareConversationRequest(
 				model,
-				context,
+				await this.#host.agent.buildSideRequestContext(handoffLlmMessages, undefined, signal, model),
 				this.#host.sideRequestOptions(model, requestSessionId, {
+					// Never a main turn, even on the live session: it must not advance the conversation's controls.
+					cursorRole: "fork",
 					preferWebsockets: false,
 					initiatorOverride: "agent",
 					signal,
@@ -171,10 +173,7 @@ export class SessionHandoff {
 					{
 						streamOptions: handoffRequest.options,
 						completeImpl: async (requestModel, requestContext, requestOptions) => {
-							const options = requestModel.omitMaxOutputTokens
-								? { ...requestOptions, maxTokens: undefined }
-								: requestOptions;
-							const stream = await this.#host.sideStreamFn(requestModel, requestContext, options);
+							const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
 							const message = await stream.result();
 							journal?.(message);
 							onAttempt?.(message);
@@ -183,13 +182,13 @@ export class SessionHandoff {
 						telemetry: resolveTelemetry(this.#host.agent.telemetry, cacheSessionId),
 						thinkingLevel: this.#host.thinkingLevel(),
 						// One more turn over the live conversation: keep its reasoning.
-						conversationShaped: sameModel,
+						conversationShaped: onActiveModel,
+						liveSession: liveSessionId !== undefined,
 					},
 				);
 			} finally {
-				if (!reuseLiveSession) {
-					this.#host.releaseSideSession(requestSessionId);
-				}
+				// The live session belongs to the conversation: releasing it could delete the host's copy.
+				if (liveSessionId === undefined) this.#host.releaseSideSession(requestSessionId);
 			}
 
 			throwIfHandoffAborted(cancelSignal);

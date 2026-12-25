@@ -9,6 +9,7 @@ import {
 	type SummaryOptions,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
+	buildCompactionV2RequestFromBody,
 	getCompactionV2PreserveData,
 	requestCompactionV2Streaming,
 	shouldUseCompactionV2Streaming,
@@ -158,12 +159,12 @@ function preparation(): CompactionPreparation {
 const runCompact = (model: Model<Api>, options: SummaryOptions, signal?: AbortSignal) =>
 	compact(preparation(), model, "gateway-token", undefined, signal, options);
 
-const compactionRequest = (model: Model<Api>) => ({
-	body: { model: model.id, input: [] },
-	input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
-	retainedUserItems: [],
-	retainedMessageBudget: 1_000,
-});
+const compactionRequest = (model: Model<Api>) =>
+	buildCompactionV2RequestFromBody(
+		model,
+		{ model: model.id, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }] },
+		{ retainedUserItems: [], retainedMessageBudget: 1_000 },
+	);
 
 afterEach(() => {
 	vi.restoreAllMocks();

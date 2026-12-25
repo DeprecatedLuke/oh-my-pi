@@ -260,6 +260,7 @@ async function consolidateLocked(
 						maxTokens,
 						reasoning: clampThinkingLevelForModel(model, Effort.Medium),
 						toolChoice: "required",
+						oneOff: true,
 					},
 				);
 			},

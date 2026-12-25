@@ -85,39 +85,6 @@ describe("completion probe cost persistence", () => {
 
 	afterAll(() => authStorage.close());
 
-	it("skips cold completion probes and resumes on the next tick after a model switch", async () => {
-		const sessionManager = SessionManager.inMemory();
-		sessionManager.appendMessage({ role: "user", content: "Check task", timestamp: 1 });
-		const session = createSession(sessionManager);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5")!;
-		const controller = new AbortController();
-		const estimates: number[] = [];
-		const probe = vi.spyOn(session, "runEphemeralTurn").mockImplementation(async () => {
-			const replyText = '{"pct": 65}';
-			const message = assistant(session.agent.requireModel(), 0.2, replyText);
-			return { replyText, assistantMessage: message, messages: [message] };
-		});
-		vi.useFakeTimers();
-		try {
-			session.agent.setModel({ ...model, sharesPromptCacheAcrossForks: false });
-			await startProbe(session, controller.signal, ({ percent }) => estimates.push(percent));
-			expect(probe).not.toHaveBeenCalled();
-			expect(estimates).toEqual([]);
-
-			session.agent.setModel({ ...model, sharesPromptCacheAcrossForks: true });
-			vi.advanceTimersByTime(5 * 60_000);
-			await flushMicrotasks();
-			expect(estimates).toEqual([65]);
-		} finally {
-			controller.abort();
-			vi.useRealTimers();
-			probe.mockRestore();
-			session.agent.state.isStreaming = false;
-			await session.dispose();
-			await sessionManager.close();
-		}
-	});
-
 	it("keeps late successful probe billing in live and cold lifetime totals across branch changes", async () => {
 		using tempDir = TempDir.createSync("omp-completion-probe-cost-");
 		const rootSessionFile = path.join(tempDir.path(), "main.jsonl");

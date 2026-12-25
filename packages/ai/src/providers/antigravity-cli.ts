@@ -8,14 +8,7 @@ import * as path from "node:path";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import type {
-	Context,
-	Model,
-	ProviderSessionState,
-	SimpleStreamOptions,
-	StreamFunction,
-	StreamOptions,
-} from "../types";
+import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { sweepConversations } from "./antigravity-cli/conversation-store";
@@ -44,8 +37,6 @@ interface PooledOneShotHost {
 
 const implicitSessions = new Map<string, RetainedHost>();
 const oneShotPool = new Map<string, PooledOneShotHost[]>();
-const pooledOneShotMaps = new WeakSet<Map<string, ProviderSessionState>>();
-const pooledHostAccounts = new WeakMap<AgyHost, string>();
 let exitHookRegistered = false;
 
 const IDLE_MS = 5 * 60_000;
@@ -82,13 +73,10 @@ function checkoutOneShotHost(
 		if (entries.length === 0) oneShotPool.delete(account);
 		if (entry) {
 			clearTimeout(entry.idle);
-			pooledHostAccounts.set(entry.host, account);
 			return entry.host;
 		}
 	}
-	const host = new AgyHost();
-	pooledHostAccounts.set(host, account);
-	return host;
+	return new AgyHost();
 }
 
 async function returnOneShotHost(account: string, host: AgyHost): Promise<void> {
@@ -138,52 +126,6 @@ export async function drainAntigravityOneShotPool(): Promise<void> {
 	}
 	oneShotPool.clear();
 	await Promise.allSettled(all.map(entry => entry.host.dispose().catch(() => entry.host.close())));
-}
-
-/**
- * Runs an isolated one-shot completion on `antigravity-acp` with a dedicated per-call
- * `providerSessionState` and unique `sessionId`, recycling the warm `agy acp` subprocess
- * back into the bounded one-shot pool on clean completion instead of respawning per call.
- * Non-`antigravity-acp` models pass `fallback` session overrides through unchanged.
- */
-export async function withIsolatedAntigravitySession<T>(
-	model: Model,
-	prefix: string,
-	fallback: Pick<SimpleStreamOptions, "sessionId" | "providerSessionState"> | undefined,
-	run: (sessionOverrides: Pick<SimpleStreamOptions, "sessionId" | "providerSessionState">) => Promise<T>,
-): Promise<T> {
-	if (model.api !== "antigravity-acp") {
-		return run({
-			sessionId: fallback?.sessionId,
-			providerSessionState: fallback?.providerSessionState,
-		});
-	}
-	const providerSessionState = new Map<string, ProviderSessionState>();
-	pooledOneShotMaps.add(providerSessionState);
-	const isolatedSessionId = `${prefix}:${crypto.randomUUID()}`;
-	try {
-		return await run({
-			sessionId: isolatedSessionId,
-			providerSessionState,
-		});
-	} finally {
-		pooledOneShotMaps.delete(providerSessionState);
-		await Promise.allSettled(
-			[...providerSessionState.values()].map(async state => {
-				if (state instanceof AgyHost) {
-					const account = pooledHostAccounts.get(state);
-					if (account) {
-						await returnOneShotHost(account, state);
-						return;
-					}
-					await state.dispose().catch(() => state.close());
-					return;
-				}
-				if (state.releaseSession) await state.releaseSession(isolatedSessionId);
-				else state.close();
-			}),
-		);
-	}
 }
 
 /** One host per session: an account rotation moves its conversation along instead of reseeding it. */
@@ -246,18 +188,25 @@ async function runStep(
 		credentialVersion: agyCredentialVersion(options.apiKey),
 		sandbox: options.agySandbox,
 	};
+	if (options.oneOff) {
+		const cwd = options.cwd ?? process.cwd();
+		const host = checkoutOneShotHost(account, cwd, agyToolsKey(context.tools), stepOptions.credentialVersion);
+		try {
+			await host.step(model, context, stepOptions, writer);
+		} finally {
+			await returnOneShotHost(account, host);
+		}
+		return;
+	}
 	const sessions = options.providerSessionState;
 	const sessionId = options.sessionId ?? "default";
 	const key = sessionKey(sessionId);
-	const cwd = stepOptions.cwd ?? process.cwd();
 	if (sessions) {
 		const existing = sessions.get(key);
 		const host =
 			existing instanceof AgyHost
 				? existing
-				: pooledOneShotMaps.has(sessions)
-					? checkoutOneShotHost(account, cwd, agyToolsKey(context.tools), stepOptions.credentialVersion)
-					: new AgyHost({}, { id: sessionId, key, states: sessions });
+				: new AgyHost({}, { id: sessionId, key, states: sessions, ownerId: options.sessionId });
 		if (host !== existing) sessions.set(key, host);
 		await host.step(model, context, stepOptions, writer);
 		return;
@@ -277,14 +226,9 @@ async function runStep(
 			}
 		}
 	}
-	const isEphemeralOneShot = implicitKey === undefined;
 	implicitKey ??= `request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
-	const host =
-		retained?.host ??
-		(isEphemeralOneShot
-			? checkoutOneShotHost(account, cwd, agyToolsKey(context.tools), stepOptions.credentialVersion)
-			: new AgyHost());
+	const host = retained?.host ?? new AgyHost();
 	const entry = retained ?? { host };
 	// The host rejects an overlapping step; it must not touch the running request's idle deadline.
 	if (host.hasActiveStep) {
@@ -303,7 +247,7 @@ async function runStep(
 			retireWhenIdle(implicitKey, entry);
 		} else {
 			implicitSessions.delete(implicitKey);
-			await returnOneShotHost(account, host);
+			await host.dispose();
 		}
 	}
 }

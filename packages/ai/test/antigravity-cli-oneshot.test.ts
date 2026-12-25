@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { drainAntigravityOneShotPool, withIsolatedAntigravitySession } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { drainAntigravityOneShotPool } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { conversationStorePath } from "@oh-my-pi/pi-ai/providers/antigravity-cli/conversation-store";
 import {
 	AgyHost,
@@ -12,7 +12,7 @@ import {
 	agyToolsKey,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/host";
 import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-writer";
-import type { Context, ProviderSessionState, UserMessage } from "@oh-my-pi/pi-ai/types";
+import type { Context, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { testModel } from "./helpers/uai2";
@@ -197,66 +197,5 @@ describe("antigravity-cli toolless one-shot hardening and recycling", () => {
 		host.close();
 		// Closed host cannot be recycled.
 		expect(await host.recycle()).toBe(false);
-	});
-
-	it("withIsolatedAntigravitySession isolates concurrent ACP calls and passes non-ACP sessions through", async () => {
-		const agyModel = testModel("antigravity-acp", "antigravity-cli", "gemini-4-hydrogen");
-		const anthropicModel = testModel("anthropic-messages", "anthropic", "claude-haiku-5-5");
-		const parentState = new Map<string, ProviderSessionState>();
-		const released: string[] = [];
-		const closed: string[] = [];
-
-		// Non-ACP passes parent sessionId and providerSessionState through untouched.
-		const passthrough = await withIsolatedAntigravitySession(
-			anthropicModel,
-			"judge",
-			{ sessionId: "parent-1", providerSessionState: parentState },
-			async overrides => overrides,
-		);
-		expect(passthrough.sessionId).toBe("parent-1");
-		expect(passthrough.providerSessionState).toBe(parentState);
-
-		// Concurrent ACP calls receive distinct isolated maps and sessionIds, and release/close in finally.
-		const seenIds: string[] = [];
-		const seenMaps: Array<Map<string, ProviderSessionState>> = [];
-		await Promise.all([
-			withIsolatedAntigravitySession(
-				agyModel,
-				"side:task-label",
-				{ sessionId: "parent-1", providerSessionState: parentState },
-				async overrides => {
-					seenIds.push(overrides.sessionId!);
-					seenMaps.push(overrides.providerSessionState!);
-					overrides.providerSessionState!.set("k1", {
-						close: () => closed.push("k1"),
-						releaseSession: id => {
-							released.push(id);
-						},
-					});
-				},
-			),
-			withIsolatedAntigravitySession(
-				agyModel,
-				"side:unexpected-stop",
-				{ sessionId: "parent-1", providerSessionState: parentState },
-				async overrides => {
-					seenIds.push(overrides.sessionId!);
-					seenMaps.push(overrides.providerSessionState!);
-					overrides.providerSessionState!.set("k2", {
-						close: () => closed.push("k2"),
-					});
-				},
-			),
-		]);
-
-		expect(seenIds).toHaveLength(2);
-		expect(seenIds[0]).not.toBe("parent-1");
-		expect(seenIds[1]).not.toBe("parent-1");
-		expect(seenIds[0]).not.toBe(seenIds[1]);
-		expect(seenMaps[0]).not.toBe(parentState);
-		expect(seenMaps[1]).not.toBe(parentState);
-		expect(seenMaps[0]).not.toBe(seenMaps[1]);
-		expect(released).toEqual([seenIds[0]!]);
-		expect(closed).toEqual(["k2"]);
 	});
 });
