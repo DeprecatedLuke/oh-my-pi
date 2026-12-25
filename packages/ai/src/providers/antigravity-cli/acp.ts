@@ -3,7 +3,7 @@
  * ({@link ./host}) and Antigravity image generation (`images/antigravity-cli`).
  */
 import * as path from "node:path";
-import { ClientSideConnection, ndJsonStream, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
+import { ClientSideConnection, ndJsonStream, RequestError, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
 import { agyCredentialEnv } from "./credentials";
 
@@ -28,6 +28,25 @@ export function rateLimitError(detail: string): ProviderHttpError {
 
 /** Bounded tail of agy's stderr kept for startup and exit errors. */
 const STDERR_TAIL_BYTES = 4096;
+
+/** agy's error when the conversation no longer fits the model's context window. */
+export const CONTEXT_OVERFLOW = /\bmaxMessageTokens must be positive\b/i;
+
+/**
+ * The 401 that lets chat retries and `withAuth` refresh or rotate a rejected agy sign-in, or the
+ * `prompt is too long` error that makes omp compact.
+ */
+export function mapAgyError(error: unknown): Error {
+	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
+		return new ProviderHttpError("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.", 401, {
+			cause: error,
+		});
+	}
+	if (error instanceof RequestError && CONTEXT_OVERFLOW.test(error.message)) {
+		return new Error(`prompt is too long: Antigravity CLI ${error.message}`);
+	}
+	return error instanceof Error ? error : new Error(String(error));
+}
 
 /** One `agy acp` launch in an omp-owned `--gemini-dir`. */
 export interface AgyAcpLaunch {

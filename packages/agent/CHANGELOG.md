@@ -10,6 +10,7 @@
 ### Fixed
 
 - Fixed Codex models behind an auth gateway never using remote compaction. Both the client and the gateway need this version.
+- Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
 
 ## [19.8.13] - 2026-12-24
 

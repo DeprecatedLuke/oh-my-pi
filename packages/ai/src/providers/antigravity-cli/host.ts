@@ -8,15 +8,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $which, isEnoent, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
-import {
-	type ContentBlock,
-	type ClientSideConnection,
-	type InitializeResponse,
-	type PromptResponse,
-	RequestError,
-	type SessionConfigOption,
-	type SessionNotification,
-	type Usage as AgyUsage,
+import type {
+	ContentBlock,
+	ClientSideConnection,
+	InitializeResponse,
+	PromptResponse,
+	SessionConfigOption,
+	SessionNotification,
+	Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
 import type {
@@ -30,7 +29,15 @@ import type {
 	ToolResultMessage,
 } from "../../types";
 import { type JsonSchemaValidationResult, validateJsonSchemaValue } from "../../utils/schema/json-schema-validator";
-import { type AgyAcpProcess, FINAL_NOTICE, quotaNotice, rateLimitError, spawnAgyAcp } from "./acp";
+import {
+	type AgyAcpProcess,
+	CONTEXT_OVERFLOW,
+	FINAL_NOTICE,
+	mapAgyError,
+	quotaNotice,
+	rateLimitError,
+	spawnAgyAcp,
+} from "./acp";
 import instructionsTemplate from "./instructions.md" with { type: "text" };
 import nativeToolTemplate from "./native-tool.md" with { type: "text" };
 import noToolsTemplate from "./no-tools.md" with { type: "text" };
@@ -93,7 +100,6 @@ const RETRY_NOTICE = /(?:^|\n)[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?API error \(attempt
 // A trailing warning line, withheld until the turn either continues or ends on it.
 const TRAILING_WARNING = /(?<=^|\n)[^\S\n]*⚠[^\n]*\s*$/;
 const AUTH_EXPIRED = /\boauth2: token expired\b|\bUNAUTHENTICATED\b|\bcode 401\b/;
-const CONTEXT_OVERFLOW = /\bmaxMessageTokens must be positive\b/i;
 const NOTICE_MARK = /^[^\S\n]*(?:⚠\uFE0F?[^\S\n]*)?/;
 const NOTICE_HEAD = "API error (attempt ";
 const NOTICE_ATTEMPT = /^\d*$|^\d+\)(?::.*)?$/;
@@ -406,12 +412,13 @@ export class AgyHost implements ProviderSessionState {
 			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
 			const ledger = this.#ledger;
-			let plan = planTurn(context.messages, ledger);
+			const recordedLedger = (id: string): Ledger | undefined => this.#recordedLedger(id)?.ledger;
+			let plan = planTurn(context.messages, ledger, recordedLedger);
 			if (reattached && plan.kind === "resume") {
 				// A failed prompt may have left its input in the store; a checkpoint at the ledger's end rewinds it exactly.
 				// When this session owns the store in the current account directory and no rows follow the checkpoint,
 				// resuming in place preserves the conversation id (and prompt cache) without a fork.
-				const exact = planTurn(context.messages, undefined);
+				const exact = planTurn(context.messages, undefined, recordedLedger);
 				if (exact.kind === "restore" && exact.replay.length === plan.input.length + (plan.toolResult ? 1 : 0)) {
 					if (
 						reattached.ownerMatches &&
@@ -442,7 +449,7 @@ export class AgyHost implements ProviderSessionState {
 					parkedTurnMoves ||
 					(plan.toolResult && !this.#pending && this.#conversation.loaded))
 			) {
-				plan = planTurn(context.messages, undefined);
+				plan = planTurn(context.messages, undefined, recordedLedger);
 			}
 			if (plan.kind !== "resume" && this.#conversation)
 				logger.debug("Antigravity CLI is not continuing its live conversation", {
@@ -890,6 +897,18 @@ export class AgyHost implements ProviderSessionState {
 		}
 	}
 
+	/** The ledger recorded for conversation `id` and the account directory that holds it; undefined when unreadable. */
+	#recordedLedger(id: string): { from: string; ledger: Ledger } | undefined {
+		try {
+			const from = locateConversation(this.#geminiDir, id);
+			const ledger = from ? readLedger(from, id) : undefined;
+			return from && ledger ? { from, ledger } : undefined;
+		} catch (error) {
+			logger.debug("Antigravity CLI conversation ledger is unreadable", { error: String(error) });
+			return undefined;
+		}
+	}
+
 	/**
 	 * Without a live ledger, take up the on-disk conversation the newest step ran in, as its
 	 * recorded ledger describes it; `planTurn` resumes it only while that ledger still holds.
@@ -901,15 +920,9 @@ export class AgyHost implements ProviderSessionState {
 		// Only another live conversation keeps the host. A stopped one yields, such as a fork whose first
 		// step failed before any published step named it.
 		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return undefined;
-		let from: string | undefined;
-		let ledger: Ledger | undefined;
-		try {
-			from = locateConversation(this.#geminiDir, id);
-			ledger = from ? readLedger(from, id) : undefined;
-		} catch (error) {
-			logger.debug("Antigravity CLI conversation is not reattachable", { error: String(error) });
-		}
-		if (!ledger) return undefined;
+		const recorded = this.#recordedLedger(id);
+		if (!recorded) return undefined;
+		const { from, ledger } = recorded;
 		const ownerId = this.#session?.ownerId;
 		const ownerMatches = from === this.#geminiDir && ownerId !== undefined && ledger.ownerSessionId === ownerId;
 		if (this.#conversation?.id !== id) this.#conversation = { id, loaded: false };
@@ -1875,16 +1888,6 @@ export function describeToolArguments(
 	}
 	const message = `Invalid arguments for tool ${name}: ${problem}. Expected schema: ${boundedSchema}`;
 	return message.length > MAX_DIAGNOSTIC_MESSAGE ? `${message.slice(0, MAX_DIAGNOSTIC_MESSAGE)}...` : message;
-}
-
-function mapAgyError(error: unknown): Error {
-	if (error instanceof RequestError && /not logged in|unauthenticated|authentication required/i.test(error.message)) {
-		return new Error("Antigravity CLI is not signed in. Run /login and choose Antigravity CLI.");
-	}
-	if (error instanceof RequestError && CONTEXT_OVERFLOW.test(error.message)) {
-		return new Error(`prompt is too long: Antigravity CLI ${error.message}`);
-	}
-	return error instanceof Error ? error : new Error(String(error));
 }
 
 /** Stable key for the MCP tool definitions bound into an `agy acp` process. */
