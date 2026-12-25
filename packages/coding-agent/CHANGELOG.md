@@ -37,6 +37,8 @@
 
 ### Fixed
 
+- Fixed omp stalling for 10 seconds at a time in gVisor containers, where its background daemon could not open databases the session had open.
+- Fixed slow machines starting several background daemons at once and giving up on them while they were still loading.
 - Fixed a long-running auth gateway staying on an old Codex client version and hiding newer models.
 - Titles, summaries and other side requests on Antigravity CLI no longer disturb the main conversation, and handoffs reuse its prompt cache.
 - Fixed sessions failing on every request when a saved snapcompact image held a secret placeholder; its archived text is used instead.

@@ -612,6 +612,11 @@ export async function runCli(argv: string[]): Promise<void> {
 	// though Bun reports import.meta.main as false. SDK importers are not hosts.
 	if (isProcessEntry || (!Bun.isMainThread && isWorker)) declareWorkerHostEntry();
 
+	// A worker process opens the same stores as the process that spawned it, so its SQLite
+	// takes the same kind of lock: gVisor's F_GETLK does not report OFD locks to a POSIX
+	// caller, and SQLite then retries a held WAL store for 10 s before it gives up.
+	if (isProcessEntry && isWorker) installSqliteLockShim();
+
 	// Worker-thread entry dispatch must run before the first `await`: the
 	// stats sync worker's buffering onmessage handler is installed in the
 	// synchronous prefix of `runWorkerEntrypoint`, and Bun flushes the

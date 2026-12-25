@@ -26,7 +26,7 @@ import {
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
-import { claimDaemonLaunch, liveHandover } from "./launch";
+import { claimDaemonLaunch, daemonIsBooting, liveHandover, recordDaemonLaunch } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
 import {
 	compareDaemonBuilds,
@@ -232,10 +232,10 @@ function dial(): Promise<IpcConnection> {
  * it breaks away from this process's job objects where they permit it (issue
  * #20722), and it has no console, so its units spawn hidden.
  */
-function spawnDaemon(): void {
+function spawnDaemon(): number {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const [application, ...args] = spawn.cmd;
-	spawnBreakaway({
+	return spawnBreakaway({
 		application,
 		args,
 		env: filterChildShellEnv(Bun.env, getDotenvProjectDir()),
@@ -257,9 +257,9 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined, o
 	return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", abort));
 }
 
-function unreachableError(lastError: Error | undefined): Error {
+function unreachableError(lastError: Error | undefined, waitedMs: number): Error {
 	return new Error(
-		`The omp daemon did not answer at ${daemonAddress()} within ${START_TIMEOUT_MS / 1000}s: ` +
+		`The omp daemon did not answer at ${daemonAddress()} within ${Math.round(waitedMs / 1000)}s: ` +
 			`${lastError?.message ?? "endpoint unavailable"}. Runtime dir: ${daemonDir()}. ` +
 			"Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it.",
 	);
@@ -754,7 +754,8 @@ class DaemonConnection implements DaemonClient {
 	 * exits is waited out, then replaced when `mode` is `start`.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
-		const deadline = Date.now() + START_TIMEOUT_MS;
+		const startedAt = Date.now();
+		const deadline = startedAt + START_TIMEOUT_MS;
 		let launchCheckedAt: number | undefined;
 		let lastError: Error | undefined;
 		for (;;) {
@@ -774,7 +775,9 @@ class DaemonConnection implements DaemonClient {
 					}
 					launchCheckedAt = Date.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
+					if (!(await liveHandover()) && !(await daemonIsBooting()) && (await claimDaemonLaunch(RESPAWN_MS))) {
+						await recordDaemonLaunch(spawnDaemon());
+					}
 				}
 			}
 			if (conn) {
@@ -787,7 +790,10 @@ class DaemonConnection implements DaemonClient {
 					launchCheckedAt = undefined;
 				}
 			}
-			if (Date.now() >= deadline) throw unreachableError(lastError);
+			// On a slow machine a daemon takes longer than this to load: one that still does is waited for.
+			if (Date.now() >= deadline && !(mode === "start" && (await daemonIsBooting()))) {
+				throw unreachableError(lastError, Date.now() - startedAt);
+			}
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}

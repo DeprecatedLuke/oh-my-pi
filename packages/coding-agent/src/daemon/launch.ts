@@ -1,11 +1,12 @@
 /**
  * Records in the runtime dir that keep clients from launching redundant
  * daemons: the handover record of a daemon re-exec'ing in place, and the
- * launch claim that admits one client's spawn at a time.
+ * launch claim that admits one client's spawn at a time and then names the
+ * daemon it spawned.
  */
 import * as fs from "node:fs/promises";
 import { errorMessage, type FileLockHandle, isEnoent, isRecord, logger, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
-import { isSameProcess } from "./children";
+import { isSameProcess, processStartTime } from "./children";
 import { daemonHandoverPath, daemonLaunchClaimPath } from "./paths";
 
 /** Attempts at the launch-claim lock, {@link CLAIM_LOCK_RETRY_MS} apart, before deferring to its holder. */
@@ -15,15 +16,18 @@ const CLAIM_LOCK_RETRY_MS = 20;
 /** A handover record older than this is stale even when its pid is alive. */
 const HANDOVER_MAX_AGE_MS = 60_000;
 
+/** How long clients wait for a launched daemon whose process runs but does not answer yet. */
+const BOOT_MAX_MS = 30_000;
+
 export interface Handover {
 	pid: number;
 	startedAt?: number;
 	at: number;
 }
 
-async function readHandover(): Promise<Handover | undefined> {
+async function readRecord(file: string): Promise<Handover | undefined> {
 	try {
-		const value: unknown = await Bun.file(daemonHandoverPath()).json();
+		const value: unknown = await Bun.file(file).json();
 		if (!isRecord(value) || typeof value.pid !== "number" || typeof value.at !== "number") return undefined;
 		return {
 			pid: value.pid,
@@ -31,16 +35,41 @@ async function readHandover(): Promise<Handover | undefined> {
 			at: value.at,
 		};
 	} catch (error) {
-		if (!isEnoent(error)) logger.debug("Unreadable daemon handover record", { error: errorMessage(error) });
+		if (!isEnoent(error)) logger.debug("Unreadable daemon record", { file, error: errorMessage(error) });
 		return undefined;
 	}
 }
 
+/** The record in `file` when it is younger than `maxAgeMs` and the process it names runs. */
+async function liveRecord(file: string, maxAgeMs: number): Promise<Handover | undefined> {
+	const record = await readRecord(file);
+	if (!record || Date.now() - record.at >= maxAgeMs) return undefined;
+	return isSameProcess(record.pid, record.startedAt) ? record : undefined;
+}
+
 /** The handover record of a daemon still re-exec'ing in place: fresh, and its process is alive. */
-export async function liveHandover(): Promise<Handover | undefined> {
-	const handover = await readHandover();
-	if (!handover || Date.now() - handover.at >= HANDOVER_MAX_AGE_MS) return undefined;
-	return isSameProcess(handover.pid, handover.startedAt) ? handover : undefined;
+export function liveHandover(): Promise<Handover | undefined> {
+	return liveRecord(daemonHandoverPath(), HANDOVER_MAX_AGE_MS);
+}
+
+/**
+ * Whether the daemon launched last is still loading: another one would only
+ * compete with it for the CPU, then lose the lock. One that lost the lock itself
+ * has exited, so it holds back nothing.
+ */
+export async function daemonIsBooting(): Promise<boolean> {
+	return (await liveRecord(daemonLaunchClaimPath(), BOOT_MAX_MS)) !== undefined;
+}
+
+/** Name the daemon spawned under this process's launch claim. */
+export async function recordDaemonLaunch(pid: number): Promise<void> {
+	try {
+		const record: Handover = { pid, startedAt: processStartTime(pid), at: Date.now() };
+		await fs.writeFile(daemonLaunchClaimPath(), JSON.stringify(record), { mode: 0o600 });
+	} catch (error) {
+		// Without the record clients fall back to the claim's age.
+		logger.debug("Could not record the daemon launch", { error: errorMessage(error) });
+	}
 }
 
 /**
